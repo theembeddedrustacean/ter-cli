@@ -417,6 +417,22 @@ async fn site(latest: &str) -> MockServer {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_newer_ter_is_said_by_its_check_line_only() {
+    let server = site("99.0.0").await;
+    let mut m = Machine::new();
+    m.site = server.uri();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = m.doctor(elsewhere.path(), &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("ter 99.0.0 is available"), "{text}");
+    assert!(!text.contains("run ter self-update."), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_site_is_asked_once_and_says_who_and_which_version() {
     let server = site("99.0.0").await;
     let mut m = Machine::new();

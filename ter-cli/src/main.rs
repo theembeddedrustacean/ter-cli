@@ -432,13 +432,19 @@ async fn main() -> ExitCode {
     if let Some(root) = root {
         config::set_courses_root(&root);
     }
-    match run(cli.command, cli.json).await {
+    // ter doctor has a check line of its own for a newer ter.
+    let notice = !matches!(cli.command, Command::Doctor { .. });
+    let code = match run(cli.command, cli.json).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             print_error(&err, cli.json);
             ExitCode::FAILURE
         }
+    };
+    if notice {
+        session::print_newer_version(cli.json);
     }
+    code
 }
 
 async fn run(command: Command, json: bool) -> Result<(), CliError> {
@@ -598,9 +604,9 @@ async fn run(command: Command, json: bool) -> Result<(), CliError> {
         } => install::run(&tools, dir, token_stdin, json).await,
         Command::Whoami => {
             let session = Session::open()?;
-            let result = whoami::run(&session, json).await;
-            notify_newer_version(&session, json);
-            result.map_err(|e| session.forget_dead_token(e))
+            whoami::run(&session, json)
+                .await
+                .map_err(|e| session.forget_dead_token(e))
         }
     }
 }
@@ -657,12 +663,5 @@ async fn ex(command: ExCommand, json: bool) -> Result<(), CliError> {
         }
         ExCommand::Show { what } => exercises::show(what, json).await,
         ExCommand::Remove { id, force } => exercises::remove(&id, force, json),
-    }
-}
-
-/// With `--json` the `latest_version` field says it instead.
-fn notify_newer_version(session: &Session, json: bool) {
-    if !json && let Some(notice) = session.newer_version_notice() {
-        eprintln!("{notice}");
     }
 }

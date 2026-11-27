@@ -1,5 +1,7 @@
 //! The config, the device token and a site client, built once per command.
 
+use std::sync::{Arc, Mutex};
+
 use ter_sdk::Client;
 use ter_sdk::version::{check_supported, newer_available};
 
@@ -8,7 +10,8 @@ use crate::output::CliError;
 use crate::token_store::TokenStore;
 
 pub struct Session {
-    pub client: Client,
+    /// Shared, so a bench can keep it after the session is gone.
+    pub client: Arc<Client>,
     /// Where the token came from, for display: `TER_TOKEN`, `keychain`,
     /// `file` or `none`. Never the token itself.
     pub token_source: &'static str,
@@ -27,7 +30,11 @@ impl Session {
                 None => (None, "none"),
             },
         };
-        let client = Client::new(&config.site_url, token, env!("CARGO_PKG_VERSION"))?;
+        let client = Arc::new(Client::new(
+            &config.site_url,
+            token,
+            env!("CARGO_PKG_VERSION"),
+        )?);
         Ok(Self {
             client,
             token_source,
@@ -64,6 +71,34 @@ impl Session {
         check_supported(current, &ping.min_supported_version).ok()?;
         let latest = newer_available(current, &ping.latest_version)?;
         Some(format!("ter {latest} is available, run ter self-update."))
+    }
+}
+
+/// The newer-version line of the sessions this command used, and whether
+/// it was printed: one line per command, however many sessions it opened.
+static NOTICE: Mutex<(Option<String>, bool)> = Mutex::new((None, false));
+
+impl Drop for Session {
+    /// A session that pinged leaves its notice for [`print_newer_version`].
+    fn drop(&mut self) {
+        if let Some(notice) = self.newer_version_notice() {
+            NOTICE.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(notice);
+        }
+    }
+}
+
+/// The newer-version line on stderr, once per command, if a session this
+/// command dropped had one. With `--json` the `latest_version` field says
+/// it instead.
+pub fn print_newer_version(json: bool) {
+    let mut notice = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    let (line, shown) = &mut *notice;
+    if !json
+        && !*shown
+        && let Some(line) = line.take()
+    {
+        *shown = true;
+        eprintln!("{line}");
     }
 }
 

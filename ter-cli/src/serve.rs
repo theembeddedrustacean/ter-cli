@@ -667,6 +667,8 @@ pub async fn serve(
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(banner.as_bytes()).and_then(|()| out.flush());
     }
+    // ter serve runs until stopped: a newer ter is said once, here.
+    crate::session::print_newer_version(json);
 
     let inner = Arc::new(Inner {
         turn,

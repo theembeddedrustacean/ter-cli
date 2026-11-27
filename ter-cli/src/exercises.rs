@@ -42,7 +42,9 @@ struct Listed<'a> {
 }
 
 pub async fn list(session: &Session, course: Option<&str>, json: bool) -> Result<(), CliError> {
-    let enrollments = session.client.enrollments().await?;
+    // The ping is only for the newer-version line; its failure is not ours.
+    let (enrollments, _) = tokio::join!(session.client.enrollments(), session.client.ping());
+    let enrollments = enrollments?;
     if let Some(wanted) = course
         && !enrollments.courses.iter().any(|c| c.course_id == wanted)
     {
@@ -403,7 +405,9 @@ async fn fetch_from_site(
     // The site decides whether this account may have it (`not_enrolled`,
     // `locked`), so ask for the exercise before anything else.
     let exercise = session.client.exercise(id).await?;
-    let enrollments = session.client.enrollments().await?;
+    // The ping is only for the newer-version line; its failure is not ours.
+    let (enrollments, _) = tokio::join!(session.client.enrollments(), session.client.ping());
+    let enrollments = enrollments?;
     let course = enrollments
         .course_of(&exercise.exercise_id)
         .map(|c| c.course_id.clone())

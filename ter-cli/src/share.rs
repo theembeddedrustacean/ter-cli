@@ -285,7 +285,7 @@ pub async fn start(
         ));
     }
 
-    let client = session.client;
+    let client = session.client.clone();
     let user = client.ping().await.map_err(CliError::from)?.user.clone();
     let site = client.site_url().to_string();
     let label = args.label.clone().unwrap_or_else(|| args.board.clone());
@@ -347,7 +347,6 @@ pub async fn start(
             }
         }
     });
-    let client = Arc::new(client);
     let every = Duration::from_secs(registered.heartbeat_every);
     tokio::spawn(heartbeat(
         client.clone(),

@@ -253,6 +253,48 @@ async fn list_json_and_course_filter() {
     );
 }
 
+/// A ping that names a newer ter than this one.
+async fn newer_ter(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(format!("{API}.ping")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {
+            "ok": true, "user": "learner@example.com", "server_time": "2026-09-27T12:00:00",
+            "min_supported_version": "0.1.0", "latest_version": "99.1.2",
+            "download_url": null, "premium": true
+        }})))
+        .mount(server)
+        .await;
+}
+
+const NEWER: &str = "ter 99.1.2 is available, run ter self-update.\n";
+
+#[tokio::test]
+async fn fetch_and_list_say_a_newer_ter_once_at_the_end() {
+    let site = mock_site().await;
+    newer_ter(&site).await;
+    let m = Machine::new();
+    let o = m.ter(&site.uri(), &["ex", "fetch", BLINKY]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).ends_with(NEWER), "{}", stderr(&o));
+    assert_eq!(stderr(&o).matches("is available").count(), 1);
+
+    let o = m.ter(&site.uri(), &["ex", "list"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stderr(&o), NEWER);
+    // A refusal after the ping still says it, after the error.
+    let o = m.ter(&site.uri(), &["ex", "list", "--course", "esp-std"]);
+    assert!(
+        stderr(&o).starts_with("error[not_enrolled]"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).ends_with(NEWER), "{}", stderr(&o));
+
+    let o = m.ter(&site.uri(), &["ex", "fetch", BLINKY, "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("is available"), "{}", stderr(&o));
+}
+
 #[tokio::test]
 async fn fetch_writes_the_scaffold_and_ter_toml_in_the_course_folder() {
     let site = mock_site().await;

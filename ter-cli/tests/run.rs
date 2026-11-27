@@ -717,6 +717,22 @@ async fn site(min_version: &str, run_answer: ResponseTemplate) -> MockServer {
     server
 }
 
+/// Over the site's own ping: one that names a newer ter than this one.
+async fn newer_ter(server: &MockServer, min_version: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("{API}.ping")))
+        .respond_with(ok(json!({
+            "ok": true, "user": USER, "server_time": "2026-09-27T12:00:00",
+            "min_supported_version": min_version, "latest_version": "99.1.2",
+            "download_url": null, "premium": true
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+const NEWER: &str = "ter 99.1.2 is available, run ter self-update.\n";
+
 fn run_answer() -> ResponseTemplate {
     ok(json!({"name": "r-0001", "attempt": 3, "concept_deltas": [
         {"concept": "gpio-output", "label": "GPIO output", "before": 0.42,
@@ -1607,6 +1623,76 @@ async fn text_run_says_what_was_posted() {
     assert!(out.contains("GPIO output"), "{out}");
     assert!(err.contains("E0425"), "cargo's errors are shown: {err}");
     assert!(err.contains("error[build_failed]"), "{err}");
+}
+
+#[tokio::test]
+async fn a_run_says_a_newer_ter_once_at_the_end_even_when_it_fails() {
+    let server = site("0.1.0", run_answer()).await;
+    newer_ter(&server, "0.1.0").await;
+    let m = Machine::with_exercise(BROKEN, &["hardware"]);
+
+    let o = m.ter_in(&server.uri(), &["run", "--no-check"], &m.exercise());
+
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("error[build_failed]"), "{err}");
+    assert!(err.ends_with(NEWER), "{err}");
+    assert_eq!(err.matches("is available").count(), 1, "{err}");
+}
+
+#[tokio::test]
+async fn a_run_with_json_or_below_the_minimum_says_no_newer_ter() {
+    let server = site("0.1.0", run_answer()).await;
+    newer_ter(&server, "0.1.0").await;
+    let m = Machine::with_exercise(GOOD, &["hardware", "simulation"]);
+    let o = m.ter_in(
+        &server.uri(),
+        &["run", "--no-check", "--sim", "--json"],
+        &m.exercise(),
+    );
+    assert!(o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("is available"), "{err}");
+
+    let server = site("0.1.0", run_answer()).await;
+    newer_ter(&server, "99.0.0").await;
+    let o = m.ter_in(
+        &server.uri(),
+        &["run", "--no-check", "--sim"],
+        &m.exercise(),
+    );
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("error[outdated]"), "{err}");
+    assert!(!err.contains("is available"), "{err}");
+}
+
+#[tokio::test]
+async fn serve_says_a_newer_ter_once_when_it_starts() {
+    use std::io::BufRead;
+    let server = site("0.1.0", run_answer()).await;
+    newer_ter(&server, "0.1.0").await;
+    let m = Machine::with_exercise(GOOD, &["hardware"]);
+    let mut cmd = m.command(&server.uri(), &["serve", "--port", "0"], m.courses.path());
+    let mut child = {
+        let _spawning = SPAWN.read().unwrap();
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(stderr).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(60));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(line.as_deref(), Ok(NEWER));
 }
 
 #[cfg(unix)]
