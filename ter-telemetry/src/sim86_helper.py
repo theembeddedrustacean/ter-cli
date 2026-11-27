@@ -70,7 +70,7 @@ import threading
 import time
 import warnings
 
-HELPER = 13
+HELPER = 14
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -941,6 +941,51 @@ def run_to(run, t_ns):
     return int(reply.get("haltedAtNs") or t_ns)
 
 
+class Lines:
+    """A live run's serial lines, each said once and in order: as sim86
+    sends them (the package's `on_line`, called from its own thread) and
+    at every look, for a package that does not send them. Only the
+    followed run's lines are said: none of a run replaced or ended."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.run = None
+        self.said = 0
+
+    def follow(self, run):
+        """Say `run`'s lines from its first one on."""
+        with self.lock:
+            self.run, self.said = run, 0
+        on_line = getattr(run, "on_line", None)
+        if on_line is not None:
+            on_line(lambda _line: self.heard(run))
+        self.heard(run)
+
+    def heard(self, run):
+        """`run` printed: say what it printed since the last line said."""
+        with self.lock:
+            if run is self.run:
+                self.new()
+
+    def leave(self):
+        """Say what the run printed so far, then nothing more of it."""
+        with self.lock:
+            if self.run is not None:
+                self.new()
+            self.run = None
+
+    def new(self):
+        # sim86's thread calls this: a failure here must not end its
+        # reading of the run.
+        try:
+            lines = self.run.serial.lines
+            for line in lines[self.said:]:
+                say({"ev": "serial", "t_ms": float(line.t), "source": str(line.source), "line": str(line.line)})
+            self.said = len(lines)
+        except Exception:  # noqa: BLE001 - a line not said is not the end of the run
+            pass
+
+
 def analog_nets(board, client, pins):
     """Which of these nets are analog: the net a wire joins it to holds a
     pin of a part that senses a continuous input (a potentiometer's
@@ -1236,9 +1281,11 @@ def live(request):
         return new, shown
 
     run, shown = begin(shown)
+    lines = Lines()
     try:
         observed = watch + shown
         say({"ev": "started", "run": run.id, "signals": names, "controls": controls})
+        lines.follow(run)
         run.resume()
 
         def fresh():
@@ -1249,13 +1296,13 @@ def live(request):
         tails, volts, readers = fresh()
         read_to = 0
         read_at = time.monotonic()
-        lines_said = 0
         recorded = False
         now_ns = 0
         time_said = 0
         looked = time.monotonic()
         while True:
-            if told.stop.wait(POLL_S):
+            # A look every POLL_S, whatever the last one took.
+            if told.stop.wait(max(0.0, POLL_S - (time.monotonic() - looked))):
                 break
             reset = told.take_reset()
             if reset is not None:
@@ -1264,6 +1311,8 @@ def live(request):
                     run.stop()
                 except Exception:
                     pass
+                # The old run's last lines come before the reset is said.
+                lines.leave()
                 try:
                     run, shown = begin(shown)
                 except Exception as e:  # noqa: BLE001 - said, then the end of the run
@@ -1275,11 +1324,11 @@ def live(request):
                     break
                 observed = watch + shown
                 say({"ev": "reset", "id": reset, "run": run.id})
+                lines.follow(run)
                 run.resume()
                 tails, volts, readers = fresh()
                 read_to = 0
                 read_at = time.monotonic()
-                lines_said = 0
                 recorded = False
                 now_ns = 0
                 time_said = 0
@@ -1288,9 +1337,12 @@ def live(request):
             try:
                 if run.ended is None:
                     wall = time.monotonic()
+                    board_ns = None
                     if observed:
                         reach = int((wall - looked) * 1.5e9) + OVERLAP_NS + 500_000_000
                         snapshot = run._observe(min(MAX_WINDOW_NS, reach))
+                        if isinstance(snapshot.get("simulationTimeNs"), int):
+                            board_ns = snapshot["simulationTimeNs"]
                         wires = snapshot.get("wires", [])
                         for wire in wires:
                             tail = tails.get(wire.get("id"))
@@ -1306,16 +1358,15 @@ def live(request):
                     # shown net that never comes back holds nothing up.
                     if watch:
                         now_ns = min(tails[pin].to_ns for pin in watch)
+                    elif observed and board_ns is not None:
+                        now_ns = board_ns
                     else:
                         now_ns = run.status().time_ns
                     looked = wall
                     if now_ns > time_said:
                         say({"ev": "time", "t_ns": now_ns})
                         time_said = now_ns
-                lines = run.serial.lines
-                for line in lines[lines_said:]:
-                    say({"ev": "serial", "t_ms": float(line.t), "source": str(line.source), "line": str(line.line)})
-                lines_said = len(lines)
+                lines.heard(run)
                 # The recording is read as the board makes it, while sim86
                 # still holds every piece, and a little behind the board.
                 ready = min(end_ns, now_ns - TAIL_NS)
@@ -1348,9 +1399,12 @@ def live(request):
             reason = "disconnected"
         else:
             reason = str(ended)
+        lines.leave()
         say({"ev": "ended", "reason": reason})
         return {"run": run.id}
     finally:
+        # Nothing of the run is said after its end, or after the answer.
+        lines.leave()
         try:
             run.stop()
         except Exception:

@@ -6011,6 +6011,195 @@ async fn the_helper_shows_the_wired_pins_and_a_refused_one_changes_nothing() {
     }
 }
 
+/// ter's own helper in its `live` mode, run on the stand-in sim86
+/// package with `settings` beside it, on the heartbeat board with mcu.D1
+/// watched: ter's side of its standard input and output.
+#[cfg(unix)]
+struct LiveHelper {
+    dir: TempDir,
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    said: Vec<Value>,
+}
+
+#[cfg(unix)]
+impl LiveHelper {
+    fn start(settings: &[(&str, &str)]) -> Self {
+        use std::io::BufRead;
+        let dir = TempDir::new().unwrap();
+        let at = |f: &str| dir.path().join(f);
+        for (name, text) in settings {
+            std::fs::write(at(name), text).unwrap();
+        }
+        std::fs::write(at("board.json"), SIM86_UFERRIS).unwrap();
+        std::fs::write(at("fw.bin"), "").unwrap();
+        std::fs::write(at("ter_sim86.py"), ter_telemetry::sim86::HELPER).unwrap();
+        let request = json!({"board": at("board.json"), "firmware": {"mcu": at("fw.bin")},
+            "watch": ["mcu.D1"], "timeout_ms": 60_000, "realtime_ms": 120_000});
+        std::fs::write(at("request.json"), request.to_string()).unwrap();
+        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sim86/package");
+        let mut child = Command::new("python3")
+            .arg(at("ter_sim86.py"))
+            .args(["live".into(), at("request.json")])
+            .env("FAKE_SIM86_DIR", dir.path())
+            .env("PYTHONPATH", package)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            dir,
+            child,
+            lines,
+            said: Vec::new(),
+        }
+    }
+
+    fn tell(&mut self, line: &str) {
+        use std::io::Write;
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Read what the helper says until a line `is` it, within 20 s; every
+    /// line read is kept in `said`, each one a whole JSON object.
+    fn until(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("no such line within 20 s: {:?}", self.said));
+            let v: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|_| panic!("not one JSON object: {line:?}"));
+            self.said.push(v.clone());
+            if is(&v) {
+                return v;
+            }
+        }
+    }
+
+    /// Everything the helper says until it exits, which it must within 20 s.
+    fn rest(&mut self) -> String {
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(20)) {
+            self.said.push(
+                serde_json::from_str(&line)
+                    .unwrap_or_else(|_| panic!("not one JSON object: {line:?}")),
+            );
+        }
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status}");
+        let mut err = String::new();
+        std::io::Read::read_to_string(self.child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        err
+    }
+
+    fn saw(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LiveHelper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn serial_line(v: &Value, line: &str) -> bool {
+    v["ev"] == "serial" && v["line"] == line
+}
+
+/// A live run's serial lines are said as sim86 sends them, and at every
+/// look for a package that sends none: each line once, the new run's
+/// from its first after a reset, none of the run replaced, and nothing
+/// after the run's end, even a line the stopped run prints later.
+#[cfg(unix)]
+#[test]
+fn a_live_helper_says_each_serial_line_once_and_only_the_current_runs() {
+    // The first run's late line comes while the second one runs, while
+    // it is being made, or at once.
+    for (how, late) in [
+        ("", "0.3"),
+        ("no-push", "0.3"),
+        ("slow-start", "0.2"),
+        ("", "0"),
+    ] {
+        let mut settings = vec![("speed", "4"), ("late-line", late)];
+        match how {
+            "no-push" => settings.push((how, "")),
+            "slow-start" => settings.push((how, "0.5")),
+            _ => {}
+        }
+        let mut helper = LiveHelper::start(&settings);
+        helper.until(|v| serial_line(v, "beat 2"));
+        helper.tell(r#"{"id": 1, "do": "reset"}"#);
+        helper.until(|v| v["ev"] == "reset");
+        let reset_at = helper.said.len() - 1;
+        assert_eq!(helper.said[reset_at]["run"], "fake-run-2");
+        helper.until(|v| serial_line(v, "beat 3"));
+        std::thread::sleep(Duration::from_millis(500));
+        helper.tell("stop");
+        let err = helper.rest();
+        assert!(!err.contains("Traceback"), "{err}");
+
+        let said = &helper.said;
+        // A line the run prints as it is stopped is its own, said before
+        // the reset or the end if at all.
+        let lines = |from: usize, to: usize| -> Vec<String> {
+            let mut lines: Vec<String> = said[from..to]
+                .iter()
+                .filter(|v| v["ev"] == "serial")
+                .map(|v| v["line"].as_str().unwrap().to_string())
+                .collect();
+            if late == "0" && lines.last().is_some_and(|l| l == "late") {
+                lines.pop();
+            }
+            lines
+        };
+        let beats = |n: usize| -> Vec<String> {
+            std::iter::once("ESP-ROM:esp32c3-api1-20210207".to_string())
+                .chain((0..n).map(|s| format!("beat {s}")))
+                .collect()
+        };
+        let first = lines(0, reset_at);
+        assert!(first.len() >= 4, "{how} {late}: {first:?}");
+        assert_eq!(first, beats(first.len() - 1), "{how} {late}");
+        let end = said.iter().position(|v| v["ev"] == "ended").unwrap();
+        let second = lines(reset_at, end);
+        assert!(second.len() >= 5, "{how} {late}: {second:?}");
+        assert_eq!(second, beats(second.len() - 1), "{how} {late}");
+        // After the end, only the answer.
+        assert_eq!(said[end]["reason"], "stopped");
+        assert_eq!(said.len(), end + 2, "{how} {late}: {:?}", &said[end..]);
+        assert_eq!(said[end + 1]["ok"], true, "{:?}", said[end + 1]);
+        let stopped = helper.saw("stopped");
+        assert!(
+            stopped.starts_with("fake-run-1\nfake-run-2\n")
+                && stopped.lines().skip(2).all(|l| l == "fake-run-2"),
+            "{stopped}"
+        );
+    }
+}
+
+/// An input is timed by the board's time at the helper's last look, or
+/// at a pause, with no call to sim86 for it; before the first look, it
+/// asks sim86 the time. Either is never after the input was sent. Lines
+/// sim86 sends are said even while a look is stuck.
+#[cfg(unix)]
 /// A helper stuck waiting on sim86 still stops the sim86 run the moment
 /// ter says stop, and ter kills it once it has waited long enough.
 #[cfg(unix)]

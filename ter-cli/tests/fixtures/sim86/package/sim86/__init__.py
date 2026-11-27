@@ -27,11 +27,17 @@ change what it does:
                   hold at the time it is paused at
     slow-pause    how many seconds a pause takes to answer, as a busy
                   board's does
+    no-push       on_line takes a callback and never calls it
+    late-line     a run stopped prints one more line ("late") this many
+                  seconds after, from a thread the process waits for
 
 and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
 per event sent to a part, with the board's time it takes hold at) and
 `configs` (each run's parts' configs, as they would be sent).
+
+As sim86's package does, a run calls its `on_line` callbacks from a
+thread of its own, a line at a time, as the board prints them.
 """
 import json
 import os
@@ -177,7 +183,7 @@ class Serial:
         while s * 1000 + 500 <= now_ms:
             said.append(LogLine(float(s * 1000 + 500), "mcu:usbserial", f"beat {s}"))
             s += 1
-        return said
+        return said + self.run._late
 
 
 def _level(t):
@@ -340,6 +346,8 @@ class Run:
         self._since_ns = None
         self.plan_events = []
         self.speed = float(_setting("speed") or 1)
+        self._listeners = []
+        self._late = []
 
     @classmethod
     def start(cls, board, client=None, *, duration=None, realtime=None, scenario=None, seed=None, paused=False):
@@ -363,8 +371,34 @@ class Run:
     def _end(self, reason):
         now = self._now()
         with _lock:
-            if self._ended is None:
-                self._base_ns, self._ended = now, reason
+            if self._ended is not None:
+                return
+            self._base_ns, self._ended = now, reason
+        late = _setting("late-line")
+        if late is not None:
+            def printed():
+                time.sleep(float(late))
+                line = LogLine(now / 1e6, "mcu:usbserial", "late")
+                self._late.append(line)
+                for cb in list(self._listeners):
+                    cb(line)
+            threading.Thread(target=printed, daemon=False).start()
+
+    def on_line(self, cb):
+        self._listeners.append(cb)
+        if len(self._listeners) > 1 or _setting("no-push") is not None:
+            return
+
+        def push():
+            told = len(self.serial.lines)
+            while self._ended is None:
+                time.sleep(0.01)
+                lines = self.serial.lines
+                for line in lines[told:]:
+                    for cb in list(self._listeners):
+                        cb(line)
+                told = max(told, len(lines))
+        threading.Thread(target=push, daemon=True).start()
 
     def _alive(self):
         if self._ended is not None:
