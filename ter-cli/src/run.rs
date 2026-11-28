@@ -18,7 +18,7 @@ use ter_telemetry::{Capture, Recording, Venue, rfc3339_utc};
 
 use crate::build::{Abort, PROGRAM_DIR, cargo_build};
 use crate::config::Config;
-use crate::output::{CliError, print_json};
+use crate::output::{CliError, print_json, stdout_colour};
 use crate::record::{Infra, Outcome, RunContext, assemble, file_sha256};
 use crate::session::Session;
 use crate::telemetry::{RUN_CHECK, bad_check, check_recording};
@@ -845,19 +845,41 @@ fn answer_json(
 /// (not when the board-pass line will say it).
 fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bool) {
     let width = verdicts.iter().map(|v| v.id.len()).max().unwrap_or(0);
+    let colour = stdout_colour();
     for v in verdicts {
-        let status = match v.status {
-            CheckStatus::Pass => "pass",
-            CheckStatus::Fail => "FAIL",
-            CheckStatus::NotObservable => "not graded",
-        };
-        println!(
-            "  {status:<10}  {:<width$}  expected {}; observed {}",
-            v.id, v.expected, v.observed
-        );
+        println!("{}", verdict_line(v, width, colour));
     }
     if let Some(line) = partial_line(verdicts, sim_allowed, point_at_sim) {
         println!("{line}");
+    }
+}
+
+/// One check's line: its verdict word, id, what was expected and what was
+/// observed, with the id padded to `width`.
+fn verdict_line(v: &CheckVerdict, width: usize, colour: bool) -> String {
+    format!(
+        "  {}  {:<width$}  expected {}; observed {}",
+        verdict_word(v.status, colour),
+        v.id,
+        v.expected,
+        v.observed
+    )
+}
+
+/// The verdict word padded to its column: pass in green, FAIL in bold red,
+/// not graded in yellow when `colour`. Only the word is coloured and the
+/// padding stays outside the escape codes, so the column lines up either way.
+fn verdict_word(status: CheckStatus, colour: bool) -> String {
+    let (word, sgr) = match status {
+        CheckStatus::Pass => ("pass", "32"),
+        CheckStatus::Fail => ("FAIL", "1;31"),
+        CheckStatus::NotObservable => ("not graded", "33"),
+    };
+    let pad = " ".repeat(10usize.saturating_sub(word.len()));
+    if colour {
+        format!("\u{1b}[{sgr}m{word}\u{1b}[0m{pad}")
+    } else {
+        format!("{word}{pad}")
     }
 }
 
@@ -1135,5 +1157,49 @@ mod tests {
         std::fs::write(dir.join("diagram.json"), "{}").unwrap();
         assert_eq!(venue_for("simulation", None, dir).unwrap(), "wokwi");
         assert_eq!(sim_budget(dir, 1000), wokwi_budget(1000));
+    }
+
+    #[test]
+    fn verdict_words_line_up_with_or_without_colour() {
+        let v = |id: &str, status| CheckVerdict {
+            id: id.into(),
+            status,
+            expected: "high".into(),
+            observed: "low".into(),
+        };
+        for (status, word) in [
+            (CheckStatus::Pass, "pass"),
+            (CheckStatus::Fail, "FAIL"),
+            (CheckStatus::NotObservable, "not graded"),
+        ] {
+            let check = v("led_on", status);
+            let plain = verdict_line(&check, 9, false);
+            // The plain line is the one ter printed before colour.
+            assert_eq!(
+                plain,
+                format!("  {word:<10}  {:<9}  expected high; observed low", "led_on")
+            );
+            assert!(!plain.contains('\u{1b}'), "{plain}");
+            let coloured = verdict_line(&check, 9, true);
+            assert!(coloured.contains('\u{1b}'), "{coloured}");
+            assert_eq!(ter_telemetry::strip_ansi(&coloured), plain);
+            let word_cell = verdict_word(status, true);
+            assert_eq!(
+                ter_telemetry::strip_ansi(&word_cell).chars().count(),
+                verdict_word(status, false).chars().count()
+            );
+        }
+        assert_eq!(
+            verdict_word(CheckStatus::Pass, true),
+            "\u{1b}[32mpass\u{1b}[0m      "
+        );
+        assert_eq!(
+            verdict_word(CheckStatus::Fail, true),
+            "\u{1b}[1;31mFAIL\u{1b}[0m      "
+        );
+        assert_eq!(
+            verdict_word(CheckStatus::NotObservable, true),
+            "\u{1b}[33mnot graded\u{1b}[0m"
+        );
     }
 }

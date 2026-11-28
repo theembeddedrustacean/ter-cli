@@ -1,5 +1,8 @@
 //! How `ter` reports results and failures, as text or as `--json`.
 
+use std::ffi::OsString;
+use std::io::IsTerminal;
+
 use serde::Serialize;
 use serde_json::json;
 
@@ -63,5 +66,33 @@ pub fn print_json<T: Serialize>(value: &T) {
 pub fn debug(message: impl AsRef<str>) {
     if std::env::var_os("TER_DEBUG").is_some_and(|v| !v.is_empty()) {
         eprintln!("debug: {}", message.as_ref());
+    }
+}
+
+/// Whether text on stdout may carry colour: stdout is a terminal and
+/// `NO_COLOR` is unset or empty (<https://no-color.org>). `--json` output
+/// never does.
+pub fn stdout_colour() -> bool {
+    colour_allowed(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR"),
+    )
+}
+
+fn colour_allowed(terminal: bool, no_color: Option<OsString>) -> bool {
+    terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_only_on_a_terminal_without_no_color() {
+        assert!(colour_allowed(true, None));
+        assert!(colour_allowed(true, Some("".into())));
+        assert!(!colour_allowed(true, Some("1".into())));
+        assert!(!colour_allowed(false, None));
+        assert!(!colour_allowed(false, Some("1".into())));
     }
 }
