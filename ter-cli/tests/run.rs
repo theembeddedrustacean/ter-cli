@@ -4756,6 +4756,127 @@ async fn a_paused_live_run_holds_its_time_and_its_limit_moves_on_when_it_resumes
     );
 }
 
+/// The events of `events` for `secs` seconds, each with when it came.
+async fn events_for(
+    events: &mut LiveStream,
+    secs: f64,
+) -> Vec<(std::time::Instant, String, Value)> {
+    let until = std::time::Instant::now() + Duration::from_secs_f64(secs);
+    let mut got = Vec::new();
+    while let Ok(Some((name, data))) = tokio::time::timeout_at(until.into(), events.next()).await {
+        got.push((std::time::Instant::now(), name, data));
+    }
+    got
+}
+
+/// The `time` events of `got`: when each came and its board time.
+fn times_of(got: &[(std::time::Instant, String, Value)]) -> Vec<(std::time::Instant, f64)> {
+    got.iter()
+        .filter(|(_, name, _)| name == "time")
+        .map(|(at, _, data)| (*at, data["t_ms"].as_f64().unwrap()))
+        .collect()
+}
+
+/// While the board runs, the page is told the board's own time about
+/// every 250 ms, pin change or not, at the board's speed and not the wall
+/// clock's: none while it is paused, one as it pauses and one just before
+/// the end, none after.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_run_tells_the_page_the_boards_time_four_times_a_second() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    // The board runs at half the wall clock's speed.
+    std::fs::write(m.sim86_bin().join("speed"), "0.5").unwrap();
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("time").await;
+
+    let running = times_of(&events_for(&mut events, 3.0).await);
+    assert!(
+        (10..=14).contains(&running.len()),
+        "{} in 3 s",
+        running.len()
+    );
+    for pair in running.windows(2) {
+        let wall = pair[1].0.duration_since(pair[0].0).as_secs_f64() * 1e3;
+        assert!(wall >= 150.0, "two time events {wall:.0} ms apart");
+        assert!(
+            pair[1].1 > pair[0].1,
+            "the board's time only grows: {pair:?}"
+        );
+    }
+    let (first, last) = (running[0], running[running.len() - 1]);
+    let ratio = (last.1 - first.1) / (last.0.duration_since(first.0).as_secs_f64() * 1e3);
+    assert!(
+        (0.4..=0.6).contains(&ratio),
+        "board ms per wall ms {ratio:.3}"
+    );
+
+    let (status, paused) = served.live_post(&id, "pause", json!({})).await;
+    assert_eq!(status, 200, "{paused}");
+    let (time, _) = events.until("time").await;
+    assert_eq!(
+        time,
+        json!({"t_ms": paused["t_ms"]}),
+        "the time as it pauses"
+    );
+    let (_, between) = events.until("paused").await;
+    assert!(between.is_empty(), "{between:?}");
+    let held = events_for(&mut events, 1.5).await;
+    assert!(times_of(&held).is_empty(), "no time while paused: {held:?}");
+
+    let (status, _) = served.live_post(&id, "resume", json!({})).await;
+    assert_eq!(status, 200);
+    let (time, _) = events.until("time").await;
+    assert!(time["t_ms"].as_f64().unwrap() > paused["t_ms"].as_f64().unwrap());
+
+    assert_eq!(
+        served.live_post(&id, "stop", json!({})).await,
+        (200, json!({"ok": true}))
+    );
+    let mut rest = Vec::new();
+    while let Some(event) = events.next().await {
+        rest.push(event);
+    }
+    let names: Vec<&str> = rest.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names.last(), Some(&"ended"), "{names:?}");
+    assert_eq!(
+        names[names.len() - 2],
+        "time",
+        "one just before the end: {names:?}"
+    );
+    assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
+/// A venue that never says the board's time sends no `time` event: ter
+/// never puts the wall clock in its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_run_whose_venue_gives_no_board_time_sends_none() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, &live_blinky());
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("checks").await;
+    let mut got = events_for(&mut events, 1.0).await;
+    assert_eq!(
+        served.live_post(&id, "stop", json!({})).await,
+        (200, json!({"ok": true}))
+    );
+    while let Some((name, data)) = events.next().await {
+        got.push((std::time::Instant::now(), name, data));
+    }
+    assert_eq!(got.last().map(|e| e.1.as_str()), Some("ended"));
+    assert!(times_of(&got).is_empty(), "{got:?}");
+}
+
 /// The page starts the board again from its time 0: a new sim86 run with
 /// the program already built, under the same live run. A reset before the
 /// check's window has run leaves one attempt to post, from the first run

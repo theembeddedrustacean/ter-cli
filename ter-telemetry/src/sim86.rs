@@ -45,7 +45,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 10;
+pub const HELPER_VERSION: u64 = 11;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -819,6 +819,9 @@ pub enum LiveLine {
         source: String,
         line: String,
     },
+    /// How far the board is, `t_ns` of simulated time: said after each
+    /// look at the board that finds it further on, pin change or not.
+    Time { t_ns: u64 },
     /// The check's window, once its time is up: the shape a `run`
     /// answers with.
     Recording(Box<Answer>),
@@ -874,6 +877,9 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
             t_ms: v.get("t_ms")?.as_f64()?,
             source: text("source")?,
             line: text("line")?,
+        }),
+        Some("time") => Some(LiveLine::Time {
+            t_ns: v.get("t_ns")?.as_u64()?,
         }),
         Some("recording") => serde_json::from_value(v)
             .ok()
@@ -1848,6 +1854,13 @@ mod tests {
                 volts: Some(1.65)
             })
         );
+        assert_eq!(
+            live_line(r#"{"ev": "time", "t_ns": 2500000000}"#),
+            Some(LiveLine::Time {
+                t_ns: 2_500_000_000
+            })
+        );
+        assert_eq!(live_line(r#"{"ev": "time", "t_ns": "soon"}"#), None);
         assert_eq!(
             live_line(r#"{"ev": "serial", "t_ms": 12.0, "source": "mcu:uart0", "line": "hi"}"#),
             Some(LiveLine::Serial {

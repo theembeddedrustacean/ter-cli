@@ -31,6 +31,13 @@
 //! board's time just before it was sent: what it brings about comes at or
 //! after that time.
 //!
+//! While the board runs, the stream also says the board's own time,
+//! `time` with `t_ms`, about every quarter of a second, pin change or
+//! not: sim86 may run slower than the wall clock, and the page keeps its
+//! clock with the board's. It is the time the helper last read from
+//! sim86, never the wall clock's. None is sent while the board is
+//! paused; one is sent as it pauses and one just before the end.
+//!
 //! The checks are not judged from the stream. Once the check's window has
 //! run, its recording is read back in full, written to the run folder,
 //! judged and posted, exactly as `ter run --sim sim86` does; the board
@@ -172,6 +179,58 @@ impl State {
         self.paused_ms = self.paused_ms.saturating_add(paused);
         self.ends_at = self.ends_at.saturating_add(paused);
         true
+    }
+}
+
+/// How often the page is told the board's time while it runs.
+const TIME_EVERY: Duration = Duration::from_millis(250);
+/// The closest two `time` events may come: a late tick and the one after
+/// it do not send two at once.
+const TIME_CLOSEST: Duration = Duration::from_millis(200);
+
+/// The board's own time as the helper last read it from sim86, and what
+/// of it the page has been sent.
+#[derive(Debug, Default)]
+struct BoardTime {
+    /// The latest board time heard, in ms.
+    heard: Option<f64>,
+    /// The latest board time sent, in ms, and when.
+    sent: Option<(f64, Instant)>,
+}
+
+impl BoardTime {
+    fn heard(&mut self, t_ms: f64) {
+        if self.heard.is_none_or(|h| t_ms > h) {
+            self.heard = Some(t_ms);
+        }
+    }
+
+    /// The `time` event due at `now` while the board runs: its time when
+    /// that moved on since the last one sent, at most one per
+    /// [`TIME_CLOSEST`].
+    fn due(&mut self, now: Instant) -> Option<Value> {
+        let t_ms = self.heard?;
+        if let Some((sent, at)) = self.sent
+            && (t_ms <= sent || now.duration_since(at) < TIME_CLOSEST)
+        {
+            return None;
+        }
+        Some(self.sent_at(t_ms, now))
+    }
+
+    /// The `time` event at `t_ms`, sent whatever was sent before: as the
+    /// board pauses, and at the end.
+    fn sent_at(&mut self, t_ms: f64, now: Instant) -> Value {
+        self.heard(t_ms);
+        self.sent = Some((t_ms, now));
+        json!({"t_ms": t_ms})
+    }
+
+    /// The `time` event at the end: the board's last time, when it was
+    /// ever heard.
+    fn last(&mut self, now: Instant) -> Option<Value> {
+        let t_ms = self.heard?;
+        Some(self.sent_at(t_ms, now))
     }
 }
 
@@ -559,6 +618,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             started_text,
             nets,
             said,
+            board: BoardTime::default(),
         }
         .run(over_tx),
     );
@@ -591,8 +651,10 @@ struct Drive {
     stimuli: Vec<Stimulus>,
     started_text: String,
     nets: BTreeMap<String, (String, Option<String>)>,
-    /// What the helper printed, less the pins and the serial lines.
+    /// What the helper printed, less the pins, the serial lines and the
+    /// board's time.
     said: String,
+    board: BoardTime,
 }
 
 /// Ends the run for whoever follows it, whatever happens to the task
@@ -638,7 +700,8 @@ impl Drive {
         // still followed and stopped meanwhile.
         let mut posting: Option<tokio::task::JoinHandle<Value>> = None;
         let mut began = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(TIME_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut program = ProgramLines::new(&self.venue.plan);
         let mut asked: Option<(&'static str, Instant)> = None;
         let mut sim_reason = None;
@@ -669,6 +732,7 @@ impl Drive {
                                 self.live.send("serial", json!({"t_ms": t_ms, "line": plain}));
                             }
                         }
+                        Some(LiveLine::Time { t_ns }) => self.board.heard(t_ns as f64 / 1e6),
                         other => {
                             self.said.push_str(&line);
                             self.said.push('\n');
@@ -690,6 +754,7 @@ impl Drive {
                                         // A new board from its time 0: what
                                         // the old one did is not its own.
                                         program = ProgramLines::new(&self.venue.plan);
+                                        self.board = BoardTime::default();
                                         began = Instant::now();
                                         sim_reason = None;
                                         // The old run's post goes on, unsent.
@@ -753,6 +818,11 @@ impl Drive {
                         } else if state.listeners == 0 && state.alone_since.elapsed() >= unwatched() {
                             Some("page-gone")
                         } else {
+                            if state.paused.is_none()
+                                && let Some(data) = self.board.due(Instant::now())
+                            {
+                                self.live.send("time", data);
+                            }
                             None
                         }
                     }
@@ -785,6 +855,9 @@ impl Drive {
         // attempt: it is dropped unposted.
         drop(self.built.take());
         let (reason, detail) = ended_as(asked.map(|(reason, _)| reason), failure, sim_reason);
+        if let Some(data) = self.board.last(Instant::now()) {
+            self.live.send("time", data);
+        }
         ending.end(reason, &detail);
     }
 
@@ -808,6 +881,8 @@ impl Drive {
                                 .saturating_sub(state.paused_ms);
                             let data = json!({"t_ms": t_ms, "pause_ends_at": unix_ms().saturating_add(left)});
                             state.paused = Some((Instant::now(), data.clone()));
+                            self.live
+                                .send("time", self.board.sent_at(t_ms, Instant::now()));
                             self.live.send("paused", data);
                         }
                         let (_, data) = state.paused.as_ref().expect("paused");
@@ -1472,6 +1547,40 @@ mod tests {
             refused(&[], &action("btn1", "pressed")).as_deref(),
             Some("No part of this board takes events.")
         );
+    }
+
+    #[test]
+    fn the_boards_time_is_sent_as_it_moves_on_and_never_closer_than_200_ms() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut board = BoardTime::default();
+        // Nothing heard, nothing sent, not even at the end.
+        assert_eq!(board.due(at(0)), None);
+        assert_eq!(board.last(at(0)), None);
+
+        board.heard(12.5);
+        assert_eq!(board.due(at(250)), Some(json!({"t_ms": 12.5})));
+        // The board has not moved on: nothing new to say.
+        assert_eq!(board.due(at(500)), None);
+        // Ten looks within one tick: one event, with the latest time.
+        for t in 1..=10 {
+            board.heard(12.5 + f64::from(t) * 15.0);
+        }
+        assert_eq!(board.due(at(750)), Some(json!({"t_ms": 162.5})));
+        // A late tick and the one right after it send one, not two.
+        board.heard(300.0);
+        assert_eq!(board.due(at(1_100)), Some(json!({"t_ms": 300.0})));
+        board.heard(310.0);
+        assert_eq!(board.due(at(1_120)), None);
+        assert_eq!(board.due(at(1_350)), Some(json!({"t_ms": 310.0})));
+        // A time from before the latest heard is not a step back.
+        board.heard(100.0);
+        assert_eq!(board.due(at(1_600)), None);
+
+        // As the board pauses, and at the end, whatever was sent before.
+        assert_eq!(board.sent_at(320.0, at(1_610)), json!({"t_ms": 320.0}));
+        assert_eq!(board.due(at(1_900)), None, "paused at the time sent");
+        assert_eq!(board.last(at(1_910)), Some(json!({"t_ms": 320.0})));
     }
 
     #[tokio::test]

@@ -21,6 +21,8 @@ part's chip signal names when sim86's catalog gives them, and the
 "serial" as they happen (pins of the request's "watch" and "show" nets;
 on an analog net each "pin" also carries its "volts", said when they
 change and at most once per 50 ms of simulated time),
+"time" with the board's simulated time ("t_ns") after each look at
+the board that finds it further on (ten times a second or so),
 "recording" once the check's time is up (its window in full, in the shape
 `run` answers with; a run that ends sooner has none) and "ended". It runs with no simulated-time limit and stops the run when it
 reads the line `stop` on standard input, or when standard input closes, so
@@ -64,7 +66,7 @@ import threading
 import time
 import warnings
 
-HELPER = 10
+HELPER = 11
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -989,6 +991,7 @@ def live(request):
         lines_said = 0
         recorded = False
         now_ns = 0
+        time_said = 0
         looked = time.monotonic()
         while True:
             if told.stop.wait(POLL_S):
@@ -1017,6 +1020,7 @@ def live(request):
                 lines_said = 0
                 recorded = False
                 now_ns = 0
+                time_said = 0
                 looked = time.monotonic()
                 continue
             try:
@@ -1043,6 +1047,9 @@ def live(request):
                     else:
                         now_ns = run.status().time_ns
                     looked = wall
+                    if now_ns > time_said:
+                        say({"ev": "time", "t_ns": now_ns})
+                        time_said = now_ns
                 lines = run.serial.lines
                 for line in lines[lines_said:]:
                     say({"ev": "serial", "t_ms": float(line.t), "source": str(line.source), "line": str(line.line)})
