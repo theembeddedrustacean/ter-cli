@@ -580,6 +580,9 @@ struct ShowOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     check_yaml: Option<PathBuf>,
     has_check: bool,
+    /// The check file's requirements, in file order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    requirements: Vec<ShownRequirement>,
     checks: Vec<ShownCheck>,
     /// The modes a run can pass it in: `hardware`, `simulation`, both or
     /// neither.
@@ -590,8 +593,17 @@ struct ShowOut {
 }
 
 #[derive(Serialize)]
+struct ShownRequirement {
+    id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
 struct ShownCheck {
     id: String,
+    /// The requirement it tests, when the file has requirements.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    req: Option<String>,
     kind: &'static str,
     /// Whether a bare board can grade it (serial only, no `setup:`).
     board_grades: bool,
@@ -701,6 +713,7 @@ fn describe(shown: Shown) -> Result<ShowOut, CliError> {
                     path: Some(dir),
                     check_yaml,
                     has_check: false,
+                    requirements: vec![],
                     checks: vec![],
                     passes_in: vec![],
                     sim_venues: vec![],
@@ -720,6 +733,7 @@ fn describe(shown: Shown) -> Result<ShowOut, CliError> {
                 path: None,
                 check_yaml: None,
                 has_check: false,
+                requirements: vec![],
                 checks: vec![],
                 passes_in: vec![],
                 sim_venues: vec![],
@@ -753,6 +767,14 @@ fn describe(shown: Shown) -> Result<ShowOut, CliError> {
     }
     let simulation = !out.sim_venues.is_empty();
     out.has_check = true;
+    out.requirements = file
+        .requirements
+        .iter()
+        .map(|(id, text)| ShownRequirement {
+            id: id.clone(),
+            text: text.clone(),
+        })
+        .collect();
     out.checks = file
         .checks
         .iter()
@@ -760,6 +782,7 @@ fn describe(shown: Shown) -> Result<ShowOut, CliError> {
             let board_grades = file.board_grades(c);
             ShownCheck {
                 id: c.id.clone(),
+                req: c.req.clone(),
                 kind: c.kind_name(),
                 board_grades,
                 graded: graded_where(board_grades, c.pin().is_some(), hardware, simulation),
@@ -853,13 +876,39 @@ fn print_show(out: &ShowOut) {
             ),
             None => println!("  checks  from the site (not fetched)"),
         }
+        if !out.requirements.is_empty() {
+            println!("  requirements");
+            let width = out
+                .requirements
+                .iter()
+                .map(|r| r.id.len())
+                .max()
+                .unwrap_or(0);
+            for r in &out.requirements {
+                println!("    {:<width$}  {}", r.id, r.text);
+            }
+        }
         let width = out.checks.iter().map(|c| c.id.len()).max().unwrap_or(0);
         let kind_width = out.checks.iter().map(|c| c.kind.len()).max().unwrap_or(0);
+        let req_width = out
+            .checks
+            .iter()
+            .filter_map(|c| c.req.as_ref().map(String::len))
+            .max();
         for c in &out.checks {
-            println!(
-                "    {:<width$}  {:<kind_width$}  {}",
-                c.id, c.kind, c.graded
-            );
+            match req_width {
+                Some(rw) => println!(
+                    "    {:<rw$}  {:<width$}  {:<kind_width$}  {}",
+                    c.req.as_deref().unwrap_or(""),
+                    c.id,
+                    c.kind,
+                    c.graded
+                ),
+                None => println!(
+                    "    {:<width$}  {:<kind_width$}  {}",
+                    c.id, c.kind, c.graded
+                ),
+            }
         }
     }
     println!("{}", out.summary);

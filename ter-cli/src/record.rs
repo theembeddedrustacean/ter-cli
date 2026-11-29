@@ -10,7 +10,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use ter_check::{CheckStatus, CheckVerdict};
 use ter_sdk::project::TerToml;
-use ter_sdk::run::{RunRecord, TAIL_LIMIT, tail, transcript_with_code};
+use ter_sdk::run::{CheckResult, RunRecord, TAIL_LIMIT, tail, transcript_with_code};
 use ter_telemetry::VenueFailure;
 
 use crate::output::CliError;
@@ -121,6 +121,7 @@ pub fn assemble(ctx: RunContext<'_>, outcome: &Outcome) -> RunRecord {
                 .collect();
             record.checks_seen = Some(count(seen.len()));
             record.checks_total = Some(count(verdicts.len()));
+            record.checks = verdicts.iter().map(check_result).collect();
             record.transcript_tail = Some(tail(transcript, TAIL_LIMIT).to_string());
             record.check_status =
                 if let Some(v) = seen.iter().find(|v| v.status == CheckStatus::Fail) {
@@ -143,9 +144,29 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// The run record's `first_failure`: `{id, expected, observed}` as JSON.
+/// The run record's `first_failure`: `{id, expected, observed}` as JSON,
+/// and the check's `req` when it has one.
 pub fn first_failure(v: &CheckVerdict) -> String {
-    serde_json::json!({"id": v.id, "expected": v.expected, "observed": v.observed}).to_string()
+    let mut out = serde_json::json!({"id": v.id, "expected": v.expected, "observed": v.observed});
+    if let Some(req) = &v.req {
+        out["req"] = serde_json::json!(req);
+    }
+    out.to_string()
+}
+
+fn check_result(v: &CheckVerdict) -> CheckResult {
+    CheckResult {
+        id: v.id.clone(),
+        req: v.req.clone(),
+        status: match v.status {
+            CheckStatus::Pass => "pass",
+            CheckStatus::Fail => "fail",
+            CheckStatus::NotObservable => "not_observable",
+        }
+        .into(),
+        expected: v.expected.clone(),
+        observed: v.observed.clone(),
+    }
 }
 
 /// sha256 of the built program, lowercase hex.
@@ -249,6 +270,8 @@ mod tests {
     fn v(id: &str, status: CheckStatus) -> CheckVerdict {
         CheckVerdict {
             id: id.into(),
+            req: None,
+            requirement: None,
             status,
             expected: format!("{id} expected"),
             observed: format!("{id} observed"),
@@ -300,6 +323,45 @@ mod tests {
         let r = checked(vec![v("a", Pass), v("b", NotObservable)]);
         assert_eq!(r.check_status, "passed");
         assert_eq!((r.checks_seen, r.checks_total), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn each_checks_result_is_sent_with_its_req() {
+        let with = |id: &str, req: &str, status| CheckVerdict {
+            req: Some(req.into()),
+            requirement: Some(format!("{req} text")),
+            ..v(id, status)
+        };
+        // The board's partial pass: what it could not judge is sent as such.
+        let r = checked(vec![
+            with("banner", "R1", Pass),
+            with("high", "R2", NotObservable),
+        ]);
+        assert_eq!(r.check_status, "passed");
+        assert_eq!((r.checks_seen, r.checks_total), (Some(1), Some(2)));
+        let result = |id: &str, req: &str, status: &str| CheckResult {
+            id: id.into(),
+            req: Some(req.into()),
+            status: status.into(),
+            expected: format!("{id} expected"),
+            observed: format!("{id} observed"),
+        };
+        assert_eq!(
+            r.checks,
+            vec![
+                result("banner", "R1", "pass"),
+                result("high", "R2", "not_observable")
+            ]
+        );
+        let r = checked(vec![with("banner", "R1", Pass), with("high", "R2", Fail)]);
+        let ff: serde_json::Value =
+            serde_json::from_str(r.first_failure.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            ff,
+            serde_json::json!({"id": "high", "req": "R2", "expected": "high expected", "observed": "high observed"})
+        );
+        // A file without requirements sends its results with no req.
+        assert_eq!(checked(vec![v("a", Pass)]).checks[0].req, None);
     }
 
     #[test]

@@ -24,7 +24,8 @@ pub struct RunRecord {
     pub build_status: String,
     /// `passed`, `failed` or `not_run`.
     pub check_status: String,
-    /// `{id, expected, observed}` as a JSON string.
+    /// `{id, expected, observed}` as a JSON string, with `req` when the
+    /// check tests a named requirement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,7 +40,25 @@ pub struct RunRecord {
     pub checks_seen: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks_total: Option<u32>,
+    /// Each check's result, and the requirement it tests when the check
+    /// file names requirements, in check.yaml order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckResult>,
     pub cli_version: String,
+}
+
+/// One check of a run, as the run record carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req: Option<String>,
+    /// `pass`, `fail` or `not_observable`.
+    pub status: String,
+    #[serde(default)]
+    pub expected: String,
+    #[serde(default)]
+    pub observed: String,
 }
 
 /// The site's answer to `run`.
@@ -311,6 +330,7 @@ mod tests {
             "compiler_tail",
             "elf_sha256",
             "checks_total",
+            "checks",
         ] {
             assert!(v.get(absent).is_none(), "{absent} sent: {v}");
         }

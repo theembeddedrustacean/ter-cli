@@ -805,10 +805,16 @@ fn failure(outcome: &Outcome, log_path: &Path, recording: &Path) -> Option<CliEr
             .map(|v| {
                 CliError::new(
                     "check_failed",
-                    format!(
-                        "Check {} failed: expected {}, observed {}.",
-                        v.id, v.expected, v.observed
-                    ),
+                    match &v.req {
+                        Some(req) => format!(
+                            "Check {} ({req}) failed: expected {}, observed {}.",
+                            v.id, v.expected, v.observed
+                        ),
+                        None => format!(
+                            "Check {} failed: expected {}, observed {}.",
+                            v.id, v.expected, v.observed
+                        ),
+                    },
                 )
             }),
         Outcome::Built | Outcome::NoCheck => None,
@@ -845,9 +851,14 @@ fn answer_json(
 /// (not when the board-pass line will say it).
 fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bool) {
     let width = verdicts.iter().map(|v| v.id.len()).max().unwrap_or(0);
+    let req_width = verdicts
+        .iter()
+        .filter_map(|v| v.req.as_ref().map(String::len))
+        .max()
+        .unwrap_or(0);
     let colour = stdout_colour();
     for v in verdicts {
-        println!("{}", verdict_line(v, width, colour));
+        println!("{}", verdict_line(v, req_width, width, colour));
     }
     if let Some(line) = partial_line(verdicts, sim_allowed, point_at_sim) {
         println!("{line}");
@@ -855,15 +866,27 @@ fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bo
 }
 
 /// One check's line: its verdict word, id, what was expected and what was
-/// observed, with the id padded to `width`.
-fn verdict_line(v: &CheckVerdict, width: usize, colour: bool) -> String {
-    format!(
-        "  {}  {:<width$}  expected {}; observed {}",
-        verdict_word(v.status, colour),
-        v.id,
-        v.expected,
-        v.observed
-    )
+/// observed, with the id padded to `width`. A check that tests a
+/// requirement has its id (padded to `req_width`) after the word and its
+/// text after the check's id.
+fn verdict_line(v: &CheckVerdict, req_width: usize, width: usize, colour: bool) -> String {
+    let word = verdict_word(v.status, colour);
+    match &v.req {
+        Some(req) => format!(
+            "  {word}  {req:<req_width$}  {:<width$}  {}: expected {}; observed {}",
+            v.id,
+            v.requirement
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('.'),
+            v.expected,
+            v.observed
+        ),
+        None => format!(
+            "  {word}  {:<width$}  expected {}; observed {}",
+            v.id, v.expected, v.observed
+        ),
+    }
 }
 
 /// The verdict word padded to its column: pass in green, FAIL in bold red,
@@ -1089,6 +1112,8 @@ mod tests {
     fn a_partial_pass_says_it_cannot_complete_the_exercise() {
         let v = |id: &str, status| CheckVerdict {
             id: id.into(),
+            req: None,
+            requirement: None,
             status,
             expected: String::new(),
             observed: String::new(),
@@ -1163,6 +1188,8 @@ mod tests {
     fn verdict_words_line_up_with_or_without_colour() {
         let v = |id: &str, status| CheckVerdict {
             id: id.into(),
+            req: None,
+            requirement: None,
             status,
             expected: "high".into(),
             observed: "low".into(),
@@ -1173,14 +1200,14 @@ mod tests {
             (CheckStatus::NotObservable, "not graded"),
         ] {
             let check = v("led_on", status);
-            let plain = verdict_line(&check, 9, false);
+            let plain = verdict_line(&check, 0, 9, false);
             // The plain line is the one ter printed before colour.
             assert_eq!(
                 plain,
                 format!("  {word:<10}  {:<9}  expected high; observed low", "led_on")
             );
             assert!(!plain.contains('\u{1b}'), "{plain}");
-            let coloured = verdict_line(&check, 9, true);
+            let coloured = verdict_line(&check, 0, 9, true);
             assert!(coloured.contains('\u{1b}'), "{coloured}");
             assert_eq!(ter_telemetry::strip_ansi(&coloured), plain);
             let word_cell = verdict_word(status, true);
@@ -1200,6 +1227,41 @@ mod tests {
         assert_eq!(
             verdict_word(CheckStatus::NotObservable, true),
             "\u{1b}[33mnot graded\u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn a_check_that_tests_a_requirement_says_which() {
+        let v = CheckVerdict {
+            id: "reads-high".into(),
+            req: Some("R2".into()),
+            requirement: Some("Turning the dial to the top raises the reading.".into()),
+            status: CheckStatus::Fail,
+            expected: "2900..3300 mV between 3500 and 5000 ms".into(),
+            observed: "1650 mV at 3612 ms".into(),
+        };
+        assert_eq!(
+            verdict_line(&v, 3, 10, false),
+            "  FAIL        R2   reads-high  Turning the dial to the top raises the reading: \
+             expected 2900..3300 mV between 3500 and 5000 ms; observed 1650 mV at 3612 ms"
+        );
+        let coloured = verdict_line(&v, 3, 10, true);
+        assert_eq!(
+            ter_telemetry::strip_ansi(&coloured),
+            verdict_line(&v, 3, 10, false)
+        );
+        let err = failure(
+            &Outcome::Checked {
+                verdicts: vec![v],
+                transcript: String::new(),
+            },
+            Path::new("log"),
+            Path::new("rec"),
+        )
+        .unwrap();
+        assert!(
+            err.message
+                .starts_with("Check reads-high (R2) failed: expected 2900..3300 mV")
         );
     }
 }
