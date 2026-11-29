@@ -571,6 +571,9 @@ struct Moment {
     clause: String,
     /// The end of a short tap: said as the press it ends.
     tap_end: bool,
+    /// A press held long enough to be let go as a moment of its own: when
+    /// it is let go.
+    let_go_ms: Option<u64>,
 }
 
 /// A tap shorter than this is one moment, its press.
@@ -586,16 +589,25 @@ fn moments(file: &CheckFile) -> Vec<Moment> {
                 hold_ms,
             } => {
                 let l = file.label(pin);
+                let until = match hold_ms {
+                    Some(hold) => Some(at_ms + hold),
+                    None => file.setup[i + 1..].iter().find_map(|s| match s {
+                        Setup::Release { pin: p, at_ms: t } if p == pin && t >= at_ms => Some(*t),
+                        _ => None,
+                    }),
+                };
                 out.push(Moment {
                     at_ms: *at_ms,
                     clause: format!("{l} is pressed"),
                     tap_end: false,
+                    let_go_ms: until.filter(|t| t - at_ms >= TAP_MS),
                 });
                 if let Some(hold) = hold_ms {
                     out.push(Moment {
                         at_ms: at_ms + hold,
                         clause: format!("{l} is let go"),
                         tap_end: *hold < TAP_MS,
+                        let_go_ms: None,
                     });
                 }
             }
@@ -612,12 +624,14 @@ fn moments(file: &CheckFile) -> Vec<Moment> {
                     at_ms: *at_ms,
                     clause: format!("{} is let go", file.label(pin)),
                     tap_end: pressed.is_some_and(|t| at_ms - t < TAP_MS),
+                    let_go_ms: None,
                 });
             }
             Setup::Set { pin, value, at_ms } => out.push(Moment {
                 at_ms: *at_ms,
                 clause: format!("{} is set to {}", file.label(pin), num(*value)),
                 tap_end: false,
+                let_go_ms: None,
             }),
         }
     }
@@ -657,7 +671,10 @@ fn held(file: &CheckFile, a: u64, b: Option<u64>) -> Option<&str> {
 const CLOSE_MS: u64 = 50;
 
 /// When a window is: "in the first 0.69 s", "while B1 is held down", "in
-/// the 0.29 s after B1 is pressed at 0.7 s". `loose`: a window that
+/// the 0.29 s after B1 is pressed at 0.7 s", "from 7.85 to 9.64 s, as B1
+/// is pressed at 9.05 s and let go at 9.2 s" (a window that holds both
+/// edges of a press names both, the press alone would hide the let go
+/// the board may answer to). `loose`: a window that
 /// opens in the first 0.3 s after reset, with nothing before it, is said
 /// as the first part of the run (a rate or a width, not a single moment).
 fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
@@ -669,8 +686,12 @@ fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
         .iter()
         .find(|m| m.at_ms > a && m.at_ms <= b && !m.tap_end)
     {
+        let let_go = match m.let_go_ms {
+            Some(t) if t <= b => format!(" and let go at {} s", secs(t)),
+            _ => String::new(),
+        };
         return format!(
-            "from {} to {} s, as {} at {} s",
+            "from {} to {} s, as {} at {} s{let_go}",
             secs(a),
             secs(b),
             m.clause,
@@ -1392,6 +1413,43 @@ mod tests {
         assert_eq!(
             expected(&still, &still.checks[0]),
             "does not blink, from 0.5 to 0.9 s after reset"
+        );
+    }
+
+    #[test]
+    fn a_window_that_holds_a_press_and_its_let_go_names_both() {
+        let at = |setup: &str, w: &str| {
+            let f = file(
+                setup,
+                &format!(
+                    "  - id: c\n    pin: user_led\n    edge_count: {{ min: 4, max: 4 }}\n    window_ms: {w}\n"
+                ),
+            );
+            expected(&f, &f.checks[0])
+        };
+        let held = "setup:\n  - press: user_button\n    at_ms: 9050\n    hold_ms: 150\n";
+        assert_eq!(
+            at(held, "[7850, 9640]"),
+            "turns on or off 4 times, from 7.85 to 9.64 s, as B1 is pressed at 9.05 s and let go at 9.2 s"
+        );
+        // A release of its own is the same let go.
+        let released = "setup:\n  - press: user_button\n    at_ms: 9050\n  - release: user_button\n    at_ms: 9200\n";
+        assert_eq!(at(released, "[7850, 9640]"), at(held, "[7850, 9640]"));
+        // Only the let go in the window: it alone.
+        assert_eq!(
+            at(held, "[9100, 9640]"),
+            "turns on or off 4 times, from 9.1 to 9.64 s, as B1 is let go at 9.2 s"
+        );
+        // Let go after the window: the press alone, as before.
+        assert_eq!(
+            at(held, "[7850, 9150]"),
+            "turns on or off 4 times, from 7.85 to 9.15 s, as B1 is pressed at 9.05 s"
+        );
+        // A short tap is still one moment, its press.
+        let tap = "setup:\n  - press: user_button\n    at_ms: 9050\n    hold_ms: 50\n";
+        assert_eq!(
+            at(tap, "[7850, 9640]"),
+            "turns on or off 4 times, from 7.85 to 9.64 s, as B1 is pressed at 9.05 s"
         );
     }
 
