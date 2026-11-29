@@ -10,11 +10,15 @@ ended_at = "2026-09-27T12:00:09Z"
 [[verdict]]
 id = "banner"
 status = "pass"
-expected = '"Hello world!" on serial within 2000 ms'
-observed = "printed between 400 and 450 ms"
+expected = 'prints "Hello world!", in the first 2 s'
+observed = 'the program printed "Hello world!" at 0.4 s'
+expected_raw = '"Hello world!" on serial within 2000 ms'
+observed_raw = "printed between 400 and 450 ms"
 
 [[verdict]]
 id = "blink-rate"
 status = "pass"
-expected = "1.8 to 2.2 toggles per second between 600 and 6600 ms"
-observed = "2 toggles per second (12 level changes)"
+expected = "blinks 0.9 to 1.1 times a second, from 0.6 to 6.6 s after reset"
+observed = "user_led blinked about once a second (on for 0.5 s each time)"
+expected_raw = "1.8 to 2.2 toggles per second between 600 and 6600 ms"
+observed_raw = "2 toggles per second (12 level changes)"

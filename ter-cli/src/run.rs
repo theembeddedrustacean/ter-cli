@@ -807,12 +807,12 @@ fn failure(outcome: &Outcome, log_path: &Path, recording: &Path) -> Option<CliEr
                     "check_failed",
                     match &v.req {
                         Some(req) => format!(
-                            "Check {} ({req}) failed: expected {}, observed {}.",
-                            v.id, v.expected, v.observed
+                            "Check {} ({req}) failed. Seen: {}. Expected: {}.",
+                            v.id, v.observed, v.expected
                         ),
                         None => format!(
-                            "Check {} failed: expected {}, observed {}.",
-                            v.id, v.expected, v.observed
+                            "Check {} failed. Seen: {}. Expected: {}.",
+                            v.id, v.observed, v.expected
                         ),
                     },
                 )
@@ -865,27 +865,53 @@ fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bo
     }
 }
 
-/// One check's line: its verdict word, id, what was expected and what was
-/// observed, with the id padded to `width`. A check that tests a
-/// requirement has its id (padded to `req_width`) after the word and its
-/// text after the check's id.
+/// One check's lines: its verdict word, id, and what the run showed in
+/// board words, with the id padded to `width`. A check that tests a
+/// requirement has its id (padded to `req_width`) after the word and the
+/// requirement after the check's id, and what the run showed on the next
+/// line, under the id. A failed check says what was seen, then what was
+/// expected, then the author's hint, if it has one, on a line of its own.
 fn verdict_line(v: &CheckVerdict, req_width: usize, width: usize, colour: bool) -> String {
     let word = verdict_word(v.status, colour);
-    match &v.req {
-        Some(req) => format!(
-            "  {word}  {req:<req_width$}  {:<width$}  {}: expected {}; observed {}",
-            v.id,
-            v.requirement
+    let said = match v.status {
+        CheckStatus::Pass => format!("Seen: {}.", v.observed),
+        CheckStatus::Fail => format!("Seen: {}. Expected: {}.", v.observed, v.expected),
+        CheckStatus::NotObservable => {
+            format!("Expected: {}. {}.", v.expected, capitalised(&v.observed))
+        }
+    };
+    let (mut out, indent) = match &v.req {
+        Some(req) => {
+            let requirement = v
+                .requirement
                 .as_deref()
-                .unwrap_or_default()
-                .trim_end_matches('.'),
-            v.expected,
-            v.observed
+                .map(sentence)
+                .filter(|text| text != ".")
+                .unwrap_or_default();
+            let line = format!(
+                "  {word}  {req:<req_width$}  {:<width$}  {requirement}",
+                v.id
+            );
+            let indent = " ".repeat(2 + 10 + 2 + req_width + 2);
+            (format!("{}\n{indent}{said}", line.trim_end()), indent)
+        }
+        None => (
+            format!("  {word}  {:<width$}  {said}", v.id),
+            " ".repeat(14),
         ),
-        None => format!(
-            "  {word}  {:<width$}  expected {}; observed {}",
-            v.id, v.expected, v.observed
-        ),
+    };
+    if let Some(hint) = v.hint.as_deref().filter(|_| v.status == CheckStatus::Fail) {
+        out.push_str(&format!("\n{indent}Hint: {hint}"));
+    }
+    out
+}
+
+/// `text` with its first letter in capitals.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -1117,6 +1143,9 @@ mod tests {
             status,
             expected: String::new(),
             observed: String::new(),
+            expected_raw: String::new(),
+            observed_raw: String::new(),
+            hint: None,
         };
         use CheckStatus::{Fail, NotObservable, Pass};
         let some = [
@@ -1191,21 +1220,32 @@ mod tests {
             req: None,
             requirement: None,
             status,
-            expected: "high".into(),
-            observed: "low".into(),
+            expected: "led on the whole time, in the first 1 s".into(),
+            observed: "led was still off at 0.5 s".into(),
+            expected_raw: "high".into(),
+            observed_raw: "low".into(),
+            hint: None,
         };
-        for (status, word) in [
-            (CheckStatus::Pass, "pass"),
-            (CheckStatus::Fail, "FAIL"),
-            (CheckStatus::NotObservable, "not graded"),
+        for (status, word, said) in [
+            (
+                CheckStatus::Pass,
+                "pass",
+                "Seen: led was still off at 0.5 s.",
+            ),
+            (
+                CheckStatus::Fail,
+                "FAIL",
+                "Seen: led was still off at 0.5 s. Expected: led on the whole time, in the first 1 s.",
+            ),
+            (
+                CheckStatus::NotObservable,
+                "not graded",
+                "Expected: led on the whole time, in the first 1 s. Led was still off at 0.5 s.",
+            ),
         ] {
             let check = v("led_on", status);
             let plain = verdict_line(&check, 0, 9, false);
-            // The plain line is the one ter printed before colour.
-            assert_eq!(
-                plain,
-                format!("  {word:<10}  {:<9}  expected high; observed low", "led_on")
-            );
+            assert_eq!(plain, format!("  {word:<10}  {:<9}  {said}", "led_on"));
             assert!(!plain.contains('\u{1b}'), "{plain}");
             let coloured = verdict_line(&check, 0, 9, true);
             assert!(coloured.contains('\u{1b}'), "{coloured}");
@@ -1230,20 +1270,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_check_that_tests_a_requirement_says_which() {
-        let v = CheckVerdict {
+    fn reads_high(status: CheckStatus, hint: Option<&str>) -> CheckVerdict {
+        CheckVerdict {
             id: "reads-high".into(),
             req: Some("R2".into()),
             requirement: Some("Turning the dial to the top raises the reading.".into()),
-            status: CheckStatus::Fail,
-            expected: "2900..3300 mV between 3500 and 5000 ms".into(),
-            observed: "1650 mV at 3612 ms".into(),
-        };
+            status,
+            expected: "prints 2900 to 3300 mV, from 3.5 to 5 s".into(),
+            observed: "the program printed \"1650 mV\" at 3.61 s".into(),
+            expected_raw: "2900..3300 mV between 3500 and 5000 ms".into(),
+            observed_raw: "1650 mV at 3612 ms".into(),
+            hint: hint.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_check_that_tests_a_requirement_says_which() {
+        let v = reads_high(CheckStatus::Fail, None);
         assert_eq!(
             verdict_line(&v, 3, 10, false),
-            "  FAIL        R2   reads-high  Turning the dial to the top raises the reading: \
-             expected 2900..3300 mV between 3500 and 5000 ms; observed 1650 mV at 3612 ms"
+            "  FAIL        R2   reads-high  Turning the dial to the top raises the reading.\n\
+             \x20                  Seen: the program printed \"1650 mV\" at 3.61 s. \
+             Expected: prints 2900 to 3300 mV, from 3.5 to 5 s."
         );
         let coloured = verdict_line(&v, 3, 10, true);
         assert_eq!(
@@ -1260,8 +1308,36 @@ mod tests {
         )
         .unwrap();
         assert!(
+            err.message.starts_with(
+                "Check reads-high (R2) failed. Seen: the program printed \"1650 mV\" at 3.61 s. \
+                 Expected: prints 2900 to 3300 mV"
+            ),
+            "{}",
             err.message
-                .starts_with("Check reads-high (R2) failed: expected 2900..3300 mV")
+        );
+    }
+
+    #[test]
+    fn a_failed_check_with_a_hint_prints_it_under_the_check() {
+        let hint = "Read the ADC after the dial moves, not once before the loop.";
+        let failed = verdict_line(&reads_high(CheckStatus::Fail, Some(hint)), 3, 10, false);
+        let lines: Vec<&str> = failed.lines().collect();
+        assert_eq!(lines.len(), 3, "{failed}");
+        assert_eq!(lines[2], format!("{}Hint: {hint}", " ".repeat(19)));
+        assert!(lines[1].starts_with(&" ".repeat(19)), "{failed}");
+        // A passed check never shows a hint, even if the verdict had one.
+        let passed = verdict_line(&reads_high(CheckStatus::Pass, Some(hint)), 3, 10, false);
+        assert!(!passed.contains("Hint"), "{passed}");
+        // Without a requirement the hint sits under the id.
+        let bare = CheckVerdict {
+            req: None,
+            requirement: None,
+            ..reads_high(CheckStatus::Fail, Some(hint))
+        };
+        let line = verdict_line(&bare, 0, 10, false);
+        assert_eq!(
+            line.lines().nth(1),
+            Some(format!("{}Hint: {hint}", " ".repeat(14)).as_str())
         );
     }
 }

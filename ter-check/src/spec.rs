@@ -37,6 +37,23 @@
 //!     min: 2900
 //!     window_ms: [3500, 5000]
 //! ```
+//!
+//! A check may carry a `hint`, one or two sentences from the author that
+//! point at the likely fix, shown when it fails. `labels` names a pin as
+//! the board and the lesson call it, for the sentences that say what a
+//! run saw:
+//!
+//! ```yaml
+//! labels:
+//!   user_led: LD2
+//!   user_button: B1
+//! assert:
+//!   - id: slow-blink
+//!     pin: user_led
+//!     pulse_width_ms: { min: 90, max: 200 }
+//!     window_ms: [250, 690]
+//!     hint: "Count to the largest of the three numbers first."
+//! ```
 
 use std::collections::BTreeSet;
 
@@ -49,6 +66,8 @@ pub struct CheckFile {
     pub timeout_ms: u64,
     /// Requirement id and text, in file order.
     pub requirements: Vec<(String, String)>,
+    /// What the board and the lesson call a pin, in file order.
+    pub labels: Vec<(String, String)>,
     pub setup: Vec<Setup>,
     pub checks: Vec<Check>,
 }
@@ -78,6 +97,8 @@ pub struct Check {
     pub id: String,
     /// The requirement the check tests, an id from `requirements`.
     pub req: Option<String>,
+    /// The author's pointer at the likely fix, shown when the check fails.
+    pub hint: Option<String>,
     pub what: What,
 }
 
@@ -219,6 +240,14 @@ impl CheckFile {
         kinds
     }
 
+    /// What the board calls `pin`: its label, else the pin's own name.
+    pub fn label<'a>(&'a self, pin: &'a str) -> &'a str {
+        self.labels
+            .iter()
+            .find(|(p, _)| p == pin)
+            .map_or(pin, |(_, l)| l.as_str())
+    }
+
     /// The text of requirement `req`, if the file names it.
     pub fn requirement(&self, req: &str) -> Option<&str> {
         self.requirements
@@ -327,6 +356,8 @@ struct RawFile {
     #[serde(default)]
     requirements: serde_norway::Mapping,
     #[serde(default)]
+    labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     setup: Vec<RawSetup>,
     #[serde(rename = "assert", default)]
     asserts: Vec<RawCheck>,
@@ -348,6 +379,7 @@ struct RawSetup {
 struct RawCheck {
     id: String,
     req: Option<String>,
+    hint: Option<String>,
     pin: Option<String>,
     serial_contains: Option<String>,
     is: Option<Level>,
@@ -363,6 +395,9 @@ struct RawCheck {
     between_ms: Option<[u64; 2]>,
     window_ms: Option<[u64; 2]>,
 }
+
+/// The longest `hint`, in characters: one or two sentences.
+pub const HINT_MAX: usize = 400;
 
 fn is_slug(s: &str) -> bool {
     !s.is_empty()
@@ -439,12 +474,28 @@ impl RawFile {
         {
             return Err(format!("requirement {id} has no assert that tests it"));
         }
-        Ok(CheckFile {
+        let file = CheckFile {
             timeout_ms: self.timeout_ms,
             requirements,
+            labels: Vec::new(),
             setup,
             checks,
-        })
+        };
+        let pins = [file.watched_pins(), file.driven_pins(), file.set_pins()].concat();
+        let mut labels = Vec::new();
+        for (pin, label) in self.labels {
+            if !pins.contains(&pin) {
+                return Err(format!(
+                    "labels: {pin} is not a pin a check watches or the setup drives"
+                ));
+            }
+            let label = label.trim();
+            if label.is_empty() || label.len() > 32 {
+                return Err(format!("labels: {pin} needs a short label"));
+            }
+            labels.push((pin, label.to_string()));
+        }
+        Ok(CheckFile { labels, ..file })
     }
 }
 
@@ -500,6 +551,16 @@ impl RawCheck {
         let id = self.id;
         let req = self.req;
         let err = |m: String| format!("check {id}: {m}");
+        let hint = match self.hint.as_deref().map(str::trim) {
+            None => None,
+            Some("") => return Err(err("hint is empty".into())),
+            Some(h) if h.chars().count() > HINT_MAX => {
+                return Err(err(format!(
+                    "hint is longer than {HINT_MAX} characters; one or two sentences"
+                )));
+            }
+            Some(h) => Some(h.to_string()),
+        };
         let kinds = [
             self.serial_contains.is_some(),
             self.is.is_some(),
@@ -644,7 +705,12 @@ impl RawCheck {
                 window: window()?,
             }
         };
-        Ok(Check { id, req, what })
+        Ok(Check {
+            id,
+            req,
+            hint,
+            what,
+        })
     }
 }
 
@@ -1019,6 +1085,37 @@ assert:
 
     /// Every check file in the curriculum still parses. Read only; skipped
     /// where the curriculum is not checked out beside this repo.
+    #[test]
+    fn a_hint_and_labels_parse_and_their_mistakes_are_refused() {
+        let f = CheckFile::parse(
+            "timeout_ms: 2000\nlabels:\n  user_led: LD2\n  user_button: B1\nsetup:\n  - press: user_button\n    at_ms: 700\nassert:\n  - id: blink\n    pin: user_led\n    toggles_per_s: { min: 1 }\n    window_ms: [0, 1000]\n    hint: \"  Is LD2 set up as an output?  \"\n  - id: plain\n    serial_contains: x\n    within_ms: 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.checks[0].hint.as_deref(),
+            Some("Is LD2 set up as an output?")
+        );
+        assert_eq!(f.checks[1].hint, None);
+        assert_eq!(f.label("user_led"), "LD2");
+        assert_eq!(f.label("user_button"), "B1");
+        assert_eq!(f.label("buzzer"), "buzzer");
+        let bad = |head: &str, extra: &str| {
+            CheckFile::parse(&format!(
+                "timeout_ms: 2000\n{head}assert:\n  - id: a\n    pin: user_led\n    is: high\n    after_ms: 1\n{extra}"
+            ))
+            .unwrap_err()
+        };
+        assert!(bad("", "    hint: \"  \"\n").contains("hint is empty"));
+        let long = "x".repeat(HINT_MAX + 1);
+        assert!(bad("", &format!("    hint: {long}\n")).contains("longer than 400"));
+        assert!(bad("", "    hint: [a, b]\n").contains("hint"));
+        assert!(bad("labels:\n  buzzer: BZ\n", "").contains("buzzer is not a pin"));
+        assert!(bad("labels:\n  user_led: \"\"\n", "").contains("short label"));
+        let wide = "L".repeat(33);
+        assert!(bad(&format!("labels:\n  user_led: {wide}\n"), "").contains("short label"));
+        assert!(bad("labels: [LD2]\n", "").contains("labels"));
+    }
+
     #[test]
     fn the_curriculum_check_files_still_parse() {
         let root = std::env::var_os("TER_CURRICULUM_EXERCISES")

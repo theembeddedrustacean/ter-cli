@@ -167,19 +167,24 @@ fn outcome(r: &RunRecord) -> String {
     }
 }
 
-/// `{id, expected, observed}` as a sentence; the raw text when it is not
-/// that shape.
+/// `{id, expected, observed}` as a sentence, with the exercise author's
+/// hint for the check when it has one; the raw text when it is not that
+/// shape.
 fn first_failure(json: &str) -> String {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return json.to_string();
     };
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("?");
-    format!(
+    let mut out = format!(
         "{}: expected {}, observed {}.",
         get("id"),
         get("expected"),
         get("observed")
-    )
+    );
+    if let Some(hint) = v.get("hint").and_then(|x| x.as_str()) {
+        out.push_str(&format!(" The exercise's hint for this check: {hint}"));
+    }
+    out
 }
 
 /// The program's own code first (`src/main.rs`, `src/bin/`, then the rest
@@ -312,6 +317,18 @@ mod tests {
             "{u}"
         );
         assert!(!u.contains("Compiler output"), "{u}");
+    }
+
+    #[test]
+    fn the_first_failure_carries_the_authors_hint_when_it_has_one() {
+        let ff = r#"{"id":"blink","expected":"blinks 2 times a second","observed":"LD2 never changed: it stayed off","hint":"Is LD2 set up as an output?"}"#;
+        assert_eq!(
+            first_failure(ff),
+            "blink: expected blinks 2 times a second, observed LD2 never changed: it stayed off. \
+             The exercise's hint for this check: Is LD2 set up as an output?"
+        );
+        let bare = r#"{"id":"blink","expected":"e","observed":"o"}"#;
+        assert_eq!(first_failure(bare), "blink: expected e, observed o.");
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn check(recording: PathBuf, check: PathBuf, json: bool) -> Result<(), CliEr
         print!("{}", report.to_toml());
         let file = CheckFile::parse(&text).map_err(|e| bad_check(&check, e))?;
         for (c, v) in file.checks.iter().zip(&report.verdicts) {
-            if let Some(h) = ter_check::hints::hint(c, v) {
+            if let Some(h) = ter_check::hints::hint(&file, c, v) {
                 eprintln!("hint: {h}");
             }
         }

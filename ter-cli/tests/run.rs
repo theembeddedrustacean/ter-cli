@@ -1634,11 +1634,16 @@ async fn a_simulated_run_is_recorded_judged_and_posted() {
     );
     assert!(p.get("first_failure").is_none());
     assert_eq!(p["transcript_tail"], "Hello world!\n");
+    // The verdicts say what was seen in board words, and keep the numbers.
     assert_eq!(
         v["verdicts"][1]["observed"],
+        "user_led blinked about 2 times a second (on for 0.1 s each time)"
+    );
+    assert_eq!(
+        v["verdicts"][1]["observed_raw"],
         "4 toggles per second (16 level changes)"
     );
-    assert_eq!(v["verdicts"][2]["observed"], "8 pulses, 100 ms");
+    assert_eq!(v["verdicts"][2]["observed_raw"], "8 pulses, 100 ms");
 
     // The answer carries what was recorded, in time order, each pin with
     // the board's name for it; the site is not sent it.
@@ -1817,8 +1822,8 @@ async fn a_wrong_program_fails_the_right_check() {
         ff,
         json!({
             "id": "heartbeat-rate",
-            "expected": "3.6 to 4.4 toggles per second between 900 and 4900 ms",
-            "observed": "2 toggles per second (8 level changes)"
+            "expected": "blinks 1.8 to 2.2 times a second, from 0.9 to 4.9 s after reset",
+            "observed": "user_led blinked about once a second (on for 0.5 s each time)"
         })
     );
 
@@ -1830,8 +1835,99 @@ async fn a_wrong_program_fails_the_right_check() {
     );
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("hint: heartbeat-rate: expected"), "{err}");
+    assert!(
+        err.contains("hint: heartbeat-rate: seen user_led blinked about once a second"),
+        "{err}"
+    );
     assert!(err.contains("error[check_failed]"), "{err}");
+}
+
+/// The heartbeat checks with a name for the LED and the author's hint on
+/// the rate check.
+const HINTED_HEARTBEAT_CHECK: &str = "\
+timeout_ms: 5500
+labels:
+  user_led: LED1
+assert:
+  - id: banner
+    serial_contains: \"Hello world!\"
+    within_ms: 2000
+  - id: heartbeat-rate
+    pin: user_led
+    toggles_per_s: { min: 3.6, max: 4.4 }
+    window_ms: [900, 4900]
+    hint: The LED should blink twice as fast. Look at how long each half of the blink waits.
+  - id: flash-width
+    pin: user_led
+    pulse_width_ms: { min: 80, max: 120 }
+    window_ms: [900, 4900]
+";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_check_with_a_hint_shows_and_sends_it() {
+    const HINT: &str =
+        "The LED should blink twice as fast. Look at how long each half of the blink waits.";
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["simulation"]).simulated(
+        HINTED_HEARTBEAT_CHECK,
+        "even-blink.vcd",
+        42,
+    );
+
+    let (ok, v) = m.json(&server.uri(), &["run"]);
+
+    assert!(!ok);
+    assert_eq!(v["verdicts"][0]["status"], "pass");
+    assert!(v["verdicts"][0].get("hint").is_none(), "{v}");
+    assert_eq!(v["verdicts"][1]["hint"], HINT);
+    assert_eq!(
+        v["verdicts"][1]["observed"],
+        "LED1 blinked about once a second (on for 0.5 s each time)"
+    );
+    assert_eq!(
+        v["verdicts"][1]["observed_raw"],
+        "2 toggles per second (8 level changes)"
+    );
+    let p = &posted(&server, "run").await[0]["payload"];
+    let checks = &p["checks"];
+    assert!(checks[0].get("hint").is_none(), "{checks}");
+    assert_eq!(checks[1]["hint"], HINT);
+    assert_eq!(checks[1]["status"], "fail");
+    let ff: Value = serde_json::from_str(p["first_failure"].as_str().unwrap()).unwrap();
+    assert_eq!(ff["id"], "heartbeat-rate");
+    assert_eq!(ff["hint"], HINT);
+
+    // On the terminal the hint is under the failed check.
+    let o = m.ter_in(&server.uri(), &["run"], &m.exercise());
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains(
+            "heartbeat-rate  Seen: LED1 blinked about once a second (on for 0.5 s each time). \
+             Expected: blinks 1.8 to 2.2 times a second, from 0.9 to 4.9 s after reset."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("\n{}Hint: {HINT}\n", " ".repeat(14))),
+        "{out}"
+    );
+
+    // Offline, the author's hint takes the place of the template question.
+    let o = m.ter_in(
+        "http://127.0.0.1:9",
+        &["telemetry", "check", ".runs/1", "--check", "check.yaml"],
+        &m.exercise(),
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(&format!(
+            "hint: heartbeat-rate: seen LED1 blinked about once a second (on for 0.5 s each time); \
+             expected blinks 1.8 to 2.2 times a second, from 0.9 to 4.9 s after reset. {HINT}"
+        )),
+        "{err}"
+    );
 }
 
 /// A simulated run whose fake `wokwi-cli` stops with exit code 1 and
@@ -4085,11 +4181,11 @@ async fn a_sim86_run_is_recorded_judged_and_posted() {
     );
     assert_eq!(
         v["verdicts"][1]["observed"],
-        "4 toggles per second (16 level changes)"
+        "user_led blinked about 2 times a second (on for 0.1 s each time)"
     );
     // sim86 times an edge to the nanosecond; ter keeps the microsecond.
     assert_eq!(
-        v["verdicts"][2]["observed"],
+        v["verdicts"][2]["observed_raw"],
         "8 pulses, 100.001 to 100.002 ms"
     );
 
@@ -4226,7 +4322,7 @@ async fn a_wrong_program_fails_the_right_check_on_sim86() {
     assert_eq!(p["check_status"], "failed");
     let ff: Value = serde_json::from_str(p["first_failure"].as_str().unwrap()).unwrap();
     assert_eq!(ff["id"], "heartbeat-rate");
-    assert_eq!(ff["observed"], "0 toggles per second (0 level changes)");
+    assert_eq!(ff["observed"], "user_led never changed: it stayed off");
     assert_eq!(v["verdicts"][0]["status"], "pass", "the boot line is there");
 }
 

@@ -13,7 +13,7 @@
 use ter_telemetry::{EventKind, Kind, Level, Recording};
 
 use crate::spec::{Bounds, Check, CheckFile, What, When, Window};
-use crate::{CheckStatus, CheckVerdict};
+use crate::{CheckStatus, CheckVerdict, words};
 
 /// One verdict per check, in `check.yaml` order.
 pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
@@ -21,7 +21,7 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
     file.checks
         .iter()
         .map(|check| {
-            let expected = expected(check);
+            let expected_raw = expected(check);
             let req = check.req.clone();
             let requirement = req
                 .as_deref()
@@ -35,11 +35,15 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
                     req,
                     requirement,
                     status: CheckStatus::NotObservable,
-                    expected,
-                    observed: why,
+                    expected: words::expected(file, check),
+                    observed: why.clone(),
+                    expected_raw,
+                    observed_raw: why,
+                    hint: None,
                 };
             }
-            let (pass, observed) = judge(check, rec);
+            let (pass, observed_raw) = judge(check, rec);
+            let (expected, observed) = words::said(file, check, rec);
             CheckVerdict {
                 id: check.id.clone(),
                 req,
@@ -51,6 +55,9 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
                 },
                 expected,
                 observed,
+                expected_raw,
+                observed_raw,
+                hint: if pass { None } else { check.hint.clone() },
             }
         })
         .collect()
@@ -90,7 +97,8 @@ pub fn unseen(
     None
 }
 
-/// The expected half of the sentence: what the check asks for.
+/// The expected half of the sentence in the check's own terms: what the
+/// check asks for.
 pub fn expected(check: &Check) -> String {
     match &check.what {
         What::SerialContains { text, when } => {
@@ -144,7 +152,7 @@ pub fn expected(check: &Check) -> String {
 
 /// The unit a `serial_number` pattern ends in, for the sentence: the plain
 /// text after its last group (`'(\d+) mV'` is in mV).
-fn unit(pattern: &str) -> Option<&str> {
+pub(crate) fn unit(pattern: &str) -> Option<&str> {
     let tail = pattern.rsplit_once(')')?.1;
     let tail = tail.strip_suffix('$').unwrap_or(tail).trim();
     (!tail.is_empty()
@@ -191,7 +199,7 @@ fn ms(t_us: u64) -> String {
     num(t_us as f64 / 1000.0)
 }
 
-const MS: u64 = 1_000;
+pub(crate) const MS: u64 = 1_000;
 
 fn judge(check: &Check, rec: &Recording) -> (bool, String) {
     let end_us = rec.capture.end_us;
@@ -283,12 +291,12 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
 }
 
 /// One pin's recorded levels, in time order.
-struct Pin {
-    levels: Vec<(u64, Level)>,
+pub(crate) struct Pin {
+    pub(crate) levels: Vec<(u64, Level)>,
 }
 
 impl Pin {
-    fn of(rec: &Recording, name: &str) -> Self {
+    pub(crate) fn of(rec: &Recording, name: &str) -> Self {
         let mut levels: Vec<(u64, Level)> = Vec::new();
         for e in &rec.events {
             if let EventKind::PinEdge { name: n, level } = &e.kind
@@ -302,7 +310,7 @@ impl Pin {
     }
 
     /// The level at `t`, if one was recorded by then.
-    fn at(&self, t: u64) -> Option<Level> {
+    pub(crate) fn at(&self, t: u64) -> Option<Level> {
         self.levels
             .iter()
             .take_while(|(at, _)| *at <= t)
@@ -311,7 +319,7 @@ impl Pin {
     }
 
     /// Changes of level (not the first recorded level) in `[a, b]` µs.
-    fn changes(&self, a: u64, b: u64) -> Vec<(u64, Level)> {
+    pub(crate) fn changes(&self, a: u64, b: u64) -> Vec<(u64, Level)> {
         self.levels
             .iter()
             .skip(1)
@@ -320,13 +328,13 @@ impl Pin {
             .collect()
     }
 
-    fn edges_in(&self, Window(a, b): Window) -> Vec<(u64, Level)> {
+    pub(crate) fn edges_in(&self, Window(a, b): Window) -> Vec<(u64, Level)> {
         self.changes(a * MS, b * MS)
     }
 
     /// The share of `[a, b]` ms the pin is high, in percent; `None` when no
     /// level was recorded by the window's start.
-    fn duty_pct(&self, Window(a, b): Window) -> Option<f64> {
+    pub(crate) fn duty_pct(&self, Window(a, b): Window) -> Option<f64> {
         let (a, b) = (a * MS, b * MS);
         let mut level = self.at(a)?;
         let mut since = a;
@@ -345,7 +353,7 @@ impl Pin {
     }
 
     /// `(rise, width)` in µs of each high pulse inside the window.
-    fn high_pulses_in(&self, Window(a, b): Window) -> Vec<(u64, u64)> {
+    pub(crate) fn high_pulses_in(&self, Window(a, b): Window) -> Vec<(u64, u64)> {
         let changes = self.changes(a * MS, b * MS);
         changes
             .windows(2)
@@ -393,14 +401,14 @@ fn level_check(pin: &Pin, want: Level, when: When, end_us: u64) -> (bool, String
 }
 
 /// Serial bytes, each with the span it was sent in.
-struct Serial {
-    bytes: Vec<u8>,
+pub(crate) struct Serial {
+    pub(crate) bytes: Vec<u8>,
     /// Per byte: earliest and latest time it could have been sent.
     times: Vec<(u64, u64)>,
 }
 
 impl Serial {
-    fn of(rec: &Recording) -> Self {
+    pub(crate) fn of(rec: &Recording) -> Self {
         let mut s = Serial {
             bytes: Vec::new(),
             times: Vec::new(),
@@ -419,7 +427,7 @@ impl Serial {
 
     /// Each occurrence of `needle`: when its first byte could have started
     /// and when its last byte had certainly been sent.
-    fn occurrences(&self, needle: &str) -> Vec<(u64, u64)> {
+    pub(crate) fn occurrences(&self, needle: &str) -> Vec<(u64, u64)> {
         let n = needle.as_bytes();
         if n.is_empty() || n.len() > self.bytes.len() {
             return Vec::new();
@@ -444,16 +452,17 @@ fn at_text(first: u64, last: u64) -> String {
 /// Judge the serial lines in the window that `pattern` matches: each is
 /// taken as the matched text, the number its first group holds (none when
 /// that is not a number) and when the match could have started.
-fn serial_number(
-    rec: &Recording,
-    pattern: &str,
-    bounds: &Bounds,
-    window: Window,
-) -> (bool, String) {
+/// A reading: the matched text, its number (none when the first group is
+/// not a number) and when the match could have started.
+pub(crate) type Reading = (String, Option<f64>, u64);
+
+/// The serial lines in the window that `pattern` matches, as readings, and
+/// whether serial carried anything at all.
+pub(crate) fn readings(rec: &Recording, pattern: &str, window: Window) -> (Vec<Reading>, bool) {
     let serial = Serial::of(rec);
     let re = regex::Regex::new(pattern).expect("checked when check.yaml was read");
     let (a, b) = (window.0 * MS, window.1 * MS);
-    let mut found: Vec<(String, Option<f64>, u64)> = Vec::new();
+    let mut found: Vec<Reading> = Vec::new();
     let mut start = 0;
     while start < serial.bytes.len() {
         let end = serial.bytes[start..]
@@ -476,8 +485,18 @@ fn serial_number(
         }
         start = end;
     }
+    (found, !serial.bytes.is_empty())
+}
+
+fn serial_number(
+    rec: &Recording,
+    pattern: &str,
+    bounds: &Bounds,
+    window: Window,
+) -> (bool, String) {
+    let (found, any) = readings(rec, pattern, window);
     if found.is_empty() {
-        let observed = if serial.bytes.is_empty() {
+        let observed = if !any {
             "nothing on serial"
         } else {
             "no matching line"
@@ -593,7 +612,7 @@ mod tests {
     }
 
     fn got(v: CheckVerdict) -> (CheckStatus, String, String) {
-        (v.status, v.expected, v.observed)
+        (v.status, v.expected_raw, v.observed_raw)
     }
 
     use CheckStatus::{Fail, NotObservable, Pass};
@@ -620,7 +639,7 @@ mod tests {
         );
         // Rises a microsecond late.
         let r = rec(toggling(&[1050.001]), 3000);
-        assert_eq!(one(&f, &r).observed, "low at 1050 ms");
+        assert_eq!(one(&f, &r).observed_raw, "low at 1050 ms");
         // Never rises: the its-flow sentence.
         let r = rec(toggling(&[]), 3000);
         assert_eq!(
@@ -642,7 +661,7 @@ mod tests {
             verdict(Pass, "low from 1600 ms on", "low for the whole window")
         );
         let r = rec(toggling(&[1000.0, 1600.0, 3999.0]), 4000);
-        assert_eq!(one(&f, &r).observed, "high at 3999 ms");
+        assert_eq!(one(&f, &r).observed_raw, "high at 3999 ms");
         let r = rec(toggling(&[1000.0, 1600.0, 4000.5]), 4000);
         assert_eq!(
             one(&f, &r).status,
@@ -660,9 +679,9 @@ mod tests {
             verdict(Pass, "high within 500 ms", "high at 500 ms")
         );
         let r = rec(toggling(&[500.001]), 1000);
-        assert_eq!(one(&f, &r).observed, "low for the whole window");
+        assert_eq!(one(&f, &r).observed_raw, "low for the whole window");
         let r = rec(vec![Event::reset(0)], 1000);
-        assert_eq!(one(&f, &r).observed, "no level recorded");
+        assert_eq!(one(&f, &r).observed_raw, "no level recorded");
     }
 
     #[test]
@@ -702,7 +721,7 @@ mod tests {
         );
         let r = rec(toggling(&[999.999, 1000.0, 2000.0, 2000.001]), 3000);
         assert_eq!(
-            one(&f, &r).observed,
+            one(&f, &r).observed_raw,
             "2 toggles per second (2 level changes)"
         );
     }
@@ -731,13 +750,13 @@ mod tests {
             )
         );
         let r = rec(toggling(&[]), 3000);
-        assert_eq!(one(&f, &r).observed, "no level changes");
+        assert_eq!(one(&f, &r).observed_raw, "no level changes");
 
         let at_most = check(
             "  - id: steady\n    pin: user_led\n    edge_count: { max: 2 }\n    window_ms: [600, 5000]\n",
         );
         assert_eq!(
-            one(&at_most, &rec(toggling(&[]), 5000)).expected,
+            one(&at_most, &rec(toggling(&[]), 5000)).expected_raw,
             "at most 2 level changes between 600 and 5000 ms"
         );
     }
@@ -787,7 +806,10 @@ mod tests {
         );
         // A pulse still high at the window end is not complete.
         let r = rec(toggling(&[1000.0]), 2000);
-        assert_eq!(one(&f, &r).observed, "no complete high pulse in the window");
+        assert_eq!(
+            one(&f, &r).observed_raw,
+            "no complete high pulse in the window"
+        );
     }
 
     #[test]
@@ -857,7 +879,7 @@ mod tests {
         );
         let late = check("  - id: a\n    serial_contains: \"Reading: \"\n    after_ms: 3120\n");
         assert_eq!(
-            one(&late, &r).observed,
+            one(&late, &r).observed_raw,
             "last printed between 3100 and 3150 ms",
             "a span that starts before the time is not after it"
         );
@@ -873,8 +895,11 @@ mod tests {
             "colour codes are not text"
         );
         let never = check("  - id: a\n    serial_contains: \"panic\"\n    within_ms: 5000\n");
-        assert_eq!(one(&never, &r).observed, "not printed");
-        assert_eq!(one(&never, &serial_rec(&[])).observed, "nothing on serial");
+        assert_eq!(one(&never, &r).observed_raw, "not printed");
+        assert_eq!(
+            one(&never, &serial_rec(&[])).observed_raw,
+            "nothing on serial"
+        );
     }
 
     #[test]
@@ -896,7 +921,7 @@ mod tests {
         let buzzer =
             check("  - id: tone\n    pin: ldr\n    edge_count: {min: 1}\n    window_ms: [0, 1]\n");
         assert_eq!(
-            one(&buzzer, &rec(vec![], 1000)).observed,
+            one(&buzzer, &rec(vec![], 1000)).observed_raw,
             "not seen on wokwi: ldr was not recorded"
         );
     }
@@ -909,7 +934,7 @@ mod tests {
         .unwrap();
         let mut r = rec(toggling(&[1050.0]), 4000);
         assert_eq!(
-            one(&f, &r).observed,
+            one(&f, &r).observed_raw,
             "not seen on wokwi: it cannot see stimulus"
         );
         r.capture.provides.insert(Kind::Stimulus);
@@ -984,9 +1009,15 @@ mod tests {
             )
         );
         let steady = serial_rec(&[(1000, "Reading: 33 mV\n", 0), (1100, "Reading: 33 mV\n", 0)]);
-        assert_eq!(one(&low, &steady).observed, "2 matching lines, all 33 mV");
+        assert_eq!(
+            one(&low, &steady).observed_raw,
+            "2 matching lines, all 33 mV"
+        );
         let exact = number_check("    min: 120\n    max: 120\n", "[900, 1100]");
-        assert_eq!(one(&exact, &r).expected, "120 mV between 900 and 1100 ms");
+        assert_eq!(
+            one(&exact, &r).expected_raw,
+            "120 mV between 900 and 1100 ms"
+        );
         assert_eq!(one(&exact, &r).status, Pass);
     }
 
@@ -1002,10 +1033,10 @@ mod tests {
             )
         );
         let r = serial_rec(&[(100, "boot\n", 0), (6000, "Reading: 5 mV\n", 0)]);
-        assert_eq!(one(&f, &r).observed, "no matching line");
+        assert_eq!(one(&f, &r).observed_raw, "no matching line");
         // A line outside the window is not judged, in or out of bounds.
         let late = number_check("    max: 1\n", "[0, 5000]");
-        assert_eq!(one(&late, &r).observed, "no matching line");
+        assert_eq!(one(&late, &r).observed_raw, "no matching line");
     }
 
     #[test]
@@ -1015,9 +1046,9 @@ mod tests {
         let both_ends = number_check("    max: 100\n", "[1000, 1010]");
         assert_eq!(one(&both_ends, &r).status, Pass);
         let starts_too_soon = number_check("    max: 100\n", "[1001, 2000]");
-        assert_eq!(one(&starts_too_soon, &r).observed, "no matching line");
+        assert_eq!(one(&starts_too_soon, &r).observed_raw, "no matching line");
         let ends_too_late = number_check("    max: 100\n", "[0, 1009]");
-        assert_eq!(one(&ends_too_late, &r).observed, "no matching line");
+        assert_eq!(one(&ends_too_late, &r).observed_raw, "no matching line");
 
         // A line split over two writes is one line, judged from its first byte.
         let split = serial_rec(&[(1000, "Reading: 3", 0), (1020, "30 mV\n", 0)]);
@@ -1050,7 +1081,7 @@ mod tests {
             )
         );
         let decimal = serial_rec(&[(100, "Reading: 1.25\r\n", 0)]);
-        assert_eq!(one(&f, &decimal).observed, "Reading: 1.25 at 100 ms");
+        assert_eq!(one(&f, &decimal).observed_raw, "Reading: 1.25 at 100 ms");
     }
 
     #[test]
@@ -1073,7 +1104,7 @@ mod tests {
         );
         // The level before the window holds at its start.
         assert_eq!(
-            one(&duty("{min: 100}", "[2000, 4000]"), &r).observed,
+            one(&duty("{min: 100}", "[2000, 4000]"), &r).observed_raw,
             "high 100% of the time"
         );
         assert_eq!(
@@ -1085,7 +1116,7 @@ mod tests {
             )
         );
         assert_eq!(
-            one(&duty("{min: 50}", "[500, 1500]"), &r).observed,
+            one(&duty("{min: 50}", "[500, 1500]"), &r).observed_raw,
             "high 50% of the time"
         );
         let nothing = rec(vec![Event::reset(0)], 4000);
@@ -1125,7 +1156,7 @@ mod tests {
         assert_eq!(v[0].req.as_deref(), Some("R1"));
         assert_eq!(v[0].requirement.as_deref(), Some("It prints the reading."));
         assert_eq!(
-            (v[1].status, v[1].observed.as_str()),
+            (v[1].status, v[1].observed_raw.as_str()),
             (NotObservable, "not seen on local: it cannot see stimulus")
         );
 
@@ -1135,7 +1166,7 @@ mod tests {
         r.capture.stimuli = f.stimuli();
         let v = evaluate(&f, &r);
         assert_eq!(
-            (v[1].status, v[1].observed.as_str()),
+            (v[1].status, v[1].observed_raw.as_str()),
             (Fail, "1650 mV at 3600 ms")
         );
     }

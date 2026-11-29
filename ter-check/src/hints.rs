@@ -3,72 +3,120 @@
 //! The site composes the same hints from the run record; these are for
 //! `ter telemetry check`, which works with no account.
 
-use crate::spec::{Check, What};
+use crate::spec::{Check, CheckFile, What};
 use crate::{CheckStatus, CheckVerdict};
 
-/// A hint for a failed check: the evidence, then one question. `None`
-/// for a check that did not fail.
-pub fn hint(check: &Check, verdict: &CheckVerdict) -> Option<String> {
+/// A hint for a failed check: the evidence, then the author's hint, or
+/// one question when the check has none. `None` for a check that did not
+/// fail.
+pub fn hint(file: &CheckFile, check: &Check, verdict: &CheckVerdict) -> Option<String> {
     if verdict.status != CheckStatus::Fail {
         return None;
     }
     let evidence = format!(
-        "{}: expected {}, observed {}.",
-        verdict.id, verdict.expected, verdict.observed
+        "{}: seen {}; expected {}.",
+        verdict.id, verdict.observed, verdict.expected
     );
-    let question = match &check.what {
+    Some(format!("{evidence} {}", advice(file, check)))
+}
+
+/// What to look at when `check` fails: the author's hint, else the
+/// template question for its kind.
+pub fn advice(file: &CheckFile, check: &Check) -> String {
+    if let Some(h) = &check.hint {
+        return h.clone();
+    }
+    let pin = check.pin().map(|p| file.label(p)).unwrap_or_default();
+    match &check.what {
         What::SerialContains { text, .. } => format!(
             "Does your program print {text:?} exactly, spelling and spaces included, and does it get to that line in time? A panic or a loop that never ends stops the output early."
         ),
-        What::Is { pin, level, .. } => format!(
-            "Which line of your program sets {pin} {level}, and has it run by the time the check looks? Follow the program from reset to that moment."
+        What::Is { level, .. } => format!(
+            "Which line of your program turns {pin} {}, and has it run by the time the check looks? Follow the program from reset to that moment.",
+            match level {
+                ter_telemetry::Level::High => "on",
+                ter_telemetry::Level::Low => "off",
+            }
         ),
-        What::TogglesPerS { pin, .. } => format!(
-            "A toggle is one change of level, so a pin that blinks once a second toggles twice a second. How long does {pin} stay at each level in your loop?"
+        What::TogglesPerS { .. } => format!(
+            "One blink is {pin} turning on and then off. How long does {pin} stay on, and off, on each pass of your loop?"
         ),
-        What::EdgeCount { pin, .. } => format!(
-            "The check counts every change of {pin} in the window. Does your program change it once per event, or on every pass of the loop while a condition holds?"
+        What::EdgeCount { .. } => format!(
+            "The check counts every time {pin} turns on or off. Does your program change it once per event, or on every pass of the loop while a condition holds?"
         ),
-        What::PulseWidthMs { pin, .. } => format!(
-            "A pulse is how long {pin} stays high before it goes low again. Which wait in your program sets that time?"
+        What::PulseWidthMs { .. } => format!(
+            "This is how long {pin} stays on before it turns off again. Which wait in your program sets that time?"
         ),
-        What::DutyPct { pin, .. } => format!(
-            "The duty cycle is the share of the time {pin} is high. Which value in your program sets it, and does it follow the input the check changes?"
+        What::DutyPct { .. } => format!(
+            "This is the share of the time {pin} is on. Which value in your program sets it, and does it follow the input the check changes?"
         ),
-        What::SerialNumber { .. } => "The check reads the number your program prints in the window. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
-    };
-    Some(format!("{evidence} {question}"))
+        What::SerialNumber { .. } => "The check reads the number your program prints in that time. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::CheckFile;
+    use crate::evaluate;
+    use ter_telemetry::{Capture, Event, Kind, Level, Recording};
+
+    fn slow_blink() -> Recording {
+        let mut events = vec![Event::reset(0), Event::pin(0, "user_led", Level::Low)];
+        for i in 1..=4u64 {
+            let level = if i % 2 == 1 { Level::High } else { Level::Low };
+            events.push(Event::pin(i * 500_000, "user_led", level));
+        }
+        Recording {
+            capture: Capture {
+                venue: "sim86".into(),
+                provides: [Kind::Pins, Kind::Reset].into(),
+                pins: vec!["user_led".into()],
+                end_us: 2_500_000,
+                ..Capture::default()
+            },
+            events,
+        }
+    }
+
+    const BLINK: &str = "timeout_ms: 2500\nlabels:\n  user_led: LD2\nassert:\n  - id: blink\n    pin: user_led\n    toggles_per_s: {min: 3.6, max: 4.4}\n    window_ms: [0, 2500]\n";
 
     #[test]
-    fn a_failed_check_gets_its_evidence_and_a_question() {
-        let f = CheckFile::parse(
-            "timeout_ms: 1000\nassert:\n  - id: blink\n    pin: user_led\n    toggles_per_s: {min: 1.8, max: 2.2}\n    window_ms: [0, 1000]\n",
-        )
-        .unwrap();
-        let v = CheckVerdict {
-            id: "blink".into(),
-            req: None,
-            requirement: None,
-            status: CheckStatus::Fail,
-            expected: "1.8 to 2.2 toggles per second between 0 and 1000 ms".into(),
-            observed: "1 toggles per second (1 level change)".into(),
-        };
-        let h = hint(&f.checks[0], &v).unwrap();
-        assert!(
-            h.starts_with("blink: expected 1.8 to 2.2 toggles per second"),
-            "{h}"
+    fn a_failed_check_gets_its_evidence_and_the_template_question() {
+        let f = CheckFile::parse(BLINK).unwrap();
+        let v = evaluate(&f, &slow_blink()).remove(0);
+        let h = hint(&f, &f.checks[0], &v).unwrap();
+        assert_eq!(
+            h,
+            "blink: seen LD2 blinked about 0.8 times a second (on for 0.5 s each time); \
+             expected blinks 1.8 to 2.2 times a second, in the first 2.5 s. \
+             One blink is LD2 turning on and then off. How long does LD2 stay on, and off, on each pass of your loop?"
         );
-        assert!(h.contains("toggles twice a second"), "{h}");
         let pass = CheckVerdict {
             status: CheckStatus::Pass,
             ..v
         };
-        assert_eq!(hint(&f.checks[0], &pass), None);
+        assert_eq!(hint(&f, &f.checks[0], &pass), None);
+    }
+
+    #[test]
+    fn the_authors_hint_takes_the_place_of_the_question() {
+        let yaml =
+            format!("{BLINK}    hint: \"Each wait is half a blink. Wait 125 ms, not 500.\"\n");
+        let f = CheckFile::parse(&yaml).unwrap();
+        let v = evaluate(&f, &slow_blink()).remove(0);
+        assert_eq!(
+            v.hint.as_deref(),
+            Some("Each wait is half a blink. Wait 125 ms, not 500.")
+        );
+        let h = hint(&f, &f.checks[0], &v).unwrap();
+        assert!(
+            h.ends_with("in the first 2.5 s. Each wait is half a blink. Wait 125 ms, not 500."),
+            "{h}"
+        );
+        assert!(!h.contains("How long"), "{h}");
+        assert_eq!(
+            advice(&f, &f.checks[0]),
+            "Each wait is half a blink. Wait 125 ms, not 500."
+        );
     }
 }

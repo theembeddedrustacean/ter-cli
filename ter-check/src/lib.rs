@@ -15,6 +15,7 @@ pub mod eval;
 pub mod hints;
 pub mod report;
 pub mod spec;
+pub mod words;
 
 pub use eval::evaluate;
 pub use report::{REPORT_FILE, Report};
@@ -41,8 +42,18 @@ pub struct CheckVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement: Option<String>,
     pub status: CheckStatus,
+    /// What the check asks for and what the run showed, in board words: a
+    /// blink, on and off, seconds.
     pub expected: String,
     pub observed: String,
+    /// The same in the check's own terms: level changes, ms, high and low.
+    #[serde(default)]
+    pub expected_raw: String,
+    #[serde(default)]
+    pub observed_raw: String,
+    /// The author's hint, on a failed check that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Judge `rec` against the text of a `check.yaml`: the report `ter run`
@@ -66,21 +77,28 @@ mod tests {
             status: CheckStatus::NotObservable,
             expected: "LED toggles 2 times per second".into(),
             observed: "no pin events on this venue".into(),
+            expected_raw: "2 toggles per second".into(),
+            observed_raw: "no pin events on this venue".into(),
+            hint: None,
         };
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["status"], "not_observable");
         assert!(json.get("req").is_none(), "no req, no field: {json}");
+        assert!(json.get("hint").is_none(), "no hint, no field: {json}");
+        assert_eq!(json["observed_raw"], "no pin events on this venue");
         let back: CheckVerdict = serde_json::from_value(json).unwrap();
         assert_eq!(back, v);
 
         let tested = CheckVerdict {
             req: Some("R2".into()),
             requirement: Some("The reading follows the dial.".into()),
+            hint: Some("Read the dial again on every pass.".into()),
             ..v
         };
         let json = serde_json::to_value(&tested).unwrap();
         assert_eq!(json["req"], "R2");
         assert_eq!(json["requirement"], "The reading follows the dial.");
+        assert_eq!(json["hint"], "Read the dial again on every pass.");
         let back: CheckVerdict = serde_json::from_value(json).unwrap();
         assert_eq!(back, tested);
     }

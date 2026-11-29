@@ -59,6 +59,9 @@ pub struct CheckResult {
     pub expected: String,
     #[serde(default)]
     pub observed: String,
+    /// The author's hint for a failed check, if the check has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// The site's answer to `run`.

@@ -145,11 +145,15 @@ fn count(n: usize) -> u32 {
 }
 
 /// The run record's `first_failure`: `{id, expected, observed}` as JSON,
-/// and the check's `req` when it has one.
+/// in board words, with the check's `req` when it has one and the
+/// author's `hint` when the check has one.
 pub fn first_failure(v: &CheckVerdict) -> String {
     let mut out = serde_json::json!({"id": v.id, "expected": v.expected, "observed": v.observed});
     if let Some(req) = &v.req {
         out["req"] = serde_json::json!(req);
+    }
+    if let Some(hint) = &v.hint {
+        out["hint"] = serde_json::json!(hint);
     }
     out.to_string()
 }
@@ -166,6 +170,7 @@ fn check_result(v: &CheckVerdict) -> CheckResult {
         .into(),
         expected: v.expected.clone(),
         observed: v.observed.clone(),
+        hint: v.hint.clone(),
     }
 }
 
@@ -275,6 +280,9 @@ mod tests {
             status,
             expected: format!("{id} expected"),
             observed: format!("{id} observed"),
+            expected_raw: format!("{id} expected raw"),
+            observed_raw: format!("{id} observed raw"),
+            hint: None,
         }
     }
 
@@ -345,6 +353,7 @@ mod tests {
             status: status.into(),
             expected: format!("{id} expected"),
             observed: format!("{id} observed"),
+            hint: None,
         };
         assert_eq!(
             r.checks,
@@ -362,6 +371,29 @@ mod tests {
         );
         // A file without requirements sends its results with no req.
         assert_eq!(checked(vec![v("a", Pass)]).checks[0].req, None);
+    }
+
+    #[test]
+    fn a_failed_checks_hint_is_sent_in_its_result_and_the_first_failure() {
+        let hinted = |id: &str, status| CheckVerdict {
+            hint: Some(format!("{id} hint")),
+            ..v(id, status)
+        };
+        let r = checked(vec![v("a", Pass), hinted("b", Fail), v("c", Fail)]);
+        assert_eq!(r.checks[0].hint, None);
+        assert_eq!(r.checks[1].hint.as_deref(), Some("b hint"));
+        assert_eq!(r.checks[2].hint, None);
+        let ff: serde_json::Value =
+            serde_json::from_str(r.first_failure.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            ff,
+            serde_json::json!({"id": "b", "expected": "b expected", "observed": "b observed", "hint": "b hint"})
+        );
+        // The raw texts stay local: the record sends the words only.
+        let body = serde_json::to_string(&r).unwrap();
+        assert!(!body.contains("raw"), "{body}");
+        let sent = serde_json::to_value(&r.checks[0]).unwrap();
+        assert!(sent.get("hint").is_none(), "{sent}");
     }
 
     #[test]

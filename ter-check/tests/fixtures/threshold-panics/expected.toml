@@ -10,23 +10,31 @@ ended_at = "2026-09-27T12:00:09Z"
 [[verdict]]
 id = "reading-line"
 status = "fail"
-expected = '"Reading: " on serial within 2000 ms'
-observed = "not printed"
+expected = 'prints "Reading: ", in the first 2 s'
+observed = 'the program never printed "Reading: "'
+expected_raw = '"Reading: " on serial within 2000 ms'
+observed_raw = "not printed"
 
 [[verdict]]
 id = "led-state-line"
 status = "fail"
-expected = '", LED: " on serial within 2000 ms'
-observed = "not printed"
+expected = 'prints ", LED: ", in the first 2 s'
+observed = 'the program never printed ", LED: "'
+expected_raw = '", LED: " on serial within 2000 ms'
+observed_raw = "not printed"
 
 [[verdict]]
 id = "keeps-reporting"
 status = "fail"
-expected = '"Reading: " on serial from 3000 ms on'
-observed = "not printed"
+expected = 'prints "Reading: ", from 3 s on'
+observed = 'the program never printed "Reading: "'
+expected_raw = '"Reading: " on serial from 3000 ms on'
+observed_raw = "not printed"
 
 [[verdict]]
 id = "led-steady"
 status = "pass"
-expected = "at most 2 level changes between 600 and 5000 ms"
-observed = "no level changes"
+expected = "turns on or off at most 2 times, from 0.6 to 5 s after reset"
+observed = "user_led never changed: it stayed off"
+expected_raw = "at most 2 level changes between 600 and 5000 ms"
+observed_raw = "no level changes"
