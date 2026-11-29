@@ -5245,6 +5245,80 @@ async fn the_page_sets_a_parts_input_and_sends_it_events_as_the_catalog_says() {
     );
 }
 
+/// sim86 runs ahead of the time it says, so an input sent to a running
+/// board would take hold well after any time read first: the helper sends
+/// each to the board paused, and the time the page is told is the one the
+/// board takes it at. A board the page paused stays paused for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = controls_machine(SIM86_CONTROLS_BOARD);
+    std::fs::write(m.sim86_bin().join("lag"), "200").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+
+    let took = |at: &Value| (at["t_ms"].as_f64().unwrap() * 1e6).round() as i64;
+    let (status, set) = served
+        .live_post(
+            &id,
+            "input",
+            json!({"part": "mcu", "name": "boot", "value": 1}),
+        )
+        .await;
+    assert_eq!(status, 200, "{set}");
+    let (status, pressed) = served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
+        .await;
+    assert_eq!(status, 200, "{pressed}");
+    let sent = sim86_events(&m);
+    assert_eq!(sent[1]["action"], "input:boot=1");
+    assert_eq!(sent[1]["t_ns"].as_i64().unwrap(), took(&set), "{sent:?}");
+    assert_eq!(sent[2]["action"], "pressed");
+    assert_eq!(
+        sent[2]["t_ns"].as_i64().unwrap(),
+        took(&pressed),
+        "{sent:?}"
+    );
+    // The board runs on after each.
+    let after = pressed["t_ms"].as_f64().unwrap();
+    while events.until("time").await.0["t_ms"].as_f64().unwrap() <= after {}
+
+    // Paused by the page, it stays paused: two presses a while apart are
+    // at the one time it holds.
+    let (_, paused) = served.live_post(&id, "pause", json!({})).await;
+    let (_, released) = served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "released"}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, again) = served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
+        .await;
+    assert_eq!(
+        (&released["t_ms"], &again["t_ms"]),
+        (&paused["t_ms"], &paused["t_ms"])
+    );
+    let sent = sim86_events(&m);
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    assert!(
+        sent[3..]
+            .iter()
+            .all(|e| e["t_ns"].as_i64().unwrap() == took(&paused)),
+        "{sent:?}"
+    );
+    let (_, resumed) = served.live_post(&id, "resume", json!({})).await;
+    assert_eq!(resumed["t_ms"], paused["t_ms"]);
+
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
 /// A recorded run sets the parts' starting inputs too, and a board whose
 /// starting input the catalog does not allow does not run.
 #[cfg(unix)]

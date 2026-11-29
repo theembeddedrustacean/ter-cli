@@ -28,8 +28,8 @@
 //! page sets an input or
 //! sends an event while the board runs or is paused; ter checks it against
 //! the controls first, and says on the stream what was done, with the
-//! board's time just before it was sent: what it brings about comes at or
-//! after that time.
+//! board's time it takes hold at: the helper sends it to the board paused
+//! there, as sim86 runs a little ahead of the time it says.
 //!
 //! While the board runs, the stream also says the board's own time,
 //! `time` with `t_ms`, about every quarter of a second, pin change or

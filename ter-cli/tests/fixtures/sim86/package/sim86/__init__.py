@@ -17,11 +17,15 @@ change what it does:
     analog        an analog net's volts as steps, {"mcu.A0": [[t_ns, volts], ...]};
                   its level follows them (high from 2.31 V, low to 0.99 V),
                   and every other net reads 0 V
+    lag           how many ms after the board's time as it is sent an event
+                  sent to a running board takes hold, as sim86 runs ahead
+                  of the time it says (0); one sent to a paused board takes
+                  hold at the time it is paused at
 
 and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
-per event sent to a part, with the board's time) and `configs` (each
-run's parts' configs, as they would be sent).
+per event sent to a part, with the board's time it takes hold at) and
+`configs` (each run's parts' configs, as they would be sent).
 """
 import json
 import os
@@ -303,7 +307,10 @@ class Run:
 
     def event(self, part, action, at=None):
         self._alive()
-        _note("events", json.dumps({"run": self.id, "part": part, "action": action, "t_ns": self._now()}))
+        t_ns = self._now()
+        if not self._paused:
+            t_ns += int(float(_setting("lag") or 0) * 1e6)
+        _note("events", json.dumps({"run": self.id, "part": part, "action": action, "t_ns": t_ns}))
 
     def pause(self):
         self._alive()
