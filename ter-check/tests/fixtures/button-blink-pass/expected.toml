@@ -9,6 +9,7 @@ ended_at = "2026-09-27T12:00:09Z"
 
 [[verdict]]
 id = "led-off-at-start"
+title = "Led off at start"
 status = "pass"
 expected = "off the whole time, from 0.6 to 0.95 s after reset"
 observed = "user_led stayed off the whole time"
@@ -17,6 +18,7 @@ observed_raw = "low for the whole window"
 
 [[verdict]]
 id = "led-toggles-once-on-press"
+title = "Led toggles once on press"
 status = "pass"
 expected = "turns on or off once, from 0.95 to 1.15 s, as user_button is pressed at 1 s"
 observed = "user_led turned on at 1.01 s"
@@ -25,6 +27,7 @@ observed_raw = "1 level change, at 1008 ms"
 
 [[verdict]]
 id = "led-on-through-hold"
+title = "Led on through hold"
 status = "pass"
 expected = "on the whole time, while user_button is held down"
 observed = "user_led stayed on the whole time"
@@ -33,6 +36,7 @@ observed_raw = "high for the whole window"
 
 [[verdict]]
 id = "led-on-after-release"
+title = "Led on after release"
 status = "pass"
 expected = "on the whole time, from 2.6 to 3.5 s, after user_button is let go at 2.5 s"
 observed = "user_led stayed on the whole time"

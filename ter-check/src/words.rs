@@ -4,7 +4,10 @@
 //! A pin that is high is on and a pin that is low is off. A blink is two
 //! level changes, so a pin that changes 8 times a second blinks 4 times a
 //! second. A flash starts each time the pin turns on, so a period is the
-//! time from one turn-on to the next. Durations are seconds, rounded to what tells the result: a
+//! time from one turn-on to the next; a beat of two or more flashes starts
+//! every so often, timed from a flash to the same flash of the next beat.
+//! A pin not yet recorded when a window opens is said at its first
+//! recorded level: it stayed off. Durations are seconds, rounded to what tells the result: a
 //! number is made finer only when rounding it would move it by more than
 //! 15%, put min at or above max, or put a value on the wrong side of a
 //! bound. Times in check.yaml are said as they are written, from reset or
@@ -13,8 +16,49 @@
 
 use ter_telemetry::{Level, Recording};
 
-use crate::eval::{MS, Periods, Pin, Serial, num, periods, readings, unit};
+use crate::eval::{MS, Periods, Pin, Serial, counted, num, periods, readings, unit};
 use crate::spec::{Bounds, Check, CheckFile, Setup, What, When, Window};
+
+/// A check's name as the lesson page shows it, from its id: a leading
+/// requirement id is set off ("r2-..." is "R2: ..."), hyphens are spaces,
+/// two single digits in a row are a decimal ("0 8" is "0.8"), a word that
+/// is a pin's label takes the label's case ("ld2" is "LD2"), and the first
+/// letter is a capital.
+pub fn title(file: &CheckFile, id: &str) -> String {
+    let words: Vec<&str> = id.split('-').collect();
+    let digit = |w: &str| w.len() == 1 && w.chars().all(|c| c.is_ascii_digit());
+    let mut said: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if digit(w) && words.get(i + 1).is_some_and(|n| digit(n)) {
+            said.push(format!("{w}.{}", words[i + 1]));
+            i += 2;
+            continue;
+        }
+        let labelled = file
+            .labels
+            .iter()
+            .find(|(_, l)| l.eq_ignore_ascii_case(w))
+            .map(|(_, l)| l.clone());
+        said.push(labelled.unwrap_or_else(|| w.to_string()));
+        i += 1;
+    }
+    let req = |w: &str| {
+        w.len() > 1 && w.starts_with(['r', 'R']) && w[1..].chars().all(|c| c.is_ascii_digit())
+    };
+    let text = match words.first() {
+        Some(first) if req(first) && words.len() > 1 => {
+            format!("{}: {}", first.to_uppercase(), said[1..].join(" "))
+        }
+        _ => said.join(" "),
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
 
 /// What `check` asks for, in board words.
 pub fn expected(file: &CheckFile, check: &Check) -> String {
@@ -48,7 +92,7 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             };
             let expected = format!("{expected}, {}", span(file, *window, true));
             let observed = seen.map(|(pin, edges, rate)| match edges.len() {
-                0 => never(label, pin.at(window.0 * MS)),
+                0 => never(label, pin.level_from(window.0 * MS, window.1 * MS)),
                 1 => format!(
                     "{label} changed only once: it turned {} at {} s",
                     on(edges[0].1),
@@ -67,13 +111,26 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
-        What::EdgeCount { bounds, window, .. } => {
-            let expected = format!("{}, {}", changes_wanted(bounds), span(file, *window, false));
+        What::EdgeCount {
+            bounds,
+            window,
+            from_first_rise,
+            ..
+        } => {
+            let when = if *from_first_rise {
+                from_turn_on(label, *window)
+            } else {
+                span(file, *window, false)
+            };
+            let expected = format!("{}, {when}", changes_wanted(bounds));
             let observed = rec.map(|r| {
                 let pin = pin(r);
-                let edges = pin.edges_in(*window);
+                let Some((from, edges)) = counted(&pin, *window, *from_first_rise) else {
+                    return never(label, pin.levels.first().map(|(_, l)| *l));
+                };
+                let (a, b) = (from + window.0 * MS, from + window.1 * MS);
                 if edges.is_empty() {
-                    never(label, pin.at(window.0 * MS))
+                    never(label, pin.level_from(a, b))
                 } else {
                     format!("{label} {}", changes(&edges, *window))
                 }
@@ -100,7 +157,7 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             let observed = seen.map(|(pin, pulses)| {
                 let edges = pin.edges_in(*window);
                 if edges.is_empty() {
-                    return never(label, pin.at(window.0 * MS));
+                    return never(label, pin.level_from(window.0 * MS, window.1 * MS));
                 }
                 if pulses.is_empty() {
                     return format!(
@@ -138,14 +195,22 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
-        What::PeriodMs { bounds, window, .. } => {
+        What::PeriodMs {
+            bounds,
+            window,
+            rises,
+            ..
+        } => {
+            // A beat of flashes, said as a beat, or one flash.
+            let beat = *rises > 1;
+            let what = if beat { "beat" } else { "flash" };
             let secs = Bounds {
                 min: bounds.min.map(|v| v / 1000.0),
                 max: bounds.max.map(|v| v / 1000.0),
             };
             let seen = rec.map(|r| {
                 let pin = pin(r);
-                let seen = periods(&pin, bounds, *window);
+                let seen = periods(&pin, bounds, *window, *rises);
                 (pin, seen)
             });
             let values: Vec<f64> = seen
@@ -157,7 +222,14 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
                 (None, Some(hi)) => format!("within {} s of the one before", shown.s(hi)),
                 _ => format!("every {}", range(&secs, &shown, " s")),
             };
-            let expected = format!("a new flash starts {wanted}, {}", span(file, *window, true));
+            let expected = if beat {
+                format!(
+                    "a new beat of {rises} flashes starts {wanted}, {}",
+                    span(file, *window, true)
+                )
+            } else {
+                format!("a new flash starts {wanted}, {}", span(file, *window, true))
+            };
             let observed = seen.map(|(pin, seen)| {
                 let every = || every(&values, &shown);
                 let gap = |us: u64| {
@@ -165,22 +237,28 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
                     Shown::pick(Scale::Period, None, &[v]).s(v)
                 };
                 match seen.found {
-                    Periods::NoChange => never(label, pin.at(window.0 * MS)),
+                    Periods::NoChange => never(label, pin.level_from(window.0 * MS, window.1 * MS)),
                     Periods::NoRise => format!(
                         "{label} never turned on in that time: it {}",
                         changes(&pin.edges_in(*window), *window)
                     ),
-                    Periods::OneRise(t) => format!(
+                    Periods::Few(t) if seen.rises.len() == 1 => format!(
                         "only one flash started in that time, at {} s",
                         moment(t, *window)
                     ),
+                    Periods::Few(t) => format!(
+                        "only {} flashes started in that time, the first at {} s",
+                        seen.rises.len(),
+                        moment(t, *window)
+                    ),
                     Periods::Outside { rise, period } => {
-                        let mut out = format!("{label} started a new flash {}", every());
+                        let mut out = format!("{label} started a new {what} {}", every());
                         if values.len() > 1
                             && values.iter().any(|v| shown.s(*v) != shown.s(values[0]))
                         {
                             out.push_str(&format!(
-                                "; the one at {} s came {} s after the one before",
+                                "; the {} at {} s came {} s after the one before",
+                                if beat { "beat" } else { "one" },
                                 moment(rise + period, *window),
                                 shown.s(period as f64 / 1e6)
                             ));
@@ -193,17 +271,23 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
                         gap(t - window.0 * MS)
                     ),
                     Periods::EarlyStop(t) => format!(
-                        "{label} started a new flash {} until {} s, then none for {} s",
+                        "{label} started a new {what} {} until {} s, then {} for {} s",
                         every(),
                         moment(t, *window),
+                        if beat { "no flash" } else { "none" },
                         gap(window.1 * MS - t)
+                    ),
+                    Periods::TooFew if beat => format!(
+                        "only {} flashes started in that time, a new beat {}",
+                        seen.rises.len(),
+                        every()
                     ),
                     Periods::TooFew => format!(
                         "only {} flashes started in that time, {}",
                         seen.rises.len(),
                         every()
                     ),
-                    Periods::Ok => format!("{label} started a new flash {}", every()),
+                    Periods::Ok => format!("{label} started a new {what} {}", every()),
                 }
             });
             (expected, observed)
@@ -612,6 +696,20 @@ fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
     }
 }
 
+/// A window counted from the pin's first turn-on: "in the 0.3 s from
+/// when LD2 first turns on", "from 0.2 to 0.79 s after LD2 first turns on".
+fn from_turn_on(label: &str, Window(a, b): Window) -> String {
+    if a == 0 {
+        format!("in the {} s from when {label} first turns on", secs(b))
+    } else {
+        format!(
+            "from {} to {} s after {label} first turns on",
+            secs(a),
+            secs(b)
+        )
+    }
+}
+
 /// From `a` ms to the end of the run.
 fn after(file: &CheckFile, a: u64) -> String {
     if let Some(l) = held(file, a, None) {
@@ -668,7 +766,7 @@ fn level_seen(pin: &Pin, label: &str, want: Level, when: When, end_us: u64) -> S
         When::Between(a, b) => (a * MS, b * MS),
     };
     let window = Window(a / MS, b.div_ceil(MS).max(a / MS + 1));
-    let Some(start) = pin.at(a) else {
+    let Some(start) = pin.level_from(a, b) else {
         return nothing();
     };
     let changes = pin.changes(a + 1, b);
@@ -1016,6 +1114,253 @@ mod tests {
 
     fn status_of(f: &CheckFile, rises: &[f64]) -> crate::CheckStatus {
         period(f, rises).0
+    }
+
+    const BEAT_EVERY: &str = "  - id: r2-beat\n    pin: user_led\n    period_ms: { min: 800, max: 2000 }\n    rises: 2\n    window_ms: [1000, 7000]\n";
+
+    /// A heartbeat every `beat_ms` from `from` to 9 s: 80 ms on, 120 ms
+    /// off, 80 ms on, then the pause. Level-change times in ms.
+    fn beats(from: f64, beat_ms: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut t = from;
+        while t < 9000.0 {
+            out.extend([t, t + 80.0, t + 200.0, t + 280.0]);
+            t += beat_ms;
+        }
+        out
+    }
+
+    /// The status, the raw observed and the board words of the first check.
+    fn first(f: &CheckFile, r: &Recording) -> (crate::CheckStatus, String, String) {
+        let v = crate::evaluate(f, r).remove(0);
+        assert_eq!(v.observed, words(f, r).1);
+        (v.status, v.observed_raw, v.observed)
+    }
+
+    #[test]
+    fn a_beat_is_from_one_flash_to_the_same_flash_of_the_next_beat() {
+        use crate::CheckStatus::{Fail, Pass};
+        let f = file("", BEAT_EVERY);
+        assert_eq!(
+            expected(&f, &f.checks[0]),
+            "a new beat of 2 flashes starts every 0.8 to 2 s, from 1 to 7 s after reset"
+        );
+        assert_eq!(
+            crate::eval::expected(&f.checks[0]),
+            "every period from a rise to the 2nd rise after it 800 to 2000 ms, at least 4 periods between 1000 and 7000 ms"
+        );
+        let beat = |from: f64, ms: f64| first(&f, &rec(led(&beats(from, ms)), 9000));
+        // Both bounds, edge-exact, at every phase of the beat in the window.
+        for phase in (0..2000).step_by(10) {
+            let from = 2.0 + phase as f64;
+            assert_eq!(beat(from, 800.0).0, Pass, "800 ms from {from}");
+            assert_eq!(beat(from, 2000.0).0, Pass, "2000 ms from {from}");
+            assert_eq!(beat(from, 799.0).0, Fail, "799 ms from {from}");
+            assert_eq!(beat(from, 2001.0).0, Fail, "2001 ms from {from}");
+        }
+        assert_eq!(
+            beat(1.6, 1300.0),
+            (
+                Pass,
+                "8 periods, 1300 ms".into(),
+                "LD2 started a new beat every 1.3 s".into()
+            )
+        );
+        assert_eq!(
+            beat(1.6, 2100.0),
+            (
+                Fail,
+                "a 2100 ms period from the rise at 2101.6 ms to the 2nd after it".into(),
+                "LD2 started a new beat every 2.1 s".into()
+            )
+        );
+        assert_eq!(
+            beat(1.6, 750.0),
+            (
+                Fail,
+                "a 750 ms period from the rise at 1501.6 ms to the 2nd after it".into(),
+                "LD2 started a new beat every 0.75 s".into()
+            )
+        );
+        // One beat only: no whole period.
+        let one = rec(led(&[3000.0, 3080.0, 3200.0, 3280.0]), 9000);
+        assert_eq!(
+            first(&f, &one),
+            (
+                Fail,
+                "2 rises, the first at 3000 ms".into(),
+                "only 2 flashes started in that time, the first at 3 s".into()
+            )
+        );
+        // Beats that stop: the stretch after the last flash is said.
+        let stop: Vec<f64> = beats(1000.0, 1300.0)
+            .into_iter()
+            .filter(|t| *t < 4000.0)
+            .collect();
+        assert_eq!(
+            first(&f, &rec(led(&stop), 9000)),
+            (
+                Fail,
+                "no rise from 3800 to 7000 ms".into(),
+                "LD2 started a new beat every 1.3 s until 3.8 s, then no flash for 3.2 s".into()
+            )
+        );
+        let hint = crate::hints::advice(&f, &f.checks[0]);
+        assert!(
+            hint.starts_with("A new beat starts every 2 times LD2 turns on"),
+            "{hint}"
+        );
+    }
+
+    const PAIR: &str = "  - id: r2-pair\n    pin: user_led\n    edge_count: { min: 3 }\n    window_ms: [0, 300]\n    from_first_rise: true\n";
+
+    #[test]
+    fn a_window_from_the_first_turn_on_moves_with_it() {
+        use crate::CheckStatus::{Fail, Pass};
+        let f = file("", PAIR);
+        assert_eq!(
+            expected(&f, &f.checks[0]),
+            "turns on or off at least 3 times, in the 0.3 s from when LD2 first turns on"
+        );
+        assert_eq!(
+            crate::eval::expected(&f.checks[0]),
+            "at least 3 level changes between 0 and 300 ms after the first rise"
+        );
+        // The second pulse at 300 ms from the first is in, at 301 it is out.
+        let pair = |from: f64, gap: f64| {
+            let t = vec![from, from + 80.0, from + gap, from + gap + 80.0];
+            first(&f, &rec(led(&t), 3000))
+        };
+        assert_eq!(pair(1.6, 300.0).0, Pass);
+        assert_eq!(
+            pair(1.6, 301.0),
+            (
+                Fail,
+                "2 level changes, the first at 1.6 ms".into(),
+                "LD2 changed 2 times: on at 0 s, off at 0.08 s".into()
+            )
+        );
+        // A program that starts with the pause passes all the same.
+        assert_eq!(
+            pair(901.6, 200.0),
+            (
+                Pass,
+                "4 level changes, the first at 901.6 ms".into(),
+                "LD2 changed 4 times, the first turning on at 0.9 s".into()
+            )
+        );
+        // A first recorded level that is on is the first turn-on.
+        let on_first = rec(
+            vec![
+                Event::reset(0),
+                Event::pin(1555, "user_led", Level::High),
+                Event::pin(81_555, "user_led", Level::Low),
+                Event::pin(201_555, "user_led", Level::High),
+            ],
+            3000,
+        );
+        assert_eq!(first(&f, &on_first).0, Pass);
+        // No turn-on at all.
+        assert_eq!(
+            first(&f, &rec(led(&[]), 3000)),
+            (
+                Fail,
+                "no rise".into(),
+                "LD2 never changed: it stayed off".into()
+            )
+        );
+        let later = file(
+            "",
+            "  - id: r2-pause\n    pin: user_led\n    edge_count: { min: 4, max: 4 }\n    window_ms: [200, 790]\n    from_first_rise: true\n",
+        );
+        assert_eq!(
+            expected(&later, &later.checks[0]),
+            "turns on or off 4 times, from 0.2 to 0.79 s after LD2 first turns on"
+        );
+    }
+
+    #[test]
+    fn a_window_that_opens_before_the_first_level_starts_from_it() {
+        use crate::CheckStatus::{Fail, Pass};
+        // The program sets LD2 up 1.555 ms after reset, off.
+        let late = |changes: &[(u64, Level)]| {
+            let mut events = vec![Event::reset(0), Event::pin(1555, "user_led", Level::Low)];
+            events.extend(changes.iter().map(|(t, l)| Event::pin(*t, "user_led", *l)));
+            rec(events, 3000)
+        };
+        let still = late(&[]);
+        for asserts in [
+            "  - id: c\n    pin: user_led\n    edge_count: { min: 3 }\n    window_ms: [0, 360]\n",
+            "  - id: c\n    pin: user_led\n    toggles_per_s: { min: 1 }\n    window_ms: [0, 360]\n",
+            "  - id: c\n    pin: user_led\n    pulse_width_ms: { min: 40 }\n    window_ms: [0, 360]\n",
+            "  - id: c\n    pin: user_led\n    period_ms: { max: 100 }\n    window_ms: [0, 360]\n",
+        ] {
+            let f = file("", asserts);
+            assert_eq!(
+                first(&f, &still).2,
+                "LD2 never changed: it stayed off",
+                "{asserts}"
+            );
+        }
+        let duty = file(
+            "",
+            "  - id: d\n    pin: user_led\n    duty_pct: { max: 10 }\n    window_ms: [0, 360]\n",
+        );
+        assert_eq!(
+            first(&duty, &still),
+            (
+                Pass,
+                "high 0% of the time".into(),
+                "LD2 stayed off the whole time".into()
+            )
+        );
+        let off = file(
+            "",
+            "  - id: o\n    pin: user_led\n    is: low\n    between_ms: [0, 500]\n",
+        );
+        assert_eq!(
+            first(&off, &still),
+            (
+                Pass,
+                "low for the whole window".into(),
+                "LD2 stayed off the whole time".into()
+            )
+        );
+        let on = file(
+            "",
+            "  - id: o\n    pin: user_led\n    is: high\n    between_ms: [0, 500]\n",
+        );
+        assert_eq!(
+            first(&on, &late(&[(100_000, Level::High)])),
+            (
+                Fail,
+                "low at 0 ms".into(),
+                "LD2 was still off at 0 s".into()
+            )
+        );
+        // A first level after the window closes is still nothing.
+        let f = file(
+            "",
+            "  - id: c\n    pin: user_led\n    edge_count: { min: 1 }\n    window_ms: [0, 1]\n",
+        );
+        assert_eq!(first(&f, &still).2, "nothing was recorded for LD2");
+        assert_eq!(first(&duty, &rec(vec![Event::reset(0)], 3000)).0, Fail);
+    }
+
+    #[test]
+    fn a_title_reads_as_the_lesson_page_names_the_check() {
+        let f = file("", FLASH_EVERY);
+        assert_eq!(title(&f, "r2-beat-is-0-8-to-2-s"), "R2: beat is 0.8 to 2 s");
+        assert_eq!(
+            title(&f, "r1-pulse-is-40-to-200-ms"),
+            "R1: pulse is 40 to 200 ms"
+        );
+        assert_eq!(title(&f, "r3-ld2-on-while-held"), "R3: LD2 on while held");
+        assert_eq!(title(&f, "led-on-through-hold"), "Led on through hold");
+        assert_eq!(title(&f, "r12"), "R12");
+        assert_eq!(title(&f, "a-1-2-3"), "A 1.2 3");
+        let v = crate::evaluate(&f, &rec(led(&[]), 9000)).remove(0);
+        assert_eq!((v.id.as_str(), v.title.as_str()), ("p", "P"));
     }
 
     #[test]

@@ -41,11 +41,20 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
         What::TogglesPerS { .. } => format!(
             "One blink is {pin} turning on and then off. How long does {pin} stay on, and off, on each pass of your loop?"
         ),
+        What::EdgeCount {
+            from_first_rise: true,
+            ..
+        } => format!(
+            "The check counts every time {pin} turns on or off, from the moment it first turns on. Which waits in your program come first after that, and do they fit that time?"
+        ),
         What::EdgeCount { .. } => format!(
             "The check counts every time {pin} turns on or off. Does your program change it once per event, or on every pass of the loop while a condition holds?"
         ),
         What::PulseWidthMs { .. } => format!(
             "This is how long {pin} stays on before it turns off again. Which wait in your program sets that time?"
+        ),
+        What::PeriodMs { rises, .. } if *rises > 1 => format!(
+            "A new beat starts every {rises} times {pin} turns on, so this is the whole beat: every time on and off in it, and the pause. Which waits in your program add up to it on each pass of your loop?"
         ),
         What::PeriodMs { .. } => format!(
             "A new flash starts each time {pin} turns on, so this is the time on plus the time off. Which waits in your program add up to it on each pass of your loop?"

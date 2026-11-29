@@ -9,6 +9,7 @@ ended_at = "2026-11-29T12:00:09Z"
 
 [[verdict]]
 id = "flash-width"
+title = "Flash width"
 req = "R1"
 requirement = "Each flash lasts 100 to 300 ms."
 status = "pass"
@@ -19,6 +20,7 @@ observed_raw = "3 pulses, 192 ms"
 
 [[verdict]]
 id = "flash-every"
+title = "Flash every"
 req = "R2"
 requirement = "A new flash starts every 0.6 to 1.6 seconds."
 status = "fail"

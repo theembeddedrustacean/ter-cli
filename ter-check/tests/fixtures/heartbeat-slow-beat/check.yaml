@@ -1,0 +1,34 @@
+# A heartbeat of 80 ms on, 120 off, 80 on and a 1700 ms pause, a 2.1 s
+# beat, on sim86. Each period is from a turn-on to the second after it,
+# so the beat fails at 2.1 s where a rate over the window passed it.
+timeout_ms: 7500
+requirements:
+  R1: "Each pulse is a quick blink: LD2 stays lit for 0.04 to 0.2 seconds."
+  R2: "LD2 gives two pulses close together, the second starting within 0.3 seconds of the first, then a pause. One heartbeat, the two pulses and the pause, lasts 0.8 to 2 seconds, and the beats repeat."
+labels:
+  user_led: LD2
+assert:
+  - id: r1-pulse-is-40-to-200-ms
+    req: R1
+    pin: user_led
+    pulse_width_ms: { min: 40, max: 200 }
+    window_ms: [1000, 7000]
+  - id: r2-second-pulse-close-to-the-first
+    req: R2
+    pin: user_led
+    edge_count: { min: 3 }
+    window_ms: [0, 300]
+    from_first_rise: true
+  - id: r2-two-pulses-then-a-pause
+    req: R2
+    pin: user_led
+    edge_count: { min: 4, max: 4 }
+    window_ms: [0, 790]
+    from_first_rise: true
+  - id: r2-beat-is-0-8-to-2-s
+    req: R2
+    pin: user_led
+    period_ms: { min: 800, max: 2000 }
+    rises: 2
+    window_ms: [1000, 7000]
+    hint: "One beat is everything your loop does on one pass: both pulses, the gap between them and the pause. Check what all those waits add up to."

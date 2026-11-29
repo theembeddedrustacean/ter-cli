@@ -247,7 +247,10 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
             // Someone else's board is not spent on a run it cannot judge.
             let unseen = sim::unobservable(&b.file, &bench.info.provides);
             if !b.file.checks.is_empty() && unseen.len() == b.file.checks.len() {
-                let ids: Vec<String> = unseen.into_iter().map(|(id, _)| id).collect();
+                let ids: Vec<String> = unseen
+                    .into_iter()
+                    .map(|(id, _)| ter_check::words::title(&b.file, &id))
+                    .collect();
                 return Err(CliError::new(
                     "not_observable",
                     format!(
@@ -805,14 +808,18 @@ fn failure(outcome: &Outcome, log_path: &Path, recording: &Path) -> Option<CliEr
             .map(|v| {
                 CliError::new(
                     "check_failed",
-                    match &v.req {
+                    match req_column(v) {
                         Some(req) => format!(
-                            "Check {} ({req}) failed. Seen: {}. Expected: {}.",
-                            v.id, v.observed, v.expected
+                            "Check \"{}\" ({req}) failed. Seen: {}. Expected: {}.",
+                            name(v),
+                            v.observed,
+                            v.expected
                         ),
                         None => format!(
-                            "Check {} failed. Seen: {}. Expected: {}.",
-                            v.id, v.observed, v.expected
+                            "Check \"{}\" failed. Seen: {}. Expected: {}.",
+                            name(v),
+                            v.observed,
+                            v.expected
                         ),
                     },
                 )
@@ -850,10 +857,14 @@ fn answer_json(
 /// `point_at_sim`: end the partial line with what completes the exercise
 /// (not when the board-pass line will say it).
 fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bool) {
-    let width = verdicts.iter().map(|v| v.id.len()).max().unwrap_or(0);
+    let width = verdicts
+        .iter()
+        .map(|v| name(v).chars().count())
+        .max()
+        .unwrap_or(0);
     let req_width = verdicts
         .iter()
-        .filter_map(|v| v.req.as_ref().map(String::len))
+        .filter_map(|v| req_column(v).map(str::len))
         .max()
         .unwrap_or(0);
     let colour = stdout_colour();
@@ -865,12 +876,27 @@ fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bo
     }
 }
 
-/// One check's lines: its verdict word, id, and what the run showed in
-/// board words, with the id padded to `width`. A check that tests a
-/// requirement has its id (padded to `req_width`) after the word and the
-/// requirement after the check's id, and what the run showed on the next
-/// line, under the id. A failed check says what was seen, then what was
-/// expected, then the author's hint, if it has one, on a line of its own.
+/// A check as the lesson page names it: its title, or its id when the
+/// verdict has none.
+fn name(v: &CheckVerdict) -> &str {
+    if v.title.is_empty() { &v.id } else { &v.title }
+}
+
+/// The requirement id to print beside a check, unless its title already
+/// starts with it ("R2: beat is 0.8 to 2 s").
+fn req_column(v: &CheckVerdict) -> Option<&str> {
+    v.req
+        .as_deref()
+        .filter(|req| !name(v).starts_with(&format!("{req}:")))
+}
+
+/// One check's lines: its verdict word, title, and what the run showed in
+/// board words, with the title padded to `width`. A check that tests a
+/// requirement has its id (padded to `req_width`) after the word, unless
+/// the title starts with it, and the requirement after the title, and
+/// what the run showed on the next line, under the title. A failed check
+/// says what was seen, then what was expected, then the author's hint, if
+/// it has one, on a line of its own.
 fn verdict_line(v: &CheckVerdict, req_width: usize, width: usize, colour: bool) -> String {
     let word = verdict_word(v.status, colour);
     let said = match v.status {
@@ -888,15 +914,21 @@ fn verdict_line(v: &CheckVerdict, req_width: usize, width: usize, colour: bool) 
                 .map(sentence)
                 .filter(|text| text != ".")
                 .unwrap_or_default();
-            let line = format!(
-                "  {word}  {req:<req_width$}  {:<width$}  {requirement}",
-                v.id
-            );
-            let indent = " ".repeat(2 + 10 + 2 + req_width + 2);
+            let name = name(v);
+            let (line, indent) = match req_column(v) {
+                Some(_) => (
+                    format!("  {word}  {req:<req_width$}  {name:<width$}  {requirement}"),
+                    " ".repeat(2 + 10 + 2 + req_width + 2),
+                ),
+                None => (
+                    format!("  {word}  {name:<width$}  {requirement}"),
+                    " ".repeat(14),
+                ),
+            };
             (format!("{}\n{indent}{said}", line.trim_end()), indent)
         }
         None => (
-            format!("  {word}  {:<width$}  {said}", v.id),
+            format!("  {word}  {:<width$}  {said}", name(v)),
             " ".repeat(14),
         ),
     };
@@ -942,7 +974,7 @@ fn partial_line(
     let unseen: Vec<String> = verdicts
         .iter()
         .filter(|v| v.status == CheckStatus::NotObservable)
-        .map(|v| v.id.clone())
+        .map(|v| name(v).to_string())
         .collect();
     let seen = verdicts.len() - unseen.len();
     let all_passed = verdicts.iter().all(|v| v.status != CheckStatus::Fail);
@@ -1138,6 +1170,7 @@ mod tests {
     fn a_partial_pass_says_it_cannot_complete_the_exercise() {
         let v = |id: &str, status| CheckVerdict {
             id: id.into(),
+            title: id.into(),
             req: None,
             requirement: None,
             status,
@@ -1217,6 +1250,7 @@ mod tests {
     fn verdict_words_line_up_with_or_without_colour() {
         let v = |id: &str, status| CheckVerdict {
             id: id.into(),
+            title: id.into(),
             req: None,
             requirement: None,
             status,
@@ -1270,9 +1304,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_title_that_names_its_requirement_is_not_given_the_id_twice() {
+        let v = CheckVerdict {
+            id: "r2-beat-is-0-8-to-2-s".into(),
+            title: "R2: beat is 0.8 to 2 s".into(),
+            ..reads_high(CheckStatus::Fail, None)
+        };
+        assert_eq!(
+            verdict_line(&v, 3, 22, false),
+            "  FAIL        R2: beat is 0.8 to 2 s  Turning the dial to the top raises the reading.\n\
+             \x20             Seen: the program printed \"1650 mV\" at 3.61 s. \
+             Expected: prints 2900 to 3300 mV, from 3.5 to 5 s."
+        );
+    }
+
     fn reads_high(status: CheckStatus, hint: Option<&str>) -> CheckVerdict {
         CheckVerdict {
             id: "reads-high".into(),
+            title: "Reads high".into(),
             req: Some("R2".into()),
             requirement: Some("Turning the dial to the top raises the reading.".into()),
             status,
@@ -1289,7 +1339,7 @@ mod tests {
         let v = reads_high(CheckStatus::Fail, None);
         assert_eq!(
             verdict_line(&v, 3, 10, false),
-            "  FAIL        R2   reads-high  Turning the dial to the top raises the reading.\n\
+            "  FAIL        R2   Reads high  Turning the dial to the top raises the reading.\n\
              \x20                  Seen: the program printed \"1650 mV\" at 3.61 s. \
              Expected: prints 2900 to 3300 mV, from 3.5 to 5 s."
         );
@@ -1309,7 +1359,7 @@ mod tests {
         .unwrap();
         assert!(
             err.message.starts_with(
-                "Check reads-high (R2) failed. Seen: the program printed \"1650 mV\" at 3.61 s. \
+                "Check \"Reads high\" (R2) failed. Seen: the program printed \"1650 mV\" at 3.61 s. \
                  Expected: prints 2900 to 3300 mV"
             ),
             "{}",

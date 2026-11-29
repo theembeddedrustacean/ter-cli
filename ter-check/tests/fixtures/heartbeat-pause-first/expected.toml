@@ -1,0 +1,52 @@
+venue = "sim86"
+instruments = []
+target = "nucleo-f401re-nostd"
+cli_version = "0.1.10"
+elf_sha256 = "f0291589c03c5e6b8cc7977afdc7bf4adbeb2120fe35ab9605fd607bfb63b24b"
+check_sha256 = "d31f0715ad3fd4d4e642e899832825269016ab300b4455abb7dc698132464637"
+started_at = "2026-11-29T17:48:00Z"
+ended_at = "2026-11-29T17:48:25Z"
+
+[[verdict]]
+id = "r1-pulse-is-40-to-200-ms"
+title = "R1: pulse is 40 to 200 ms"
+req = "R1"
+requirement = "Each pulse is a quick blink: LD2 stays lit for 0.04 to 0.2 seconds."
+status = "pass"
+expected = "on for 0.04 to 0.2 s each time, from 1 to 7 s after reset"
+observed = "LD2 blinked about 1.5 times a second (on for 0.08 s each time)"
+expected_raw = "every high pulse 40 to 200 ms wide between 1000 and 7000 ms"
+observed_raw = "9 pulses, 80.034 to 80.035 ms"
+
+[[verdict]]
+id = "r2-second-pulse-close-to-the-first"
+title = "R2: second pulse close to the first"
+req = "R2"
+requirement = "LD2 gives two pulses close together, the second starting within 0.3 seconds of the first, then a pause. One heartbeat, the two pulses and the pause, lasts 0.8 to 2 seconds, and the beats repeat."
+status = "pass"
+expected = "turns on or off at least 3 times, in the 0.3 s from when LD2 first turns on"
+observed = "LD2 changed 4 times, the first turning on at 0.9 s"
+expected_raw = "at least 3 level changes between 0 and 300 ms after the first rise"
+observed_raw = "4 level changes, the first at 901.6 ms"
+
+[[verdict]]
+id = "r2-two-pulses-then-a-pause"
+title = "R2: two pulses then a pause"
+req = "R2"
+requirement = "LD2 gives two pulses close together, the second starting within 0.3 seconds of the first, then a pause. One heartbeat, the two pulses and the pause, lasts 0.8 to 2 seconds, and the beats repeat."
+status = "pass"
+expected = "turns on or off 4 times, in the 0.79 s from when LD2 first turns on"
+observed = "LD2 changed 4 times, the first turning on at 0.9 s"
+expected_raw = "exactly 4 level changes between 0 and 790 ms after the first rise"
+observed_raw = "4 level changes, the first at 901.6 ms"
+
+[[verdict]]
+id = "r2-beat-is-0-8-to-2-s"
+title = "R2: beat is 0.8 to 2 s"
+req = "R2"
+requirement = "LD2 gives two pulses close together, the second starting within 0.3 seconds of the first, then a pause. One heartbeat, the two pulses and the pause, lasts 0.8 to 2 seconds, and the beats repeat."
+status = "pass"
+expected = "a new beat of 2 flashes starts every 0.8 to 2 s, from 1 to 7 s after reset"
+observed = "LD2 started a new beat every 1.3 s"
+expected_raw = "every period from a rise to the 2nd rise after it 800 to 2000 ms, at least 4 periods between 1000 and 7000 ms"
+observed_raw = "7 periods, 1300.18 to 1300.181 ms"

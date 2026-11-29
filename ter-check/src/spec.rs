@@ -20,6 +20,25 @@
 //! `window_ms` at least twice max long; `serial_number` takes a regex whose first group is the
 //! number, `min` and `max` (either or both) and `window_ms`.
 //!
+//! `period_ms` may take `rises: n`, to time a beat of n flashes: each
+//! period is then from one turn-on to the nth after it. `edge_count` may
+//! take `from_first_rise: true`, to count its window from the moment the
+//! pin first turns on rather than from reset:
+//!
+//! ```yaml
+//! assert:
+//!   - id: second-pulse-close
+//!     pin: user_led
+//!     edge_count: { min: 3 }
+//!     window_ms: [0, 300]
+//!     from_first_rise: true
+//!   - id: beat-every
+//!     pin: user_led
+//!     period_ms: { min: 800, max: 2000 }
+//!     rises: 2
+//!     window_ms: [1000, 7000]
+//! ```
+//!
 //! A setup step may also `set` an input to a `value` (a dial's position, a
 //! sensor's reading), and a file may name its `requirements`, each tested
 //! by the asserts that give its id as `req`:
@@ -119,23 +138,28 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// With `from_first_rise`, the window is counted from the pin's first
+    /// turn-on, and that turn-on is one of the changes it can count.
     EdgeCount {
         pin: String,
         bounds: Bounds,
         window: Window,
+        from_first_rise: bool,
     },
     PulseWidthMs {
         pin: String,
         bounds: Bounds,
         window: Window,
     },
-    /// The time from one turn-on of the pin to the next, in ms: every
-    /// such period inside the window is inside `bounds`, and the window
-    /// holds as many as it can at `bounds.max`.
+    /// The time from one turn-on of the pin to the `rises`th after it
+    /// (the next, for 1), in ms: every such period inside the window is
+    /// inside `bounds`, and the window holds as many as it can at
+    /// `bounds.max`.
     PeriodMs {
         pin: String,
         bounds: Bounds,
         window: Window,
+        rises: usize,
     },
     /// The share of the window the pin is high, in percent.
     DutyPct {
@@ -215,6 +239,12 @@ impl Check {
         };
         match &self.what {
             What::SerialContains { when: w, .. } | What::Is { when: w, .. } => when(w),
+            // Its window moves with the first turn-on, so it may look
+            // anywhere in the run.
+            What::EdgeCount {
+                from_first_rise: true,
+                ..
+            } => None,
             What::TogglesPerS { window, .. }
             | What::EdgeCount { window, .. }
             | What::PulseWidthMs { window, .. }
@@ -399,6 +429,8 @@ struct RawCheck {
     edge_count: Option<Bounds>,
     pulse_width_ms: Option<Bounds>,
     period_ms: Option<Bounds>,
+    rises: Option<usize>,
+    from_first_rise: Option<bool>,
     duty_pct: Option<Bounds>,
     serial_number: Option<String>,
     min: Option<f64>,
@@ -590,6 +622,15 @@ impl RawCheck {
                     .into(),
             ));
         }
+        if self.rises.is_some() && self.period_ms.is_none() {
+            return Err(err("rises is for period_ms".into()));
+        }
+        if self.rises == Some(0) {
+            return Err(err("rises must be 1 or more".into()));
+        }
+        if self.from_first_rise.is_some() && self.edge_count.is_none() {
+            return Err(err("from_first_rise is for edge_count".into()));
+        }
         if self.serial_number.is_none() && (self.min.is_some() || self.max.is_some()) {
             return Err(err(
                 "min and max are for serial_number; other kinds take {min, max}".into(),
@@ -694,6 +735,7 @@ impl RawCheck {
                 pin: pin()?,
                 bounds: b,
                 window,
+                rises: self.rises.unwrap_or(1),
             }
         } else if let Some(b) = self.duty_pct {
             let b = bounds(b)?;
@@ -733,6 +775,7 @@ impl RawCheck {
                 pin: pin()?,
                 bounds: bounds(b)?,
                 window: window()?,
+                from_first_rise: self.from_first_rise.unwrap_or(false),
             }
         } else {
             What::PulseWidthMs {
@@ -818,7 +861,8 @@ assert:
                     min: Some(1.0),
                     max: Some(1.0)
                 },
-                window: Window(950, 1150)
+                window: Window(950, 1150),
+                from_first_rise: false,
             }
         );
         assert_eq!(f.watched_pins(), vec!["user_led".to_string()]);
@@ -913,6 +957,7 @@ assert:
                     max: Some(1600.0)
                 },
                 window: Window(1000, 7000),
+                rises: 1,
             }
         );
         assert_eq!(c.kind_name(), "period_ms");
@@ -947,6 +992,40 @@ assert:
         assert!(
             bad("  - id: a\n    pin: p\n    period_ms: {max: 100}\n    toggles_per_s: {max: 1}\n    window_ms: [0, 1000]\n")
                 .contains("exactly one of")
+        );
+    }
+
+    #[test]
+    fn a_beat_and_a_first_rise_window_parse_and_are_kept_to_their_kinds() {
+        let parse = |body: &str| CheckFile::parse(&format!("timeout_ms: 8000\nassert:\n{body}"));
+        let f = parse(
+            "  - id: beat\n    pin: user_led\n    period_ms: {min: 800, max: 2000}\n    rises: 2\n    window_ms: [1000, 7000]\n  - id: pair\n    pin: user_led\n    edge_count: {min: 3}\n    window_ms: [0, 300]\n    from_first_rise: true\n",
+        )
+        .unwrap();
+        assert!(matches!(f.checks[0].what, What::PeriodMs { rises: 2, .. }));
+        assert_eq!(f.checks[0].ends_ms(), Some(7000));
+        assert!(matches!(
+            f.checks[1].what,
+            What::EdgeCount {
+                from_first_rise: true,
+                window: Window(0, 300),
+                ..
+            }
+        ));
+        // Its window moves with the pin, so it may see any setup step.
+        assert_eq!(f.checks[1].ends_ms(), None);
+        let bad = |body: &str| parse(body).unwrap_err();
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 100}\n    rises: 0\n    window_ms: [0, 1000]\n")
+                .contains("1 or more")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    edge_count: {max: 1}\n    rises: 2\n    window_ms: [0, 1000]\n")
+                .contains("rises is for period_ms")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 100}\n    from_first_rise: true\n    window_ms: [0, 1000]\n")
+                .contains("from_first_rise is for edge_count")
         );
     }
 

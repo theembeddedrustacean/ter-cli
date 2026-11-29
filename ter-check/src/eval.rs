@@ -5,11 +5,17 @@
 //! edge, is one change of level: a 1 Hz blink toggles twice a second. A
 //! pulse is a high pulse whose rise and fall both lie inside the window.
 //! A period is the time from one rise to the next, both inside the
-//! window; the stretch from the window's start to the first rise, and from
-//! the last rise to its end, may be no longer than the longest period
+//! window, or with `rises: n` from one rise to the nth after it (a beat of
+//! n flashes); the stretch from the window's start to the first rise, and
+//! from the last rise to its end, may be no longer than the longest period
 //! either, and the window must hold as many periods as it can at that
-//! longest one: its length over max, less one, as where the first rise
-//! falls moves one period out.
+//! longest one: n times its length over max, less one, as where the first
+//! rise falls moves one beat out.
+//! A window that opens before a pin's first recorded level is judged from
+//! that first level, as long as it comes before the window closes: a pin
+//! is recorded once the program sets it up. An `edge_count` window counted
+//! `from_first_rise` starts at the pin's first turn-on, which it counts as
+//! a change; with no turn-on at all it fails.
 //! Serial bytes a venue could only place within a span of time are judged
 //! strictly: they count as `within` a limit only if the whole span is, and
 //! as `after` a time only if the whole span is. A serial line is in a
@@ -38,6 +44,7 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
             if let Some(why) = unseen(file, check, rec, differ) {
                 return CheckVerdict {
                     id: check.id.clone(),
+                    title: words::title(file, &check.id),
                     req,
                     requirement,
                     status: CheckStatus::NotObservable,
@@ -52,6 +59,7 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
             let (expected, observed) = words::said(file, check, rec);
             CheckVerdict {
                 id: check.id.clone(),
+                title: words::title(file, &check.id),
                 req,
                 requirement,
                 status: if pass {
@@ -116,26 +124,46 @@ pub fn expected(check: &Check) -> String {
             bounds_text(bounds),
             window_text(*window)
         ),
-        What::EdgeCount { bounds, window, .. } => format!(
-            "{} {} {}",
+        What::EdgeCount {
+            bounds,
+            window,
+            from_first_rise,
+            ..
+        } => format!(
+            "{} {} {}{}",
             bounds_text(bounds),
             if single(bounds) {
                 "level change"
             } else {
                 "level changes"
             },
-            window_text(*window)
+            window_text(*window),
+            if *from_first_rise {
+                " after the first rise"
+            } else {
+                ""
+            }
         ),
         What::PulseWidthMs { bounds, window, .. } => format!(
             "every high pulse {} ms wide {}",
             bounds_text(bounds),
             window_text(*window)
         ),
-        What::PeriodMs { bounds, window, .. } => format!(
-            "every period from rise to rise {} ms, at least {} {} {}",
+        What::PeriodMs {
+            bounds,
+            window,
+            rises,
+            ..
+        } => format!(
+            "every period from {} {} ms, at least {} {} {}",
+            if *rises == 1 {
+                "rise to rise".to_string()
+            } else {
+                format!("a rise to the {} rise after it", ordinal(*rises))
+            },
             bounds_text(bounds),
-            periods_wanted(bounds, *window),
-            if periods_wanted(bounds, *window) == 1 {
+            periods_wanted(bounds, *window, *rises),
+            if periods_wanted(bounds, *window, *rises) == 1 {
                 "period"
             } else {
                 "periods"
@@ -212,6 +240,18 @@ pub fn num(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
+/// "2nd", "3rd", "11th".
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 fn ms(t_us: u64) -> String {
     num(t_us as f64 / 1000.0)
 }
@@ -249,8 +289,11 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             pin,
             bounds,
             window,
+            from_first_rise,
         } => {
-            let edges = Pin::of(rec, pin).edges_in(*window);
+            let Some((_, edges)) = counted(&Pin::of(rec, pin), *window, *from_first_rise) else {
+                return (false, "no rise".into());
+            };
             let observed = match edges.first() {
                 None => "no level changes".to_string(),
                 Some((t, _)) if edges.len() == 1 => format!("1 level change, at {} ms", ms(*t)),
@@ -292,18 +335,27 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             pin,
             bounds,
             window,
+            rises,
         } => {
-            let seen = periods(&Pin::of(rec, pin), bounds, *window);
+            let seen = periods(&Pin::of(rec, pin), bounds, *window, *rises);
             let n = seen.periods.len();
             let observed = match seen.found {
                 Periods::NoChange => "no level changes".to_string(),
                 Periods::NoRise => "no rise".to_string(),
-                Periods::OneRise(t) => format!("1 rise, at {} ms", ms(t)),
+                Periods::Few(t) if seen.rises.len() == 1 => format!("1 rise, at {} ms", ms(t)),
+                Periods::Few(t) => {
+                    format!("{} rises, the first at {} ms", seen.rises.len(), ms(t))
+                }
                 Periods::Outside { rise, period } => {
                     format!(
-                        "a {} ms period from the rise at {} ms",
+                        "a {} ms period from the rise at {} ms{}",
                         ms(period),
-                        ms(rise)
+                        ms(rise),
+                        if *rises == 1 {
+                            String::new()
+                        } else {
+                            format!(" to the {} after it", ordinal(*rises))
+                        }
                     )
                 }
                 Periods::LateStart(t) => {
@@ -315,7 +367,7 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
                 Periods::TooFew => format!(
                     "{n} {}, at least {} wanted",
                     if n == 1 { "period" } else { "periods" },
-                    periods_wanted(bounds, *window)
+                    periods_wanted(bounds, *window, *rises)
                 ),
                 Periods::Ok => {
                     let lo = seen.periods.iter().min().expect("at least one");
@@ -352,12 +404,13 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
     }
 }
 
-/// The fewest periods a `period_ms` window must hold: as many as fit at
-/// max, less the one that where the first rise falls can move out.
-pub(crate) fn periods_wanted(bounds: &Bounds, Window(a, b): Window) -> usize {
+/// The fewest periods a `period_ms` window must hold: as many beats as
+/// fit at max, less the one that where the first rise falls can move out,
+/// each beat `rises` rises long.
+pub(crate) fn periods_wanted(bounds: &Bounds, Window(a, b): Window, rises: usize) -> usize {
     let max = bounds.max.expect("period_ms has a max");
     let fit = ((b - a) as f64 / max).floor() as usize;
-    fit.saturating_sub(1).max(1)
+    (fit.saturating_sub(1) * rises).max(1)
 }
 
 /// What a `period_ms` check found, the first failure in the order judged.
@@ -367,9 +420,11 @@ pub(crate) enum Periods {
     NoChange,
     /// It changed but never rose.
     NoRise,
-    /// It rose once, at this µs.
-    OneRise(u64),
-    /// The period from the rise at `rise` to the next is out of bounds.
+    /// It rose no more than `rises` times, the first at this µs: no whole
+    /// period.
+    Few(u64),
+    /// The period from the rise at `rise` to the next (or the `rises`th
+    /// after it) is out of bounds.
     Outside {
         rise: u64,
         period: u64,
@@ -391,22 +446,22 @@ pub(crate) struct PeriodSeen {
     pub(crate) found: Periods,
 }
 
-pub(crate) fn periods(pin: &Pin, bounds: &Bounds, window: Window) -> PeriodSeen {
+pub(crate) fn periods(pin: &Pin, bounds: &Bounds, window: Window, k: usize) -> PeriodSeen {
     let edges = pin.edges_in(window);
     let rises: Vec<u64> = edges
         .iter()
         .filter(|(_, l)| *l == Level::High)
         .map(|(t, _)| *t)
         .collect();
-    let periods: Vec<u64> = rises.windows(2).map(|w| w[1] - w[0]).collect();
+    let periods: Vec<u64> = rises.windows(k + 1).map(|w| w[k] - w[0]).collect();
     let max = bounds.max.expect("period_ms has a max");
     let longer = |us: u64| us as f64 / 1000.0 > max;
     let found = if edges.is_empty() {
         Periods::NoChange
     } else if rises.is_empty() {
         Periods::NoRise
-    } else if let [t] = rises[..] {
-        Periods::OneRise(t)
+    } else if rises.len() <= k {
+        Periods::Few(rises[0])
     } else if let Some((rise, period)) = rises
         .iter()
         .zip(&periods)
@@ -420,7 +475,7 @@ pub(crate) fn periods(pin: &Pin, bounds: &Bounds, window: Window) -> PeriodSeen 
         Periods::LateStart(rises[0])
     } else if longer(window.1 * MS - rises[rises.len() - 1]) {
         Periods::EarlyStop(rises[rises.len() - 1])
-    } else if periods.len() < periods_wanted(bounds, window) {
+    } else if periods.len() < periods_wanted(bounds, window, k) {
         Periods::TooFew
     } else {
         Periods::Ok
@@ -430,6 +485,29 @@ pub(crate) fn periods(pin: &Pin, bounds: &Bounds, window: Window) -> PeriodSeen 
         periods,
         found,
     }
+}
+
+/// The changes an `edge_count` counts, and the moment its window is
+/// counted from, in µs: reset, or with `from_first_rise` the pin's first
+/// turn-on, which counts as a change. `None` when it is counted from a
+/// turn-on that never came.
+pub(crate) fn counted(
+    pin: &Pin,
+    window: Window,
+    from_first_rise: bool,
+) -> Option<(u64, Vec<(u64, Level)>)> {
+    if !from_first_rise {
+        return Some((0, pin.edges_in(window)));
+    }
+    let r = pin.first_rise()?;
+    let (a, b) = (r + window.0 * MS, r + window.1 * MS);
+    let edges = pin
+        .levels
+        .iter()
+        .filter(|(t, _)| *t >= r && *t >= a && *t <= b)
+        .copied()
+        .collect();
+    Some((r, edges))
 }
 
 /// One pin's recorded levels, in time order.
@@ -460,6 +538,27 @@ impl Pin {
             .map(|(_, l)| *l)
     }
 
+    /// The level the pin is judged to start `[a, b]` µs with: its level at
+    /// `a`, or, for a window that opens before anything was recorded, the
+    /// first recorded level if it comes by `b`.
+    pub(crate) fn level_from(&self, a: u64, b: u64) -> Option<Level> {
+        self.at(a).or_else(|| {
+            self.levels
+                .first()
+                .filter(|(t, _)| *t <= b)
+                .map(|(_, l)| *l)
+        })
+    }
+
+    /// When the pin first turns on, in µs: its first high level, the first
+    /// recorded one included.
+    pub(crate) fn first_rise(&self) -> Option<u64> {
+        self.levels
+            .iter()
+            .find(|(_, l)| *l == Level::High)
+            .map(|(t, _)| *t)
+    }
+
     /// Changes of level (not the first recorded level) in `[a, b]` µs.
     pub(crate) fn changes(&self, a: u64, b: u64) -> Vec<(u64, Level)> {
         self.levels
@@ -474,11 +573,12 @@ impl Pin {
         self.changes(a * MS, b * MS)
     }
 
-    /// The share of `[a, b]` ms the pin is high, in percent; `None` when no
-    /// level was recorded by the window's start.
+    /// The share of `[a, b]` ms the pin is high, in percent, from its
+    /// [`Pin::level_from`]; `None` when no level was recorded by the
+    /// window's end.
     pub(crate) fn duty_pct(&self, Window(a, b): Window) -> Option<f64> {
         let (a, b) = (a * MS, b * MS);
-        let mut level = self.at(a)?;
+        let mut level = self.level_from(a, b)?;
         let mut since = a;
         let mut high = 0;
         for (t, l) in self.changes(a + 1, b) {
@@ -525,7 +625,7 @@ fn level_check(pin: &Pin, want: Level, when: When, end_us: u64) -> (bool, String
         When::After(a) => (a * MS, end_us.max(a * MS)),
         When::Between(a, b) => (a * MS, b * MS),
     };
-    let Some(start) = pin.at(a) else {
+    let Some(start) = pin.level_from(a, b) else {
         return (false, "no level recorded".into());
     };
     let changes = pin.changes(a + 1, b);

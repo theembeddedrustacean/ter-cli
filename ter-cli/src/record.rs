@@ -275,6 +275,7 @@ mod tests {
     fn v(id: &str, status: CheckStatus) -> CheckVerdict {
         CheckVerdict {
             id: id.into(),
+            title: id.into(),
             req: None,
             requirement: None,
             status,

@@ -35,6 +35,10 @@ pub enum CheckStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckVerdict {
     pub id: String,
+    /// The check's name as the lesson page shows it, from its id: "R2:
+    /// beat is 0.8 to 2 s" for `r2-beat-is-0-8-to-2-s`.
+    #[serde(default)]
+    pub title: String,
     /// The requirement the check tests and its text, when check.yaml
     /// names requirements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,7 @@ mod tests {
     fn verdict_serialises_with_snake_case_status() {
         let v = CheckVerdict {
             id: "led-blinks".into(),
+            title: "Led blinks".into(),
             req: None,
             requirement: None,
             status: CheckStatus::NotObservable,
@@ -83,6 +88,7 @@ mod tests {
         };
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["status"], "not_observable");
+        assert_eq!(json["title"], "Led blinks");
         assert!(json.get("req").is_none(), "no req, no field: {json}");
         assert!(json.get("hint").is_none(), "no hint, no field: {json}");
         assert_eq!(json["observed_raw"], "no pin events on this venue");

@@ -9,6 +9,7 @@ ended_at = "2026-09-27T12:00:09Z"
 
 [[verdict]]
 id = "reading-line"
+title = "Reading line"
 status = "fail"
 expected = 'prints "Reading: ", in the first 2 s'
 observed = 'the program never printed "Reading: "'
@@ -17,6 +18,7 @@ observed_raw = "not printed"
 
 [[verdict]]
 id = "led-state-line"
+title = "Led state line"
 status = "fail"
 expected = 'prints ", LED: ", in the first 2 s'
 observed = 'the program never printed ", LED: "'
@@ -25,6 +27,7 @@ observed_raw = "not printed"
 
 [[verdict]]
 id = "keeps-reporting"
+title = "Keeps reporting"
 status = "fail"
 expected = 'prints "Reading: ", from 3 s on'
 observed = 'the program never printed "Reading: "'
@@ -33,6 +36,7 @@ observed_raw = "not printed"
 
 [[verdict]]
 id = "led-steady"
+title = "Led steady"
 status = "pass"
 expected = "turns on or off at most 2 times, from 0.6 to 5 s after reset"
 observed = "user_led never changed: it stayed off"

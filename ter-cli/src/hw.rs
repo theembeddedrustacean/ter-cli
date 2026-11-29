@@ -259,7 +259,7 @@ fn mount_it(disk: &Path) -> String {
 
 /// Why the named checks cannot pass on a board or bench: graded only in
 /// simulation, or, for an exercise with no simulation, only with a
-/// telemetry board. "blink is graded only in simulation".
+/// telemetry board. "Blink is graded only in simulation".
 pub fn graded_only(ids: &[String], sim_allowed: bool) -> String {
     let verb = if ids.len() == 1 { "is" } else { "are" };
     let where_ = if sim_allowed {
@@ -281,7 +281,7 @@ pub fn unseen_note(
 ) -> Option<String> {
     let unseen: Vec<String> = unobservable(file, provides)
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|(id, _)| ter_check::words::title(file, &id))
         .collect();
     if unseen.is_empty() {
         return None;
@@ -407,17 +407,17 @@ mod tests {
         let provides = Local::provides_on(&tool, PortKind::UsbSerialJtag);
         assert_eq!(
             unseen_note(&file, &provides, "your board", true).unwrap(),
-            "This run on your board can't complete the exercise: blink is graded only in simulation (1 of 2 checks). \
+            "This run on your board can't complete the exercise: Blink is graded only in simulation (1 of 2 checks). \
              Your board still shows it working; `ter run --sim` completes it."
         );
         assert_eq!(
             unseen_note(&file, &provides, "the bench", true).unwrap(),
-            "This run on the bench can't complete the exercise: blink is graded only in simulation (1 of 2 checks). \
+            "This run on the bench can't complete the exercise: Blink is graded only in simulation (1 of 2 checks). \
              `ter run --sim` completes it."
         );
         assert_eq!(
             unseen_note(&file, &provides, "your board", false).unwrap(),
-            "This run on your board can't complete the exercise: blink is graded only with a telemetry board, \
+            "This run on your board can't complete the exercise: Blink is graded only with a telemetry board, \
              which ter does not support yet (1 of 2 checks). Once the rest pass, mark the lesson complete on the lesson page."
         );
         let serial_only = CheckFile::parse(
