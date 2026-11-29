@@ -6,23 +6,34 @@
 //! pulse is a high pulse whose rise and fall both lie inside the window.
 //! Serial bytes a venue could only place within a span of time are judged
 //! strictly: they count as `within` a limit only if the whole span is, and
-//! as `after` a time only if the whole span is.
+//! as `after` a time only if the whole span is. A serial line is in a
+//! window when the whole of it is; a line that crosses an end is in
+//! neither. The duty cycle is the time high over the window's length.
 
-use ter_telemetry::{EventKind, Level, Recording};
+use ter_telemetry::{EventKind, Kind, Level, Recording};
 
 use crate::spec::{Bounds, Check, CheckFile, What, When, Window};
 use crate::{CheckStatus, CheckVerdict};
 
 /// One verdict per check, in `check.yaml` order.
 pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
-    let stimuli_differ = !file.setup.is_empty() && rec.capture.stimuli != file.stimuli();
+    let stimuli_differ = rec.capture.stimuli != file.stimuli();
     file.checks
         .iter()
         .map(|check| {
             let expected = expected(check);
-            if let Some(why) = unseen(file, check, rec, stimuli_differ) {
+            let req = check.req.clone();
+            let requirement = req
+                .as_deref()
+                .and_then(|r| file.requirement(r))
+                .map(str::to_string);
+            // Only a check the setup acts on is judged under it.
+            let differ = stimuli_differ && file.needs(check).contains(&Kind::Stimulus);
+            if let Some(why) = unseen(file, check, rec, differ) {
                 return CheckVerdict {
                     id: check.id.clone(),
+                    req,
+                    requirement,
                     status: CheckStatus::NotObservable,
                     expected,
                     observed: why,
@@ -31,6 +42,8 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
             let (pass, observed) = judge(check, rec);
             CheckVerdict {
                 id: check.id.clone(),
+                req,
+                requirement,
                 status: if pass {
                     CheckStatus::Pass
                 } else {
@@ -104,7 +117,41 @@ pub fn expected(check: &Check) -> String {
             bounds_text(bounds),
             window_text(*window)
         ),
+        What::DutyPct { bounds, window, .. } => format!(
+            "high {}% of the time {}",
+            bounds_text(bounds),
+            window_text(*window)
+        ),
+        What::SerialNumber {
+            pattern,
+            bounds,
+            window,
+        } => {
+            let range = match (bounds.min, bounds.max) {
+                (Some(lo), Some(hi)) if lo == hi => num(lo),
+                (Some(lo), Some(hi)) => format!("{}..{}", num(lo), num(hi)),
+                (Some(lo), None) => format!("at least {}", num(lo)),
+                (None, Some(hi)) => format!("at most {}", num(hi)),
+                (None, None) => "a number".into(),
+            };
+            match unit(pattern) {
+                Some(unit) => format!("{range} {unit} {}", window_text(*window)),
+                None => format!("{range} on serial {}", window_text(*window)),
+            }
+        }
     }
+}
+
+/// The unit a `serial_number` pattern ends in, for the sentence: the plain
+/// text after its last group (`'(\d+) mV'` is in mV).
+fn unit(pattern: &str) -> Option<&str> {
+    let tail = pattern.rsplit_once(')')?.1;
+    let tail = tail.strip_suffix('$').unwrap_or(tail).trim();
+    (!tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == ' ' || c == '%' || c == '\u{b0}'))
+    .then_some(tail)
 }
 
 fn when_text(when: When) -> String {
@@ -216,6 +263,22 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
                 format!("{n} {}, {widths}", if n == 1 { "pulse" } else { "pulses" }),
             )
         }
+        What::DutyPct {
+            pin,
+            bounds,
+            window,
+        } => match Pin::of(rec, pin).duty_pct(*window) {
+            None => (false, "no level recorded".into()),
+            Some(pct) => (
+                bounds.contains(pct),
+                format!("high {}% of the time", num(pct)),
+            ),
+        },
+        What::SerialNumber {
+            pattern,
+            bounds,
+            window,
+        } => serial_number(rec, pattern, bounds, *window),
     }
 }
 
@@ -259,6 +322,26 @@ impl Pin {
 
     fn edges_in(&self, Window(a, b): Window) -> Vec<(u64, Level)> {
         self.changes(a * MS, b * MS)
+    }
+
+    /// The share of `[a, b]` ms the pin is high, in percent; `None` when no
+    /// level was recorded by the window's start.
+    fn duty_pct(&self, Window(a, b): Window) -> Option<f64> {
+        let (a, b) = (a * MS, b * MS);
+        let mut level = self.at(a)?;
+        let mut since = a;
+        let mut high = 0;
+        for (t, l) in self.changes(a + 1, b) {
+            if level == Level::High {
+                high += t - since;
+            }
+            level = l;
+            since = t;
+        }
+        if level == Level::High {
+            high += b - since;
+        }
+        Some(high as f64 * 100.0 / (b - a) as f64)
     }
 
     /// `(rise, width)` in µs of each high pulse inside the window.
@@ -356,6 +439,75 @@ fn at_text(first: u64, last: u64) -> String {
     } else {
         format!("between {} and {} ms", ms(first), ms(last))
     }
+}
+
+/// Judge the serial lines in the window that `pattern` matches: each is
+/// taken as the matched text, the number its first group holds (none when
+/// that is not a number) and when the match could have started.
+fn serial_number(
+    rec: &Recording,
+    pattern: &str,
+    bounds: &Bounds,
+    window: Window,
+) -> (bool, String) {
+    let serial = Serial::of(rec);
+    let re = regex::Regex::new(pattern).expect("checked when check.yaml was read");
+    let (a, b) = (window.0 * MS, window.1 * MS);
+    let mut found: Vec<(String, Option<f64>, u64)> = Vec::new();
+    let mut start = 0;
+    while start < serial.bytes.len() {
+        let end = serial.bytes[start..]
+            .iter()
+            .position(|c| *c == b'\n')
+            .map_or(serial.bytes.len(), |p| start + p + 1);
+        let (first, last) = (serial.times[start].0, serial.times[end - 1].1);
+        if first >= a && last <= b {
+            let line = String::from_utf8_lossy(&serial.bytes[start..end]);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(caps) = re.captures(line) {
+                let whole = caps.get(0).expect("a match has group 0");
+                let number = caps
+                    .get(1)
+                    .and_then(|g| g.as_str().trim().parse::<f64>().ok());
+                // When the match's own first byte could have been sent.
+                let at = serial.times[(start + whole.start()).min(end - 1)].0;
+                found.push((whole.as_str().trim().to_string(), number, at));
+            }
+        }
+        start = end;
+    }
+    if found.is_empty() {
+        let observed = if serial.bytes.is_empty() {
+            "nothing on serial"
+        } else {
+            "no matching line"
+        };
+        return (false, observed.into());
+    }
+    if let Some((text, number, at)) = found
+        .iter()
+        .find(|(_, n, _)| n.is_none_or(|n| !bounds.contains(n)))
+    {
+        let why = if number.is_none() {
+            ", not a number"
+        } else {
+            ""
+        };
+        return (false, format!("{text} at {} ms{why}", ms(*at)));
+    }
+    if let [(text, _, at)] = &found[..] {
+        return (true, format!("{text} at {} ms", ms(*at)));
+    }
+    let numbers = found.iter().filter_map(|f| f.1);
+    let lo = numbers.clone().fold(f64::INFINITY, f64::min);
+    let hi = numbers.fold(f64::NEG_INFINITY, f64::max);
+    let unit = unit(pattern).map(|u| format!(" {u}")).unwrap_or_default();
+    let values = if lo == hi {
+        format!("all {}{unit}", num(lo))
+    } else {
+        format!("{} to {}{unit}", num(lo), num(hi))
+    };
+    (true, format!("{} matching lines, {values}", found.len()))
 }
 
 fn serial(rec: &Recording, text: &str, when: When) -> (bool, String) {
@@ -779,5 +931,216 @@ mod tests {
         assert_eq!(num(0.8), "0.8");
         assert_eq!(num(1200.0), "1200");
         assert_eq!(num(1.2346), "1.235");
+    }
+
+    fn number_check(bounds: &str, window: &str) -> CheckFile {
+        check(&format!(
+            "  - id: reads\n    serial_number: '(\\d+) mV'\n{bounds}    window_ms: {window}\n"
+        ))
+    }
+
+    #[test]
+    fn serial_number_needs_a_line_in_the_window_and_every_one_in_bounds() {
+        let r = serial_rec(&[
+            (100, "boot\n", 0),
+            (1000, "Reading: 120 mV\n", 0),
+            (1500, "Reading: 3100 mV\n", 0),
+            (2000, "Reading: 3200 mV\n", 0),
+        ]);
+        let high = number_check("    min: 2900\n    max: 3300\n", "[1500, 2000]");
+        assert_eq!(
+            got(one(&high, &r)),
+            verdict(
+                Pass,
+                "2900..3300 mV between 1500 and 2000 ms",
+                "2 matching lines, 3100 to 3200 mV"
+            )
+        );
+        let from_start = number_check("    min: 2900\n    max: 3300\n", "[1000, 2000]");
+        assert_eq!(
+            got(one(&from_start, &r)),
+            verdict(
+                Fail,
+                "2900..3300 mV between 1000 and 2000 ms",
+                "120 mV at 1000 ms"
+            )
+        );
+        let low = number_check("    max: 300\n", "[0, 1499]");
+        assert_eq!(
+            got(one(&low, &r)),
+            verdict(
+                Pass,
+                "at most 300 mV between 0 and 1499 ms",
+                "120 mV at 1000 ms"
+            )
+        );
+        let at_least = number_check("    min: 3150\n", "[1600, 2000]");
+        assert_eq!(
+            got(one(&at_least, &r)),
+            verdict(
+                Pass,
+                "at least 3150 mV between 1600 and 2000 ms",
+                "3200 mV at 2000 ms"
+            )
+        );
+        let steady = serial_rec(&[(1000, "Reading: 33 mV\n", 0), (1100, "Reading: 33 mV\n", 0)]);
+        assert_eq!(one(&low, &steady).observed, "2 matching lines, all 33 mV");
+        let exact = number_check("    min: 120\n    max: 120\n", "[900, 1100]");
+        assert_eq!(one(&exact, &r).expected, "120 mV between 900 and 1100 ms");
+        assert_eq!(one(&exact, &r).status, Pass);
+    }
+
+    #[test]
+    fn serial_number_with_no_line_says_so() {
+        let f = number_check("    min: 1\n", "[0, 5000]");
+        assert_eq!(
+            got(one(&f, &serial_rec(&[]))),
+            verdict(
+                Fail,
+                "at least 1 mV between 0 and 5000 ms",
+                "nothing on serial"
+            )
+        );
+        let r = serial_rec(&[(100, "boot\n", 0), (6000, "Reading: 5 mV\n", 0)]);
+        assert_eq!(one(&f, &r).observed, "no matching line");
+        // A line outside the window is not judged, in or out of bounds.
+        let late = number_check("    max: 1\n", "[0, 5000]");
+        assert_eq!(one(&late, &r).observed, "no matching line");
+    }
+
+    #[test]
+    fn serial_number_windows_include_their_ends_and_lines_must_lie_inside() {
+        // The line is sent from 1000 to 1010 ms.
+        let r = serial_rec(&[(1000, "Reading: 50 mV\n", 10)]);
+        let both_ends = number_check("    max: 100\n", "[1000, 1010]");
+        assert_eq!(one(&both_ends, &r).status, Pass);
+        let starts_too_soon = number_check("    max: 100\n", "[1001, 2000]");
+        assert_eq!(one(&starts_too_soon, &r).observed, "no matching line");
+        let ends_too_late = number_check("    max: 100\n", "[0, 1009]");
+        assert_eq!(one(&ends_too_late, &r).observed, "no matching line");
+
+        // A line split over two writes is one line, judged from its first byte.
+        let split = serial_rec(&[(1000, "Reading: 3", 0), (1020, "30 mV\n", 0)]);
+        let f = number_check("    min: 2900\n", "[1000, 1020]");
+        assert_eq!(
+            got(one(&f, &split)),
+            verdict(
+                Fail,
+                "at least 2900 mV between 1000 and 1020 ms",
+                "330 mV at 1000 ms"
+            )
+        );
+        // A line still open at the end of the run counts once inside.
+        let open = serial_rec(&[(1000, "Reading: 3000 mV", 0)]);
+        assert_eq!(one(&f, &open).status, Pass);
+    }
+
+    #[test]
+    fn serial_number_that_is_not_a_number_fails() {
+        let f = check(
+            "  - id: reads\n    serial_number: 'Reading: (\\S+)'\n    min: 0\n    window_ms: [0, 5000]\n",
+        );
+        let r = serial_rec(&[(100, "Reading: ???\n", 0)]);
+        assert_eq!(
+            got(one(&f, &r)),
+            verdict(
+                Fail,
+                "at least 0 on serial between 0 and 5000 ms",
+                "Reading: ??? at 100 ms, not a number"
+            )
+        );
+        let decimal = serial_rec(&[(100, "Reading: 1.25\r\n", 0)]);
+        assert_eq!(one(&f, &decimal).observed, "Reading: 1.25 at 100 ms");
+    }
+
+    #[test]
+    fn duty_pct_is_the_time_high_over_the_window() {
+        let duty = |bounds: &str, window: &str| {
+            check(&format!(
+                "  - id: d\n    pin: user_led\n    duty_pct: {bounds}\n    window_ms: {window}\n"
+            ))
+        };
+        // Low until 1000, high to 1750, low to 2000, high from 2000 on.
+        let r = rec(toggling(&[1000.0, 1750.0, 2000.0]), 4000);
+        let f = duty("{min: 70, max: 80}", "[1000, 2000]");
+        assert_eq!(
+            got(one(&f, &r)),
+            verdict(
+                Pass,
+                "high 70 to 80% of the time between 1000 and 2000 ms",
+                "high 75% of the time"
+            )
+        );
+        // The level before the window holds at its start.
+        assert_eq!(
+            one(&duty("{min: 100}", "[2000, 4000]"), &r).observed,
+            "high 100% of the time"
+        );
+        assert_eq!(
+            got(one(&duty("{min: 1}", "[0, 999]"), &r)),
+            verdict(
+                Fail,
+                "high at least 1% of the time between 0 and 999 ms",
+                "high 0% of the time"
+            )
+        );
+        assert_eq!(
+            one(&duty("{min: 50}", "[500, 1500]"), &r).observed,
+            "high 50% of the time"
+        );
+        let nothing = rec(vec![Event::reset(0)], 4000);
+        assert_eq!(
+            got(one(&f, &nothing)),
+            verdict(
+                Fail,
+                "high 70 to 80% of the time between 1000 and 2000 ms",
+                "no level recorded"
+            )
+        );
+    }
+
+    /// A board cannot set an input: the checks that end before the first
+    /// `set` are judged on it, the rest are not, which is a partial pass.
+    #[test]
+    fn a_board_judges_only_the_checks_before_the_first_set() {
+        let f = CheckFile::parse(
+            "timeout_ms: 5000\nrequirements:\n  R1: \"It prints the reading.\"\n  R2: \"The dial moves it.\"\nsetup:\n  - set: pot\n    value: 0.5\n    at_ms: 0\n  - set: pot\n    value: 1.0\n    at_ms: 3000\nassert:\n  - id: banner\n    req: R1\n    serial_contains: \"mV\"\n    within_ms: 2000\n  - id: reads-high\n    req: R2\n    serial_number: '(\\d+) mV'\n    min: 2900\n    window_ms: [3500, 5000]\n",
+        )
+        .unwrap();
+        let mut r = serial_rec(&[
+            (500, "Reading: 1650 mV\n", 0),
+            (3600, "Reading: 1650 mV\n", 0),
+        ]);
+        r.capture.venue = "local".into();
+        r.capture.provides = [Kind::Serial, Kind::Reset].into();
+        r.capture.pins.clear();
+        // A set at 0 is the start value, which a board has no say in either.
+        let v = evaluate(&f, &r);
+        assert_eq!(v[0].status, NotObservable);
+        assert_eq!(v[1].status, NotObservable);
+
+        let f = CheckFile::parse(&f_without_start_set()).unwrap();
+        let v = evaluate(&f, &r);
+        assert_eq!(v[0].status, Pass);
+        assert_eq!(v[0].req.as_deref(), Some("R1"));
+        assert_eq!(v[0].requirement.as_deref(), Some("It prints the reading."));
+        assert_eq!(
+            (v[1].status, v[1].observed.as_str()),
+            (NotObservable, "not seen on local: it cannot see stimulus")
+        );
+
+        // In the simulator, with the set applied, the late check is judged.
+        r.capture.venue = "sim86".into();
+        r.capture.provides.insert(Kind::Stimulus);
+        r.capture.stimuli = f.stimuli();
+        let v = evaluate(&f, &r);
+        assert_eq!(
+            (v[1].status, v[1].observed.as_str()),
+            (Fail, "1650 mV at 3600 ms")
+        );
+    }
+
+    fn f_without_start_set() -> String {
+        "timeout_ms: 5000\nrequirements:\n  R1: \"It prints the reading.\"\n  R2: \"The dial moves it.\"\nsetup:\n  - set: pot\n    value: 1.0\n    at_ms: 3000\nassert:\n  - id: banner\n    req: R1\n    serial_contains: \"mV\"\n    within_ms: 2000\n  - id: reads-high\n    req: R2\n    serial_number: '(\\d+) mV'\n    min: 2900\n    window_ms: [3500, 5000]\n".into()
     }
 }

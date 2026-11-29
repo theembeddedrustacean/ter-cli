@@ -119,6 +119,15 @@ pub enum WiringError {
         pin: String,
         board_pin: String,
     },
+    /// [`PINS_FILE`] is not a map of inputs.
+    BadPins(String),
+    /// [`PINS_FILE`] does not map this set pin to a part's control.
+    NotAControl(String),
+    /// The part a set pin names is not in the diagram.
+    NoPart {
+        pin: String,
+        part: String,
+    },
 }
 
 impl std::fmt::Display for WiringError {
@@ -145,8 +154,75 @@ impl std::fmt::Display for WiringError {
                 f,
                 "no pushbutton in diagram.json is wired to {board_pin}, the pin {pin} is on"
             ),
+            WiringError::BadPins(e) => write!(f, "{PINS_FILE} is not an input map: {e}"),
+            WiringError::NotAControl(p) => write!(
+                f,
+                "{PINS_FILE} must map {p} to a part's control ({{\"part\": ..., \"control\": ...}}) for the setup to set it"
+            ),
+            WiringError::NoPart { pin, part } => write!(
+                f,
+                "{pin} names the part {part}, which is not in diagram.json"
+            ),
         }
     }
+}
+
+/// Beside `diagram.json`: the inputs a `set` drives, each
+/// `{"part": <id>, "control": <name>}` (`{"part": "pot1", "control":
+/// "position"}`).
+pub const PINS_FILE: &str = "pins.json";
+
+/// A part's control that a `set` drives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Control {
+    pub part: String,
+    pub control: String,
+}
+
+/// The controls of the inputs `set` names, from [`PINS_FILE`] (`None` when
+/// the exercise has none), each on a part of `diagram`.
+pub fn controls(
+    pins_json: Option<&str>,
+    diagram: &Value,
+    set: &[String],
+) -> Result<BTreeMap<String, Control>, WiringError> {
+    let mut out = BTreeMap::new();
+    if set.is_empty() {
+        return Ok(out);
+    }
+    let pins: Value = match pins_json {
+        Some(text) => {
+            serde_json::from_str(text).map_err(|e| WiringError::BadPins(e.to_string()))?
+        }
+        None => json!({}),
+    };
+    let pins = pins
+        .as_object()
+        .ok_or_else(|| WiringError::BadPins("not a JSON object".into()))?;
+    for pin in set {
+        let entry = pins.get(pin);
+        let field = |k: &str| entry.and_then(|e| e.get(k)).and_then(Value::as_str);
+        let (Some(part), Some(control)) = (field("part"), field("control")) else {
+            return Err(WiringError::NotAControl(pin.clone()));
+        };
+        let on = diagram["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["id"] == part));
+        if !on {
+            return Err(WiringError::NoPart {
+                pin: pin.clone(),
+                part: part.to_string(),
+            });
+        }
+        out.insert(
+            pin.clone(),
+            Control {
+                part: part.to_string(),
+                control: control.to_string(),
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// One analyzer channel: `D<index>` watches `pin`, on `board_pin`.
@@ -184,6 +260,8 @@ pub struct Plan {
     pub channels: Vec<Channel>,
     /// Pin name to the id of the pushbutton on it.
     pub buttons: BTreeMap<String, String>,
+    /// Set pin name to the control it drives.
+    pub controls: BTreeMap<String, Control>,
     /// The custom chips to copy into the run folder.
     pub chips: Vec<Chip>,
 }
@@ -315,6 +393,7 @@ pub fn plan(
         diagram,
         channels,
         buttons,
+        controls: BTreeMap::new(),
         chips: Vec::new(),
     })
 }
@@ -408,6 +487,7 @@ impl Nets {
 pub fn scenario(
     stimuli: &[Stimulus],
     buttons: &BTreeMap<String, String>,
+    controls: &BTreeMap<String, Control>,
     timeout_ms: u64,
 ) -> String {
     let mut times: Vec<u64> = (0..timeout_ms).step_by(STEP_MS as usize).collect();
@@ -418,15 +498,19 @@ pub fn scenario(
     let mut out = format!("name: {SCENARIO}\nversion: 1\nauthor: ter\nsteps:\n");
     for (i, &t) in times.iter().enumerate() {
         for s in stimuli.iter().filter(|s| s.at_ms == t) {
-            let (name, value) = match &s.kind {
-                StimulusKind::Press { name } => (name, 1),
-                StimulusKind::Release { name } => (name, 0),
+            let (part, control, value) = match &s.kind {
+                StimulusKind::Press { name } => (buttons.get(name), "pressed", 1.0),
+                StimulusKind::Release { name } => (buttons.get(name), "pressed", 0.0),
+                StimulusKind::Set { name, value } => match controls.get(name) {
+                    Some(c) => (Some(&c.part), c.control.as_str(), *value),
+                    None => continue,
+                },
                 // Wokwi has no power; a reset is not in check.yaml's vocabulary.
                 StimulusKind::Reset | StimulusKind::Power { .. } => continue,
             };
-            if let Some(part) = buttons.get(name) {
+            if let Some(part) = part {
                 out.push_str(&format!(
-                    "  - set-control:\n      part-id: {part}\n      control: pressed\n      value: {value}\n"
+                    "  - set-control:\n      part-id: {part}\n      control: {control}\n      value: {value}\n"
                 ));
             }
         }
@@ -610,7 +694,12 @@ impl Venue for Wokwi {
         let dir = &self.run_dir;
         std::fs::write(
             dir.join(SCENARIO_FILE),
-            scenario(stimuli, &self.plan.buttons, self.timeout_ms),
+            scenario(
+                stimuli,
+                &self.plan.buttons,
+                &self.plan.controls,
+                self.timeout_ms,
+            ),
         )
         .map_err(|e| self.failure(format!("Could not write the scenario: {e}")))?;
         let watch_pins = !self.plan.channels.is_empty();
@@ -1004,7 +1093,7 @@ mod tests {
                 },
             },
         ];
-        let s = scenario(&stimuli, &buttons, 200);
+        let s = scenario(&stimuli, &buttons, &BTreeMap::new(), 200);
         assert_eq!(
             s,
             concat!(
@@ -1017,6 +1106,84 @@ mod tests {
                 "  - set-control:\n      part-id: btn1\n      control: pressed\n      value: 0\n",
                 "  - name: \"@150\"\n    delay: 1050ms\n",
             )
+        );
+    }
+
+    #[test]
+    fn a_set_turns_the_pins_control_on_time() {
+        let diagram = json!({"parts": [{"id": "pot1", "type": "wokwi-potentiometer"}]});
+        let controls = controls(
+            Some(r#"{"pot": {"part": "pot1", "control": "position"}}"#),
+            &diagram,
+            &["pot".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            controls["pot"],
+            Control {
+                part: "pot1".into(),
+                control: "position".into()
+            }
+        );
+        let set = |at_ms, value| Stimulus {
+            at_ms,
+            kind: StimulusKind::Set {
+                name: "pot".into(),
+                value,
+            },
+        };
+        let s = scenario(
+            &[set(0, 0.0), set(60, 0.9)],
+            &BTreeMap::new(),
+            &controls,
+            100,
+        );
+        assert_eq!(
+            s,
+            concat!(
+                "name: ter-clock\nversion: 1\nauthor: ter\nsteps:\n",
+                "  - set-control:\n      part-id: pot1\n      control: position\n      value: 0\n",
+                "  - name: \"@0\"\n    delay: 50ms\n",
+                "  - name: \"@50\"\n    delay: 10ms\n",
+                "  - set-control:\n      part-id: pot1\n      control: position\n      value: 0.9\n",
+                "  - name: \"@60\"\n    delay: 1040ms\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_set_pin_needs_a_control_on_the_diagram() {
+        let diagram = json!({"parts": [{"id": "pot1"}]});
+        let pot = ["pot".to_string()];
+        assert!(controls(None, &diagram, &[]).unwrap().is_empty());
+        assert_eq!(
+            controls(None, &diagram, &pot).unwrap_err(),
+            WiringError::NotAControl("pot".into())
+        );
+        assert_eq!(
+            controls(Some(r#"{"pot": {"part": "pot1"}}"#), &diagram, &pot).unwrap_err(),
+            WiringError::NotAControl("pot".into())
+        );
+        assert_eq!(
+            controls(
+                Some(r#"{"pot": {"part": "pot9", "control": "position"}}"#),
+                &diagram,
+                &pot
+            )
+            .unwrap_err(),
+            WiringError::NoPart {
+                pin: "pot".into(),
+                part: "pot9".into()
+            }
+        );
+        assert!(matches!(
+            controls(Some("[1]"), &diagram, &pot).unwrap_err(),
+            WiringError::BadPins(_)
+        ));
+        let named = WiringError::NotAControl("pot".into()).to_string();
+        assert!(
+            named.contains("pot") && named.contains(PINS_FILE),
+            "{named}"
         );
     }
 
@@ -1138,6 +1305,7 @@ $upscope $end\n$enddefinitions $end\n#0\n0!\n1\"\n0#\n#1000000\n1!\n#1500000\n1!
                 diagram: json!({"parts": []}),
                 channels: Vec::new(),
                 buttons: BTreeMap::new(),
+                controls: BTreeMap::new(),
                 chips,
             },
             timeout_ms: 1000,

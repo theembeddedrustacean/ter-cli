@@ -97,7 +97,7 @@ pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringE
         .iter()
         .filter_map(|c| c.pin().map(str::to_string))
         .collect();
-    sim86::plan(board, pins, &watch, &file.driven_pins())
+    sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())
 }
 
 /// Whether sim86 can run `file` on the folder's board: `None` when the

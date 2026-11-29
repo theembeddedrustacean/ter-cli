@@ -14,8 +14,29 @@
 //! ```
 //!
 //! Check kinds: `serial_contains` and `is` take one of `within_ms`,
-//! `after_ms`, `between_ms`; `toggles_per_s`, `edge_count` and
-//! `pulse_width_ms` take `{min, max}` (either or both) and `window_ms`.
+//! `after_ms`, `between_ms`; `toggles_per_s`, `edge_count`,
+//! `pulse_width_ms` and `duty_pct` take `{min, max}` (either or both) and
+//! `window_ms`; `serial_number` takes a regex whose first group is the
+//! number, `min` and `max` (either or both) and `window_ms`.
+//!
+//! A setup step may also `set` an input to a `value` (a dial's position, a
+//! sensor's reading), and a file may name its `requirements`, each tested
+//! by the asserts that give its id as `req`:
+//!
+//! ```yaml
+//! requirements:
+//!   R1: "The program prints the voltage in mV."
+//! setup:
+//!   - set: pot
+//!     value: 1.0
+//!     at_ms: 3000
+//! assert:
+//!   - id: reads-high
+//!     req: R1
+//!     serial_number: '(\d+) mV'
+//!     min: 2900
+//!     window_ms: [3500, 5000]
+//! ```
 
 use std::collections::BTreeSet;
 
@@ -26,11 +47,13 @@ use ter_telemetry::{Kind, Level, Stimulus, StimulusKind};
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckFile {
     pub timeout_ms: u64,
+    /// Requirement id and text, in file order.
+    pub requirements: Vec<(String, String)>,
     pub setup: Vec<Setup>,
     pub checks: Vec<Check>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Setup {
     /// Held for `hold_ms`, or to the end of the run.
     Press {
@@ -42,11 +65,19 @@ pub enum Setup {
         pin: String,
         at_ms: u64,
     },
+    /// An input set to `value`, in its own unit, from `at_ms` on.
+    Set {
+        pin: String,
+        value: f64,
+        at_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub id: String,
+    /// The requirement the check tests, an id from `requirements`.
+    pub req: Option<String>,
     pub what: What,
 }
 
@@ -73,6 +104,19 @@ pub enum What {
     },
     PulseWidthMs {
         pin: String,
+        bounds: Bounds,
+        window: Window,
+    },
+    /// The share of the window the pin is high, in percent.
+    DutyPct {
+        pin: String,
+        bounds: Bounds,
+        window: Window,
+    },
+    /// Every serial line in the window that `pattern` matches carries a
+    /// number (its first group) inside `bounds`, and there is one.
+    SerialNumber {
+        pattern: String,
         bounds: Bounds,
         window: Window,
     },
@@ -108,11 +152,12 @@ impl Check {
     /// The pin the check watches, if it watches one.
     pub fn pin(&self) -> Option<&str> {
         match &self.what {
-            What::SerialContains { .. } => None,
+            What::SerialContains { .. } | What::SerialNumber { .. } => None,
             What::Is { pin, .. }
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
-            | What::PulseWidthMs { pin, .. } => Some(pin),
+            | What::PulseWidthMs { pin, .. }
+            | What::DutyPct { pin, .. } => Some(pin),
         }
     }
 
@@ -124,6 +169,25 @@ impl Check {
             What::TogglesPerS { .. } => "toggles_per_s",
             What::EdgeCount { .. } => "edge_count",
             What::PulseWidthMs { .. } => "pulse_width_ms",
+            What::DutyPct { .. } => "duty_pct",
+            What::SerialNumber { .. } => "serial_number",
+        }
+    }
+
+    /// The last moment the check looks at, in ms after reset; `None` for
+    /// a check that looks to the end of the run.
+    pub fn ends_ms(&self) -> Option<u64> {
+        let when = |w: &When| match w {
+            When::Within(t) | When::Between(_, t) => Some(*t),
+            When::After(_) => None,
+        };
+        match &self.what {
+            What::SerialContains { when: w, .. } | What::Is { when: w, .. } => when(w),
+            What::TogglesPerS { window, .. }
+            | What::EdgeCount { window, .. }
+            | What::PulseWidthMs { window, .. }
+            | What::DutyPct { window, .. }
+            | What::SerialNumber { window, .. } => Some(window.1),
         }
     }
 }
@@ -135,23 +199,38 @@ impl CheckFile {
     }
 
     /// What `check` needs to be seen: its own event kind, and stimulus
-    /// when the file has a `setup:` (every check is judged under it).
+    /// when the setup acts on it: any press or release (every check is
+    /// judged under it), or a `set` at or before the check's last moment.
+    /// A check that ends before the first `set` sees the start values, as
+    /// a board does.
     pub fn needs(&self, check: &Check) -> BTreeSet<Kind> {
         let mut kinds = BTreeSet::new();
         kinds.insert(match check.what {
-            What::SerialContains { .. } => Kind::Serial,
+            What::SerialContains { .. } | What::SerialNumber { .. } => Kind::Serial,
             _ => Kind::Pins,
         });
-        if !self.setup.is_empty() {
+        let acts = self.setup.iter().any(|s| match s {
+            Setup::Press { .. } | Setup::Release { .. } => true,
+            Setup::Set { at_ms, .. } => check.ends_ms().is_none_or(|end| *at_ms <= end),
+        });
+        if acts {
             kinds.insert(Kind::Stimulus);
         }
         kinds
     }
 
+    /// The text of requirement `req`, if the file names it.
+    pub fn requirement(&self, req: &str) -> Option<&str> {
+        self.requirements
+            .iter()
+            .find(|(id, _)| id == req)
+            .map(|(_, text)| text.as_str())
+    }
+
     /// Whether a bare board, which ter hears through serial only, can grade
-    /// `check`: a serial check in a file with no `setup:`. A pin check can
-    /// still be watched on the board (the LED blinks), but only the
-    /// simulator grades it.
+    /// `check`: a serial check the setup does not act on (see
+    /// [`CheckFile::needs`]). A pin check can still be watched on the board
+    /// (the LED blinks), but only the simulator grades it.
     pub fn board_grades(&self, check: &Check) -> bool {
         self.needs(check).iter().all(|k| *k == Kind::Serial)
     }
@@ -175,12 +254,26 @@ impl CheckFile {
         pins
     }
 
-    /// The pins the setup drives, each once.
+    /// The pins the setup presses and releases, each once.
     pub fn driven_pins(&self) -> Vec<String> {
         let mut pins: Vec<String> = Vec::new();
         for s in &self.setup {
-            let (Setup::Press { pin, .. } | Setup::Release { pin, .. }) = s;
-            if !pins.contains(pin) {
+            if let Setup::Press { pin, .. } | Setup::Release { pin, .. } = s
+                && !pins.contains(pin)
+            {
+                pins.push(pin.clone());
+            }
+        }
+        pins
+    }
+
+    /// The inputs the setup sets, each once.
+    pub fn set_pins(&self) -> Vec<String> {
+        let mut pins: Vec<String> = Vec::new();
+        for s in &self.setup {
+            if let Setup::Set { pin, .. } = s
+                && !pins.contains(pin)
+            {
                 pins.push(pin.clone());
             }
         }
@@ -213,6 +306,13 @@ impl CheckFile {
                     at_ms: *at_ms,
                     kind: StimulusKind::Release { name: pin.clone() },
                 }),
+                Setup::Set { pin, value, at_ms } => out.push(Stimulus {
+                    at_ms: *at_ms,
+                    kind: StimulusKind::Set {
+                        name: pin.clone(),
+                        value: *value,
+                    },
+                }),
             }
         }
         out.sort_by_key(|s| s.at_ms);
@@ -225,6 +325,8 @@ impl CheckFile {
 struct RawFile {
     timeout_ms: u64,
     #[serde(default)]
+    requirements: serde_norway::Mapping,
+    #[serde(default)]
     setup: Vec<RawSetup>,
     #[serde(rename = "assert", default)]
     asserts: Vec<RawCheck>,
@@ -235,6 +337,8 @@ struct RawFile {
 struct RawSetup {
     press: Option<String>,
     release: Option<String>,
+    set: Option<String>,
+    value: Option<f64>,
     at_ms: u64,
     hold_ms: Option<u64>,
 }
@@ -243,12 +347,17 @@ struct RawSetup {
 #[serde(deny_unknown_fields)]
 struct RawCheck {
     id: String,
+    req: Option<String>,
     pin: Option<String>,
     serial_contains: Option<String>,
     is: Option<Level>,
     toggles_per_s: Option<Bounds>,
     edge_count: Option<Bounds>,
     pulse_width_ms: Option<Bounds>,
+    duty_pct: Option<Bounds>,
+    serial_number: Option<String>,
+    min: Option<f64>,
+    max: Option<f64>,
     within_ms: Option<u64>,
     after_ms: Option<u64>,
     between_ms: Option<[u64; 2]>,
@@ -279,6 +388,25 @@ impl RawFile {
         if self.asserts.is_empty() {
             return Err("the assert list is empty".into());
         }
+        let mut requirements: Vec<(String, String)> = Vec::new();
+        for (id, text) in self.requirements {
+            let (Some(id), Some(text)) = (id.as_str(), text.as_str()) else {
+                return Err("requirements: write each as `R1: \"what the program does\"`".into());
+            };
+            if id.is_empty()
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "requirement id {id:?} is not letters, digits, - and _"
+                ));
+            }
+            if text.trim().is_empty() {
+                return Err(format!("requirement {id} has no text"));
+            }
+            requirements.push((id.to_string(), text.trim().to_string()));
+        }
         let mut ids = BTreeSet::new();
         let mut checks = Vec::new();
         for raw in self.asserts {
@@ -288,10 +416,32 @@ impl RawFile {
             if !ids.insert(raw.id.clone()) {
                 return Err(format!("check id {} repeats", raw.id));
             }
+            match &raw.req {
+                Some(req) if !requirements.iter().any(|(id, _)| id == req) => {
+                    return Err(format!(
+                        "check {}: req {req} is not in requirements",
+                        raw.id
+                    ));
+                }
+                None if !requirements.is_empty() => {
+                    return Err(format!(
+                        "check {}: needs a req, as the file has requirements",
+                        raw.id
+                    ));
+                }
+                _ => {}
+            }
             checks.push(raw.validate()?);
+        }
+        if let Some((id, _)) = requirements
+            .iter()
+            .find(|(id, _)| !checks.iter().any(|c| c.req.as_ref() == Some(id)))
+        {
+            return Err(format!("requirement {id} has no assert that tests it"));
         }
         Ok(CheckFile {
             timeout_ms: self.timeout_ms,
+            requirements,
             setup,
             checks,
         })
@@ -300,6 +450,28 @@ impl RawFile {
 
 impl RawSetup {
     fn validate(self, i: usize) -> Result<Setup, String> {
+        if let Some(pin) = self.set {
+            if self.press.is_some() || self.release.is_some() {
+                return Err(format!(
+                    "setup[{i}] needs exactly one of press, release, set"
+                ));
+            }
+            if self.hold_ms.is_some() {
+                return Err(format!("setup[{i}]: hold_ms is for press only"));
+            }
+            return match self.value {
+                Some(value) if value.is_finite() => Ok(Setup::Set {
+                    pin,
+                    value,
+                    at_ms: self.at_ms,
+                }),
+                Some(_) => Err(format!("setup[{i}]: value must be a number")),
+                None => Err(format!("setup[{i}]: set needs a value")),
+            };
+        }
+        if self.value.is_some() {
+            return Err(format!("setup[{i}]: value is for set only"));
+        }
         match (self.press, self.release) {
             (Some(pin), None) => {
                 if self.hold_ms == Some(0) {
@@ -316,7 +488,9 @@ impl RawSetup {
                 at_ms: self.at_ms,
             }),
             (None, Some(_)) => Err(format!("setup[{i}]: hold_ms is for press only")),
-            _ => Err(format!("setup[{i}] needs exactly one of press, release")),
+            _ => Err(format!(
+                "setup[{i}] needs exactly one of press, release, set"
+            )),
         }
     }
 }
@@ -324,6 +498,7 @@ impl RawSetup {
 impl RawCheck {
     fn validate(self) -> Result<Check, String> {
         let id = self.id;
+        let req = self.req;
         let err = |m: String| format!("check {id}: {m}");
         let kinds = [
             self.serial_contains.is_some(),
@@ -331,11 +506,18 @@ impl RawCheck {
             self.toggles_per_s.is_some(),
             self.edge_count.is_some(),
             self.pulse_width_ms.is_some(),
+            self.duty_pct.is_some(),
+            self.serial_number.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, duty_pct, serial_number"
                     .into(),
+            ));
+        }
+        if self.serial_number.is_none() && (self.min.is_some() || self.max.is_some()) {
+            return Err(err(
+                "min and max are for serial_number; other kinds take {min, max}".into(),
             ));
         }
 
@@ -386,7 +568,47 @@ impl RawCheck {
             Ok(b)
         };
 
-        let what = if let Some(text) = self.serial_contains.clone() {
+        let what = if let Some(pattern) = self.serial_number.clone() {
+            if self.pin.is_some() {
+                return Err(err("serial_number takes no pin".into()));
+            }
+            let groups = regex::Regex::new(&pattern)
+                .map_err(|e| err(format!("serial_number is not a regex: {e}")))?
+                .captures_len();
+            if groups < 2 {
+                return Err(err(
+                    "serial_number needs a group around the number, as in '(\\d+) mV'".into(),
+                ));
+            }
+            let finite = |v: Option<f64>| v.is_none_or(f64::is_finite);
+            if (self.min.is_none() && self.max.is_none()) || !finite(self.min) || !finite(self.max)
+            {
+                return Err(err("serial_number needs min, max or both".into()));
+            }
+            if let (Some(lo), Some(hi)) = (self.min, self.max)
+                && lo > hi
+            {
+                return Err(err("min is above max".into()));
+            }
+            What::SerialNumber {
+                pattern,
+                bounds: Bounds {
+                    min: self.min,
+                    max: self.max,
+                },
+                window: window()?,
+            }
+        } else if let Some(b) = self.duty_pct {
+            let b = bounds(b)?;
+            if b.min.is_some_and(|v| v > 100.0) || b.max.is_some_and(|v| v > 100.0) {
+                return Err(err("duty_pct bounds are from 0 to 100".into()));
+            }
+            What::DutyPct {
+                pin: pin()?,
+                bounds: b,
+                window: window()?,
+            }
+        } else if let Some(text) = self.serial_contains.clone() {
             if self.pin.is_some() {
                 return Err(err("serial_contains takes no pin".into()));
             }
@@ -422,7 +644,7 @@ impl RawCheck {
                 window: window()?,
             }
         };
-        Ok(Check { id, what })
+        Ok(Check { id, req, what })
     }
 }
 
@@ -570,5 +792,264 @@ assert:
                 .unwrap_err()
                 .contains("press only")
         );
+    }
+
+    const DIAL: &str = "\
+timeout_ms: 5000
+requirements:
+  R1: \"The program prints the voltage in mV.\"
+  R2: \"Turning the dial to the top raises the reading.\"
+setup:
+  - set: pot
+    value: 0.0
+    at_ms: 0
+  - set: pot
+    value: 1.0
+    at_ms: 3000
+assert:
+  - id: reads-low
+    req: R1
+    serial_number: '(\\d+) mV'
+    max: 300
+    window_ms: [500, 2900]
+  - id: reads-high
+    req: R2
+    serial_number: '(\\d+) mV'
+    min: 2900
+    max: 3300
+    window_ms: [3500, 5000]
+  - id: dims
+    req: R2
+    pin: user_led
+    duty_pct: {min: 70}
+    window_ms: [3500, 5000]
+";
+
+    #[test]
+    fn requirements_sets_and_value_checks_parse() {
+        let f = CheckFile::parse(DIAL).unwrap();
+        assert_eq!(
+            f.requirements,
+            vec![
+                ("R1".into(), "The program prints the voltage in mV.".into()),
+                (
+                    "R2".into(),
+                    "Turning the dial to the top raises the reading.".into()
+                ),
+            ]
+        );
+        assert_eq!(f.requirement("R2"), Some(f.requirements[1].1.as_str()));
+        assert_eq!(f.requirement("R9"), None);
+        assert_eq!(
+            f.setup[1],
+            Setup::Set {
+                pin: "pot".into(),
+                value: 1.0,
+                at_ms: 3000
+            }
+        );
+        assert_eq!(f.checks[1].req.as_deref(), Some("R2"));
+        assert_eq!(
+            f.checks[1].what,
+            What::SerialNumber {
+                pattern: r"(\d+) mV".into(),
+                bounds: Bounds {
+                    min: Some(2900.0),
+                    max: Some(3300.0)
+                },
+                window: Window(3500, 5000)
+            }
+        );
+        assert_eq!(f.checks[2].kind_name(), "duty_pct");
+        assert_eq!(f.checks[2].pin(), Some("user_led"));
+        assert_eq!(f.set_pins(), vec!["pot".to_string()]);
+        assert!(f.driven_pins().is_empty());
+        let set = |at_ms, value| Stimulus {
+            at_ms,
+            kind: StimulusKind::Set {
+                name: "pot".into(),
+                value,
+            },
+        };
+        assert_eq!(f.stimuli(), vec![set(0, 0.0), set(3000, 1.0)]);
+        assert!(f.needs_sim());
+    }
+
+    #[test]
+    fn a_set_acts_on_the_checks_that_end_at_or_after_it() {
+        let f = CheckFile::parse(
+            "timeout_ms: 5000\nsetup:\n  - set: pot\n    value: 1\n    at_ms: 3000\nassert:\n  - id: early\n    serial_number: '(\\d+)'\n    max: 1\n    window_ms: [0, 2999]\n  - id: edge\n    serial_contains: x\n    within_ms: 3000\n  - id: late\n    serial_contains: x\n    between_ms: [3500, 4000]\n  - id: open\n    serial_contains: x\n    after_ms: 0\n",
+        )
+        .unwrap();
+        let [early, edge, late, open] = &f.checks[..] else {
+            panic!()
+        };
+        assert_eq!(f.needs(early), [Kind::Serial].into());
+        assert!(f.board_grades(early));
+        assert_eq!(f.needs(edge), [Kind::Serial, Kind::Stimulus].into());
+        assert_eq!(f.needs(late), [Kind::Serial, Kind::Stimulus].into());
+        // `after_ms` has no end, so a set at any time acts on it.
+        assert_eq!(f.needs(open), [Kind::Serial, Kind::Stimulus].into());
+        // A setup still makes the file pass only in simulation.
+        assert!(f.needs_sim());
+    }
+
+    #[test]
+    fn requirement_mistakes_are_refused() {
+        let file = |reqs: &str, asserts: &str| {
+            CheckFile::parse(&format!(
+                "timeout_ms: 5000\nrequirements:\n{reqs}assert:\n{asserts}"
+            ))
+        };
+        let a = |id: &str, req: &str| {
+            format!("  - id: {id}\n    req: {req}\n    serial_contains: x\n    within_ms: 1\n")
+        };
+        assert!(file("  R1: \"x\"\n", &a("a", "R1")).is_ok());
+        assert_eq!(
+            file("  R1: \"x\"\n", &a("a", "R2")).unwrap_err(),
+            "check a: req R2 is not in requirements"
+        );
+        assert_eq!(
+            file(
+                "  R1: \"x\"\n  R2: \"y\"\n",
+                &format!("{}{}", a("a", "R1"), a("b", "R1"))
+            )
+            .unwrap_err(),
+            "requirement R2 has no assert that tests it"
+        );
+        assert_eq!(
+            file(
+                "  R1: \"x\"\n",
+                &format!(
+                    "{}  - id: b\n    serial_contains: y\n    within_ms: 1\n",
+                    a("a", "R1")
+                )
+            )
+            .unwrap_err(),
+            "check b: needs a req, as the file has requirements"
+        );
+        assert!(
+            file("  R1: \"\"\n", &a("a", "R1"))
+                .unwrap_err()
+                .contains("no text")
+        );
+        assert!(
+            file("  \"R 1\": \"x\"\n", &a("a", "R 1"))
+                .unwrap_err()
+                .contains("not letters")
+        );
+        assert!(file("  R1: [x]\n", &a("a", "R1")).is_err());
+        // A req with no requirements at all is not defined either.
+        assert!(
+            CheckFile::parse(&format!("timeout_ms: 5\nassert:\n{}", a("a", "R1")))
+                .unwrap_err()
+                .contains("not in requirements")
+        );
+    }
+
+    #[test]
+    fn set_and_value_check_mistakes_are_refused() {
+        let setup = |step: &str| {
+            CheckFile::parse(&format!(
+                "timeout_ms: 5000\nsetup:\n{step}assert:\n  - id: a\n    serial_contains: x\n    within_ms: 1\n"
+            ))
+            .unwrap_err()
+        };
+        assert!(setup("  - set: pot\n    at_ms: 1\n").contains("set needs a value"));
+        // serde refuses a word where the number goes.
+        assert!(setup("  - set: pot\n    value: high\n    at_ms: 1\n").contains("value"));
+        assert!(
+            setup("  - set: pot\n    value: .nan\n    at_ms: 1\n")
+                .contains("value must be a number")
+        );
+        assert!(
+            setup("  - set: pot\n    value: 1\n    at_ms: 1\n    hold_ms: 5\n")
+                .contains("press only")
+        );
+        assert!(setup("  - press: b\n    value: 1\n    at_ms: 1\n").contains("set only"));
+        assert!(
+            setup("  - press: b\n    set: pot\n    value: 1\n    at_ms: 1\n")
+                .contains("exactly one of press, release, set")
+        );
+
+        let bad = |body: &str| {
+            CheckFile::parse(&format!("timeout_ms: 5000\nassert:\n  - id: a\n{body}")).unwrap_err()
+        };
+        let window = "    window_ms: [0, 1000]\n";
+        assert!(
+            bad(&format!("    serial_number: '(\\d+'\n    min: 1\n{window}"))
+                .contains("not a regex")
+        );
+        assert!(
+            bad(&format!(
+                "    serial_number: '\\d+ mV'\n    min: 1\n{window}"
+            ))
+            .contains("group")
+        );
+        assert!(
+            bad(&format!("    serial_number: '(\\d+)'\n{window}")).contains("min, max or both")
+        );
+        assert!(
+            bad(&format!(
+                "    serial_number: '(\\d+)'\n    min: 5\n    max: 1\n{window}"
+            ))
+            .contains("min is above max")
+        );
+        assert!(bad("    serial_number: '(\\d+)'\n    min: 1\n").contains("needs window_ms"));
+        assert!(
+            bad(&format!(
+                "    serial_number: '(\\d+)'\n    pin: p\n    min: 1\n{window}"
+            ))
+            .contains("takes no pin")
+        );
+        assert!(
+            bad(&format!(
+                "    pin: p\n    edge_count: {{min: 1}}\n    min: 1\n{window}"
+            ))
+            .contains("min and max are for serial_number")
+        );
+        assert!(
+            bad(&format!(
+                "    pin: p\n    duty_pct: {{min: 50, max: 101}}\n{window}"
+            ))
+            .contains("0 to 100")
+        );
+        assert!(bad(&format!("    duty_pct: {{min: 50}}\n{window}")).contains("needs a pin"));
+    }
+
+    /// Every check file in the curriculum still parses. Read only; skipped
+    /// where the curriculum is not checked out beside this repo.
+    #[test]
+    fn the_curriculum_check_files_still_parse() {
+        let root = std::env::var_os("TER_CURRICULUM_EXERCISES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/workspace/group/ter-curriculum/exercises".into());
+        if !root.is_dir() {
+            eprintln!("skipped: no curriculum at {}", root.display());
+            return;
+        }
+        fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.file_name().is_some_and(|n| n == "check.yaml") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&root, &mut found);
+        assert!(!found.is_empty(), "no check.yaml under {}", root.display());
+        let failed: Vec<String> = found
+            .iter()
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                CheckFile::parse(&text)
+                    .err()
+                    .map(|e| format!("{}: {e}", path.display()))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

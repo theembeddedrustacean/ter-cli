@@ -96,14 +96,29 @@ pub struct Stimulus {
     pub kind: StimulusKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StimulusKind {
-    Press { name: String },
-    Release { name: String },
+    Press {
+        name: String,
+    },
+    Release {
+        name: String,
+    },
+    /// An input of a part (a dial's position, a sensor's reading) set to
+    /// `value`, in the input's own unit.
+    Set {
+        name: String,
+        value: f64,
+    },
     Reset,
-    Power { on: bool },
+    Power {
+        on: bool,
+    },
 }
+
+// A set value comes from a validated check.yaml, which refuses NaN.
+impl Eq for StimulusKind {}
 
 /// What a venue or instrument can see or drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -113,7 +128,8 @@ pub enum Kind {
     Pins,
     Power,
     Reset,
-    /// Pressing and releasing named lines on a schedule.
+    /// Pressing and releasing named lines, and setting named inputs, on a
+    /// schedule.
     Stimulus,
 }
 

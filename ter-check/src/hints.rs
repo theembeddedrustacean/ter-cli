@@ -32,6 +32,10 @@ pub fn hint(check: &Check, verdict: &CheckVerdict) -> Option<String> {
         What::PulseWidthMs { pin, .. } => format!(
             "A pulse is how long {pin} stays high before it goes low again. Which wait in your program sets that time?"
         ),
+        What::DutyPct { pin, .. } => format!(
+            "The duty cycle is the share of the time {pin} is high. Which value in your program sets it, and does it follow the input the check changes?"
+        ),
+        What::SerialNumber { .. } => "The check reads the number your program prints in the window. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
     };
     Some(format!("{evidence} {question}"))
 }
@@ -49,6 +53,8 @@ mod tests {
         .unwrap();
         let v = CheckVerdict {
             id: "blink".into(),
+            req: None,
+            requirement: None,
             status: CheckStatus::Fail,
             expected: "1.8 to 2.2 toggles per second between 0 and 1000 ms".into(),
             observed: "1 toggles per second (1 level change)".into(),

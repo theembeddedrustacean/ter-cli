@@ -42,6 +42,12 @@ A part's "config" in the board file may carry "inputs", {name: value}:
 what the part senses from time 0, set while the board is paused there.
 It is ter's, checked against sim86's catalog and not sent to sim86.
 
+The request's "set" lists the inputs check.yaml sets ("pin", "part",
+"input", "value", "at_ms"), each checked against the catalog the same way
+(a problem is the error "setup", naming the pin); those at 0 ms are start
+inputs, set after the board file's own. The later ones are in the
+request's scenario.
+
 A part whose catalog says its event is a JSON object of one number in a
 range ('Event: {"distance_cm": 2..400} ...') takes that number as an
 input of the same name, set by sending the part that object; null is
@@ -58,7 +64,7 @@ import threading
 import time
 import warnings
 
-HELPER = 9
+HELPER = 10
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -301,6 +307,7 @@ def opened(request):
         raise Failed("board", str(e))
     client = Client()
     starts = starting(board, client)
+    setting(request, board, client, starts)
     problems = check_board(board, client)
     if problems:
         text = "; ".join(str(p) for p in problems)
@@ -451,6 +458,25 @@ def starting(board, client):
                 raise Failed("board", f"{part.id} config.inputs: {problem}")
             starts.setdefault(part.id, {})[str(name)] = value
     return starts
+
+
+def setting(request, board, client, starts):
+    """Check the inputs check.yaml sets against the catalog, and add the
+    ones at 0 ms to `starts`."""
+    types = {part.id: part.type for part in board.parts}
+    for item in request.get("set") or []:
+        pin, part, name, value = item.get("pin"), item.get("part"), str(item.get("input")), item.get("value")
+        if part not in types:
+            raise Failed("setup", f"{pin}: the board has no part {part}")
+        try:
+            entry = catalog(client, types[part])
+        except Exception:  # noqa: BLE001 - unchecked then, as sim86 takes it
+            entry = None
+        problem = wrong_input(inputs_of(types[part], entry), name, value) if entry is not None else None
+        if problem:
+            raise Failed("setup", f"{pin}: {problem}")
+        if not item.get("at_ms"):
+            starts.setdefault(part, {})[name] = value
 
 
 def start_inputs(run, starts, events):

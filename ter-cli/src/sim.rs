@@ -85,7 +85,7 @@ pub fn plan(dir: &Path, ter: &TerToml, file: &CheckFile) -> Result<Plan, CliErro
             diagram_path.display()
         ))
     })?;
-    let mut plan = wokwi::plan(&diagram, &ter.pins, &watch, &press).map_err(|e| {
+    let wiring = |e: WiringError| {
         let checks = checks_for(file, &e);
         not_observable(format!(
             "Wokwi cannot run these checks as written: {e}{}.",
@@ -95,7 +95,13 @@ pub fn plan(dir: &Path, ter: &TerToml, file: &CheckFile) -> Result<Plan, CliErro
                 format!(" (checks: {})", checks.join(", "))
             }
         ))
-    })?;
+    };
+    let mut plan = wokwi::plan(&diagram, &ter.pins, &watch, &press).map_err(wiring)?;
+    let set = file.set_pins();
+    if !set.is_empty() {
+        let pins = std::fs::read_to_string(dir.join(wokwi::PINS_FILE)).ok();
+        plan.controls = wokwi::controls(pins.as_deref(), &plan.diagram, &set).map_err(wiring)?;
+    }
     plan.chips = chips(dir, ter)?;
     if let Some(part) = chip_parts(&plan.diagram)
         .into_iter()
@@ -262,10 +268,13 @@ fn checks_for(file: &CheckFile, e: &WiringError) -> Vec<String> {
             on(std::slice::from_ref(pin))
         }
         // A stimulus nobody can apply leaves every check unjudged.
-        WiringError::NoButton { .. } => file.checks.iter().map(|c| c.id.clone()).collect(),
-        WiringError::BadDiagram(_) | WiringError::NoBoard | WiringError::UnknownBoard(_) => {
-            Vec::new()
+        WiringError::NoButton { .. } | WiringError::NotAControl(_) | WiringError::NoPart { .. } => {
+            file.checks.iter().map(|c| c.id.clone()).collect()
         }
+        WiringError::BadDiagram(_)
+        | WiringError::NoBoard
+        | WiringError::UnknownBoard(_)
+        | WiringError::BadPins(_) => Vec::new(),
     }
 }
 

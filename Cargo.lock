@@ -2351,6 +2351,7 @@ dependencies = [
 name = "ter-check"
 version = "0.1.10"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
  "serde_norway",

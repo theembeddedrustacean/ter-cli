@@ -2486,6 +2486,7 @@ fn live_sim86_records_from_the_first_edge_and_judges_the_pilot_boards() {
             &read(pilot.join("boards").join(format!("{board}.pins.json"))),
             &names(watch),
             &names(press),
+            &[],
         )
         .unwrap();
         Sim86 {
@@ -2754,6 +2755,7 @@ fn live_sim86_input_changes_what_the_light_sensor_reads() {
         &std::fs::read_to_string(nucleo.join("pins.json")).unwrap(),
         &["user_led".to_string()],
         &[],
+        &[],
     )
     .unwrap();
     let mut venue = Sim86 {
@@ -2988,6 +2990,7 @@ fn live_sim86_analog_net_carries_volts_that_follow_the_potentiometer() {
         r#"{"adc_a0": "mcu.A0", "bar_1": "mcu.D12"}"#,
         &["bar_1".to_string()],
         &[],
+        &[],
     )
     .unwrap();
     let mut venue = Sim86 {
@@ -3180,6 +3183,7 @@ fn live_sim86_distance_changes_what_the_ranger_reads() {
         &board.to_string(),
         r#"{"trigger": "mcu.D7"}"#,
         &["trigger".to_string()],
+        &[],
         &[],
     )
     .unwrap();

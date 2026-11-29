@@ -45,7 +45,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 9;
+pub const HELPER_VERSION: u64 = 10;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -105,6 +105,8 @@ pub enum WiringError {
     NotANet(String),
     /// A pressed pin must map to a button part or a board input.
     NotAButton(String),
+    /// A set pin must map to a part's input.
+    NotAnInput(String),
     /// The net has no wire to another part, so sim86 records nothing.
     NoWire {
         pin: String,
@@ -136,6 +138,10 @@ impl std::fmt::Display for WiringError {
                 f,
                 "{PINS_FILE} must map {p} to a button ({{\"part\": ...}}) or a board input ({{\"part\": ..., \"input\": ...}}) for the setup to press it"
             ),
+            WiringError::NotAnInput(p) => write!(
+                f,
+                "{PINS_FILE} must map {p} to a part's input ({{\"part\": ..., \"input\": ...}}) for the setup to set it"
+            ),
             WiringError::NoWire { pin, net } => write!(
                 f,
                 "{pin} is {net}, which has no wire to another part in {BOARD_FILE}, so sim86 records nothing on it"
@@ -157,6 +163,7 @@ impl WiringError {
             WiringError::NotInPins(pin)
             | WiringError::NotANet(pin)
             | WiringError::NotAButton(pin)
+            | WiringError::NotAnInput(pin)
             | WiringError::NoWire { pin, .. }
             | WiringError::NoPart { pin, .. } => Some(pin),
             WiringError::BadBoard(_) | WiringError::BadPins(_) | WiringError::Programs(_) => None,
@@ -171,12 +178,13 @@ pub struct Watch {
     pub net: String,
 }
 
-/// What a `setup:` press drives.
+/// What a `setup:` press or set drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Button {
     /// A button part: `pressed` and `released`.
     Part { part: String },
-    /// A board's own input, set to 1 and 0.
+    /// A part's input: a board's own input pressed as 1 and 0, or any
+    /// input set to a value.
     Input { part: String, input: String },
 }
 
@@ -225,12 +233,14 @@ fn wires(board: &Value) -> Result<Vec<[(String, String); 2]>, WiringError> {
 
 /// Find the nets and buttons for a check file. `watch` are the pins the
 /// checks name, in check order (repeats allowed); `press` the pins the
-/// setup drives.
+/// setup presses and releases; `set` the inputs it sets, each of which must
+/// map to a part's input.
 pub fn plan(
     board_json: &str,
     pins_json: &str,
     watch: &[String],
     press: &[String],
+    set: &[String],
 ) -> Result<Plan, WiringError> {
     let board: Value =
         serde_json::from_str(board_json).map_err(|e| WiringError::BadBoard(e.to_string()))?;
@@ -318,6 +328,25 @@ pub fn plan(
         };
         buttons.insert(pin.clone(), button);
     }
+    for pin in set {
+        let entry = pins
+            .get(pin)
+            .ok_or_else(|| WiringError::NotInPins(pin.clone()))?;
+        let (Some(part), Some(input)) = (
+            entry.get("part").and_then(Value::as_str),
+            entry.get("input").and_then(Value::as_str),
+        ) else {
+            return Err(WiringError::NotAnInput(pin.clone()));
+        };
+        on_board(pin, part)?;
+        buttons.insert(
+            pin.clone(),
+            Button::Input {
+                part: part.to_string(),
+                input: input.to_string(),
+            },
+        );
+    }
     Ok(Plan {
         mcu: mcu.to_string(),
         watch: watched,
@@ -378,33 +407,61 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
     nets
 }
 
-/// The presses and releases of `stimuli` as a sim86 scenario, planned
-/// before the board starts. `None` when there is nothing to press.
+/// The presses, releases and sets of `stimuli` as a sim86 scenario,
+/// planned before the board starts. `None` when there is nothing to do. A
+/// set at 0 ms is not in it: it is a start value (see [`start_sets`]).
 pub fn scenario(stimuli: &[Stimulus], buttons: &BTreeMap<String, Button>) -> Option<Value> {
     let events: Vec<Value> = stimuli
         .iter()
         .filter_map(|s| {
-            let (name, down) = match &s.kind {
-                StimulusKind::Press { name } => (name, true),
-                StimulusKind::Release { name } => (name, false),
+            let (name, value) = match &s.kind {
+                StimulusKind::Press { name } => (name, 1.0),
+                StimulusKind::Release { name } => (name, 0.0),
+                StimulusKind::Set { name, value } if s.at_ms > 0 => (name, *value),
+                StimulusKind::Set { .. } => return None,
                 // sim86 runs have no power stimulus and one reset, at 0.
                 StimulusKind::Reset | StimulusKind::Power { .. } => return None,
             };
             let env = match buttons.get(name)? {
                 Button::Part { part } => json!({
                     "part": part,
-                    "action": if down { "pressed" } else { "released" },
+                    "action": if value > 0.0 { "pressed" } else { "released" },
                 }),
                 Button::Input { part, input } => json!({
                     "part": part,
                     "input": input,
-                    "value": if down { 1.0 } else { 0.0 },
+                    "value": value,
                 }),
             };
             Some(json!({"at": format!("{}ms", s.at_ms), "env": env}))
         })
         .collect();
     (!events.is_empty()).then(|| json!({"name": "ter-setup", "events": events}))
+}
+
+/// Every set of `stimuli`, for the helper to check against sim86's catalog
+/// (a value outside the input's range is refused, naming the pin) and to
+/// apply the ones at 0 ms while the board is paused there, after the
+/// board file's own start inputs.
+pub fn start_sets(stimuli: &[Stimulus], buttons: &BTreeMap<String, Button>) -> Vec<Value> {
+    stimuli
+        .iter()
+        .filter_map(|s| {
+            let StimulusKind::Set { name, value } = &s.kind else {
+                return None;
+            };
+            let Some(Button::Input { part, input }) = buttons.get(name) else {
+                return None;
+            };
+            Some(json!({
+                "pin": name,
+                "part": part,
+                "input": input,
+                "value": value,
+                "at_ms": s.at_ms,
+            }))
+        })
+        .collect()
 }
 
 /// What a helper call came to when it did not give what was asked.
@@ -427,6 +484,9 @@ pub enum FailureKind {
     Board,
     /// sim86 does not take the program.
     Image,
+    /// A `set` in check.yaml names an input the part does not have, or a
+    /// value outside its range.
+    Setup,
     /// No simulator came free.
     Busy,
     /// sim86 wants a newer package.
@@ -460,6 +520,7 @@ impl FailureKind {
             "credits" => Self::Credits,
             "board" => Self::Board,
             "image" => Self::Image,
+            "setup" => Self::Setup,
             "busy" => Self::Busy,
             "version" => Self::Version,
             "refused" => Self::Refused,
@@ -499,6 +560,9 @@ impl Failure {
                 "sim86 does not take this exercise's board ({said}). {BOARD_FILE} needs fixing in the curriculum"
             ),
             FailureKind::Image => format!("sim86 does not take the program as built ({said})"),
+            FailureKind::Setup => format!(
+                "sim86 cannot set an input as check.yaml asks ({said}). check.yaml needs fixing in the curriculum"
+            ),
             FailureKind::Busy => {
                 "Every sim86 simulator is busy. Try again in a few minutes".to_string()
             }
@@ -652,9 +716,12 @@ pub fn events(
             format!("the recording does not reach {timeout_ms} ms"),
         );
     }
+    // What the scenario holds; a set at 0 ms the helper made before the
+    // board ran, or it would have refused the run.
     let pressed = |s: &Stimulus| match &s.kind {
         StimulusKind::Press { name } | StimulusKind::Release { name } => Some(name.clone()),
-        StimulusKind::Reset | StimulusKind::Power { .. } => None,
+        StimulusKind::Set { name, .. } if s.at_ms > 0 => Some(name.clone()),
+        StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => None,
     };
     for s in stimuli.iter().filter(|s| s.at_ms < timeout_ms) {
         let Some(name) = pressed(s) else { continue };
@@ -1015,6 +1082,7 @@ impl Sim86 {
             "firmware": {self.plan.mcu.as_str(): absolute(program)},
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
+            "set": start_sets(stimuli, &self.plan.buttons),
             "timeout_ms": self.timeout_ms,
             "duration_ms": self.timeout_ms + TAIL_MS,
             "realtime_ms": Self::realtime_ms(self.timeout_ms),
@@ -1195,6 +1263,7 @@ mod tests {
             UFERRIS_PINS,
             &names(&["user_led", "user_led"]),
             &names(&["user_button"]),
+            &[],
         )
         .unwrap();
         assert_eq!(p.mcu, "mcu");
@@ -1217,6 +1286,7 @@ mod tests {
             NUCLEO_PINS,
             &names(&["user_led"]),
             &names(&["user_button"]),
+            &[],
         )
         .unwrap();
         assert_eq!(p.watch[0].net, "mcu.D13");
@@ -1232,7 +1302,7 @@ mod tests {
     #[test]
     fn a_pin_with_no_wire_is_refused_naming_it() {
         // D2 is in the pin map, and no wire in the board takes it anywhere.
-        let err = plan(UFERRIS, UFERRIS_PINS, &names(&["buzzer"]), &[]).unwrap_err();
+        let err = plan(UFERRIS, UFERRIS_PINS, &names(&["buzzer"]), &[], &[]).unwrap_err();
         assert_eq!(
             err,
             WiringError::NoWire {
@@ -1245,16 +1315,17 @@ mod tests {
         // A bare board has no net at all.
         let bare = r#"{"parts": [{"id": "mcu", "type": "NucleoF401RE", "firmware": "fw.elf"}], "wires": []}"#;
         assert!(matches!(
-            plan(bare, NUCLEO_PINS, &names(&["user_led"]), &[]),
+            plan(bare, NUCLEO_PINS, &names(&["user_led"]), &[], &[]),
             Err(WiringError::NoWire { .. })
         ));
         // Serial checks need no net.
-        assert!(plan(bare, "{}", &[], &[]).unwrap().watch.is_empty());
+        assert!(plan(bare, "{}", &[], &[], &[]).unwrap().watch.is_empty());
     }
 
     #[test]
     fn a_pin_map_that_cannot_serve_the_check_is_named() {
-        let watch = |pins: &str, pin: &str| plan(UFERRIS, pins, &names(&[pin]), &[]).unwrap_err();
+        let watch =
+            |pins: &str, pin: &str| plan(UFERRIS, pins, &names(&[pin]), &[], &[]).unwrap_err();
         assert_eq!(
             watch(UFERRIS_PINS, "ldr"),
             WiringError::NotInPins("ldr".into())
@@ -1271,34 +1342,41 @@ mod tests {
             }
         );
         assert_eq!(
-            plan(UFERRIS, UFERRIS_PINS, &[], &names(&["user_led"])).unwrap_err(),
+            plan(UFERRIS, UFERRIS_PINS, &[], &names(&["user_led"]), &[]).unwrap_err(),
             WiringError::NotAButton("user_led".into())
         );
         assert_eq!(
-            plan(UFERRIS, r#"{"b": {"part": "btn9"}}"#, &[], &names(&["b"])).unwrap_err(),
+            plan(
+                UFERRIS,
+                r#"{"b": {"part": "btn9"}}"#,
+                &[],
+                &names(&["b"]),
+                &[]
+            )
+            .unwrap_err(),
             WiringError::NoPart {
                 pin: "b".into(),
                 part: "btn9".into()
             }
         );
         assert!(matches!(
-            plan("nope", "{}", &[], &[]),
+            plan("nope", "{}", &[], &[], &[]),
             Err(WiringError::BadBoard(_))
         ));
         assert!(matches!(
-            plan(UFERRIS, "[]", &[], &[]),
+            plan(UFERRIS, "[]", &[], &[], &[]),
             Err(WiringError::BadPins(_))
         ));
         let none = r#"{"parts": [{"id": "led1", "type": "Led"}], "wires": []}"#;
         assert_eq!(
-            plan(none, "{}", &[], &[]).unwrap_err(),
+            plan(none, "{}", &[], &[], &[]).unwrap_err(),
             WiringError::Programs(0)
         );
     }
 
     #[test]
     fn presses_become_a_scenario_planned_before_the_board_starts() {
-        let part = plan(UFERRIS, UFERRIS_PINS, &[], &names(&["user_button"])).unwrap();
+        let part = plan(UFERRIS, UFERRIS_PINS, &[], &names(&["user_button"]), &[]).unwrap();
         let stimuli = [press(1500, "user_button"), release(1700, "user_button")];
         assert_eq!(
             scenario(&stimuli, &part.buttons).unwrap(),
@@ -1307,12 +1385,94 @@ mod tests {
                 {"at": "1700ms", "env": {"part": "btn1", "action": "released"}},
             ]})
         );
-        let input = plan(NUCLEO, NUCLEO_PINS, &[], &names(&["user_button"])).unwrap();
+        let input = plan(NUCLEO, NUCLEO_PINS, &[], &names(&["user_button"]), &[]).unwrap();
         assert_eq!(
             scenario(&stimuli[..1], &input.buttons).unwrap()["events"][0]["env"],
             json!({"part": "mcu", "input": "button", "value": 1.0})
         );
         assert_eq!(scenario(&[], &part.buttons), None);
+    }
+
+    const DIAL_PINS: &str = r#"{"pot": {"part": "rv1", "input": "position"},
+      "pressed": {"part": "rv1"}, "wire": "mcu.A0"}"#;
+
+    fn set(at_ms: u64, value: f64) -> Stimulus {
+        Stimulus {
+            at_ms,
+            kind: StimulusKind::Set {
+                name: "pot".into(),
+                value,
+            },
+        }
+    }
+
+    #[test]
+    fn sets_become_input_events_and_the_start_value_is_set_before_the_run() {
+        let p = plan(VOLTMETER, DIAL_PINS, &[], &[], &names(&["pot"])).unwrap();
+        assert_eq!(
+            p.buttons["pot"],
+            Button::Input {
+                part: "rv1".into(),
+                input: "position".into()
+            }
+        );
+        let stimuli = [set(0, 0.0), set(3000, 0.9)];
+        assert_eq!(
+            scenario(&stimuli, &p.buttons).unwrap(),
+            json!({"name": "ter-setup", "events": [
+                {"at": "3000ms", "env": {"part": "rv1", "input": "position", "value": 0.9}},
+            ]})
+        );
+        assert_eq!(scenario(&stimuli[..1], &p.buttons), None);
+        assert_eq!(
+            start_sets(&stimuli, &p.buttons),
+            vec![
+                json!({"pin": "pot", "part": "rv1", "input": "position", "value": 0.0, "at_ms": 0}),
+                json!({"pin": "pot", "part": "rv1", "input": "position", "value": 0.9, "at_ms": 3000}),
+            ]
+        );
+        assert!(start_sets(&[press(5, "pot")], &p.buttons).is_empty());
+
+        // A set pin needs a part and its input; a net or a bare part is not one.
+        for pin in ["pressed", "wire"] {
+            assert_eq!(
+                plan(VOLTMETER, DIAL_PINS, &[], &[], &names(&[pin])).unwrap_err(),
+                WiringError::NotAnInput(pin.into())
+            );
+        }
+        let err = plan(VOLTMETER, DIAL_PINS, &[], &[], &names(&["ldr"])).unwrap_err();
+        assert_eq!(err, WiringError::NotInPins("ldr".into()));
+        let elsewhere = r#"{"pot": {"part": "rv9", "input": "position"}}"#;
+        assert!(matches!(
+            plan(VOLTMETER, elsewhere, &[], &[], &names(&["pot"])).unwrap_err(),
+            WiringError::NoPart { .. }
+        ));
+        assert!(
+            WiringError::NotAnInput("pot".into())
+                .to_string()
+                .contains("pot")
+        );
+    }
+
+    #[test]
+    fn a_set_sim86_did_not_apply_is_never_judged() {
+        let answer = parse(NUCLEO_RUN).unwrap();
+        let mut p = nucleo_plan();
+        p.buttons.insert(
+            "pot".into(),
+            Button::Input {
+                part: "mcu".into(),
+                input: "pot".into(),
+            },
+        );
+        // sim86 acted at 1000 and 1200 ms, nothing at 2000 ms.
+        let err = events(&answer, &p, &[set(2000, 1.0)], 3000).unwrap_err();
+        assert_eq!(err.kind, FailureKind::NotApplied);
+        assert!(err.message.contains("pot at 2000 ms"), "{}", err.message);
+        assert!(events(&answer, &p, &[set(1000, 1.0)], 3000).is_ok());
+        // A start value is the helper's to make before the run: not in the
+        // scenario, so not looked for among the acted events.
+        assert!(events(&answer, &p, &[set(0, 1.0)], 3000).is_ok());
     }
 
     /// What the helper printed for the pilot's Nucleo button toggle
@@ -1325,6 +1485,7 @@ mod tests {
             NUCLEO_PINS,
             &names(&["user_led"]),
             &names(&["user_button"]),
+            &[],
         )
         .unwrap()
     }
@@ -1354,7 +1515,7 @@ mod tests {
                      [150.0, "led1", "not the program"], [1001.0, "mcu:usbserial", "late"]],
           "applied": [{"atNs": 0, "event": "reached"}]}"#
             .replace('\n', " ");
-        let p = plan(UFERRIS, UFERRIS_PINS, &names(&["user_led"]), &[]).unwrap();
+        let p = plan(UFERRIS, UFERRIS_PINS, &names(&["user_led"]), &[], &[]).unwrap();
         let got = events(&parse(&text).unwrap(), &p, &[], 1000).unwrap();
         let serial = |t_us, text: &str| Event {
             t_us,
@@ -1448,6 +1609,7 @@ mod tests {
             ("ended", FailureKind::Ended, "ended before"),
             ("incomplete", FailureKind::Incomplete, "every edge"),
             ("missing", FailureKind::Missing, "ter install sim86"),
+            ("setup", FailureKind::Setup, "check.yaml needs fixing"),
             ("api", FailureKind::Api, "sim86 failed"),
             ("something-new", FailureKind::Helper, "helper failed"),
         ];
@@ -1522,6 +1684,7 @@ mod tests {
                 "watch": ["mcu.D13"],
                 "scenario": {"name": "ter-setup", "events": [
                     {"at": "1000ms", "env": {"part": "mcu", "input": "button", "value": 1.0}}]},
+                "set": [],
                 "timeout_ms": 3000,
                 "duration_ms": 3300,
                 "realtime_ms": 150_000,
@@ -1545,7 +1708,7 @@ mod tests {
 
     #[test]
     fn a_live_run_shows_every_wired_pin_of_the_program_part() {
-        let serial_only = plan(VOLTMETER, "{}", &[], &[]).unwrap();
+        let serial_only = plan(VOLTMETER, "{}", &[], &[], &[]).unwrap();
         assert!(serial_only.watch.is_empty());
         // Board order, each once; no supply or ground, no wire back to
         // the part itself, no part that is not on the board. An analog
@@ -1560,6 +1723,7 @@ mod tests {
             VOLTMETER,
             r#"{"buzzer": "mcu.D8"}"#,
             &names(&["buzzer"]),
+            &[],
             &[],
         )
         .unwrap();
@@ -1591,7 +1755,7 @@ mod tests {
             parts.join(","),
             wires.join(",")
         );
-        let p = plan(&board, r#"{"led": "mcu.P0"}"#, &names(&["led"]), &[]).unwrap();
+        let p = plan(&board, r#"{"led": "mcu.P0"}"#, &names(&["led"]), &[], &[]).unwrap();
         let shown = wired(&board, &p);
         assert_eq!(shown.len(), MAX_NETS - 1);
         assert_eq!(shown[0], "mcu.P1");
