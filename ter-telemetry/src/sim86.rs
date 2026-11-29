@@ -407,6 +407,23 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
     nets
 }
 
+/// The button or input a stimulus of the scenario drives, and the value
+/// it sets: 1 for a press, 0 for a release. `None` for what the scenario
+/// does not do: a set at 0 ms is a start value (see [`start_sets`]), and
+/// sim86 runs have no power stimulus and one reset, at 0.
+fn scenario_step<'a>(
+    stimulus: &Stimulus,
+    buttons: &'a BTreeMap<String, Button>,
+) -> Option<(&'a Button, f64)> {
+    let (name, value) = match &stimulus.kind {
+        StimulusKind::Press { name } => (name, 1.0),
+        StimulusKind::Release { name } => (name, 0.0),
+        StimulusKind::Set { name, value } if stimulus.at_ms > 0 => (name, *value),
+        StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => return None,
+    };
+    Some((buttons.get(name)?, value))
+}
+
 /// The presses, releases and sets of `stimuli` as a sim86 scenario,
 /// planned before the board starts. `None` when there is nothing to do. A
 /// set at 0 ms is not in it: it is a start value (see [`start_sets`]).
@@ -414,20 +431,12 @@ pub fn scenario(stimuli: &[Stimulus], buttons: &BTreeMap<String, Button>) -> Opt
     let events: Vec<Value> = stimuli
         .iter()
         .filter_map(|s| {
-            let (name, value) = match &s.kind {
-                StimulusKind::Press { name } => (name, 1.0),
-                StimulusKind::Release { name } => (name, 0.0),
-                StimulusKind::Set { name, value } if s.at_ms > 0 => (name, *value),
-                StimulusKind::Set { .. } => return None,
-                // sim86 runs have no power stimulus and one reset, at 0.
-                StimulusKind::Reset | StimulusKind::Power { .. } => return None,
-            };
-            let env = match buttons.get(name)? {
-                Button::Part { part } => json!({
+            let env = match scenario_step(s, buttons)? {
+                (Button::Part { part }, value) => json!({
                     "part": part,
                     "action": if value > 0.0 { "pressed" } else { "released" },
                 }),
-                Button::Input { part, input } => json!({
+                (Button::Input { part, input }, value) => json!({
                     "part": part,
                     "input": input,
                     "value": value,
@@ -437,6 +446,46 @@ pub fn scenario(stimuli: &[Stimulus], buttons: &BTreeMap<String, Button>) -> Opt
         })
         .collect();
     (!events.is_empty()).then(|| json!({"name": "ter-setup", "events": events}))
+}
+
+/// A step of the scenario as a live run's page is told it, in the words it
+/// is told of its own: the stream event (`input` or `action`) and its data
+/// less the time, which is the step's `at_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupControl {
+    pub at_ms: u64,
+    pub event: &'static str,
+    pub data: Value,
+}
+
+/// The steps of [`scenario`] for `stimuli`, in board-time order: an input
+/// set is `input` with the part, input name and value, a part's press or
+/// release is `action` with the part and `pressed` or `released`.
+pub fn setup_controls(
+    stimuli: &[Stimulus],
+    buttons: &BTreeMap<String, Button>,
+) -> Vec<SetupControl> {
+    let mut steps: Vec<SetupControl> = stimuli
+        .iter()
+        .filter_map(|s| {
+            let (event, data) = match scenario_step(s, buttons)? {
+                (Button::Part { part }, value) => (
+                    "action",
+                    json!({"part": part, "action": if value > 0.0 { "pressed" } else { "released" }}),
+                ),
+                (Button::Input { part, input }, value) => {
+                    ("input", json!({"part": part, "name": input, "value": value}))
+                }
+            };
+            Some(SetupControl {
+                at_ms: s.at_ms,
+                event,
+                data,
+            })
+        })
+        .collect();
+    steps.sort_by_key(|s| s.at_ms);
+    steps
 }
 
 /// Every set of `stimuli`, for the helper to check against sim86's catalog
@@ -1397,6 +1446,45 @@ mod tests {
             json!({"part": "mcu", "input": "button", "value": 1.0})
         );
         assert_eq!(scenario(&[], &part.buttons), None);
+    }
+
+    #[test]
+    fn the_scenarios_presses_are_told_as_the_page_tells_its_own() {
+        let input = plan(NUCLEO, NUCLEO_PINS, &[], &names(&["user_button"]), &[]).unwrap();
+        // In board-time order, whatever the order in check.yaml.
+        let stimuli = [
+            press(9050, "user_button"),
+            release(9200, "user_button"),
+            press(6050, "user_button"),
+            release(6200, "user_button"),
+        ];
+        let told = setup_controls(&stimuli, &input.buttons);
+        let said: Vec<_> = told
+            .iter()
+            .map(|s| (s.at_ms, s.event, s.data.clone()))
+            .collect();
+        let b1 = |value: f64| json!({"part": "mcu", "name": "button", "value": value});
+        assert_eq!(
+            said,
+            [
+                (6050, "input", b1(1.0)),
+                (6200, "input", b1(0.0)),
+                (9050, "input", b1(1.0)),
+                (9200, "input", b1(0.0)),
+            ]
+        );
+        let part = plan(UFERRIS, UFERRIS_PINS, &[], &names(&["user_button"]), &[]).unwrap();
+        let told = setup_controls(&stimuli[..2], &part.buttons);
+        assert_eq!(
+            told.iter()
+                .map(|s| (s.event, s.data.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("action", json!({"part": "btn1", "action": "pressed"})),
+                ("action", json!({"part": "btn1", "action": "released"})),
+            ]
+        );
+        assert!(setup_controls(&[], &part.buttons).is_empty());
     }
 
     const DIAL_PINS: &str = r#"{"pot": {"part": "rv1", "input": "position"},

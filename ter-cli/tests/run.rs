@@ -4586,6 +4586,68 @@ async fn a_press_on_sim86_is_planned_before_the_board_starts_and_checked_after()
     assert_eq!(runs[1]["payload"]["check_status"], "not_run");
 }
 
+/// check.yaml's own press and release are sim86's to do, and the page is
+/// told of each as of a press of its own, at the board time it is done
+/// and before the pin changes it brings about.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_run_tells_the_page_of_the_checks_own_presses_in_board_time_order() {
+    let server = site("0.1.0", run_answer()).await;
+    let check = "timeout_ms: 3000\nsetup:\n  - press: user_button\n    at_ms: 1000\n    hold_ms: 200\nassert:\n  - id: led-on\n    pin: user_led\n    is: high\n    after_ms: 1100\n";
+    let m = Machine::with_exercise(GOOD, &["hardware", "simulation"]).on_sim86(
+        check,
+        SIM86_NUCLEO,
+        SIM86_NUCLEO_PINS,
+        "button-toggle.json",
+    );
+    // The release is reached by the board's time, with no pin change.
+    let live = [
+        r#"{"ev": "pin", "t_ns": 500000000, "net": "mcu.D13", "level": 0}"#,
+        r#"{"ev": "time", "t_ns": 900000000}"#,
+        r#"{"ev": "pin", "t_ns": 1000020000, "net": "mcu.D13", "level": 1}"#,
+        r#"{"ev": "time", "t_ns": 1150000000}"#,
+        r#"{"ev": "time", "t_ns": 1250000000}"#,
+        r#"{"ev": "pin", "t_ns": 1250500000, "net": "mcu.D13", "level": 0}"#,
+    ]
+    .join("\n");
+    std::fs::write(m.sim86_bin().join("live.jsonl"), format!("{live}\n")).unwrap();
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let asked: Value = serde_json::from_str(&m.sim86_saw("got-live-request.json")).unwrap();
+    assert_eq!(asked["scenario"]["events"].as_array().unwrap().len(), 2);
+
+    let mut events = LiveStream::open(&served, &id).await;
+    let mut seen = Vec::new();
+    let heard = tokio::time::timeout(Duration::from_secs(20), async {
+        while seen.len() < 5 {
+            let (name, data) = events.next().await.unwrap();
+            match name.as_str() {
+                "pin" => seen.push(json!({"pin": data["t_ms"], "level": data["level"]})),
+                "input" | "action" => seen.push(json!({name: data})),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(heard.is_ok(), "{seen:?}");
+    let b1 = |value: f64, t_ms: f64| json!({"input": {"part": "mcu", "name": "button", "value": value, "t_ms": t_ms}});
+    assert_eq!(
+        seen,
+        [
+            json!({"pin": 500.0, "level": 0}),
+            b1(1.0, 1000.0),
+            json!({"pin": 1000.02, "level": 1}),
+            b1(0.0, 1200.0),
+            json!({"pin": 1250.5, "level": 0}),
+        ]
+    );
+    served.live_post(&id, "stop", json!({})).await;
+    let (_, before) = events.until("ended").await;
+    assert!(!before.iter().any(|e| e == "input"), "{before:?}");
+}
+
 /// A heartbeat check longer than the 10 s sim86 holds of a net.
 const SIM86_LONG_CHECK: &str = "\
 timeout_ms: 13500

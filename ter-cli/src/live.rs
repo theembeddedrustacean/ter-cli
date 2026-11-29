@@ -31,6 +31,12 @@
 //! board's time it takes hold at: the helper sends it to the board paused
 //! there, as sim86 runs a little ahead of the time it says.
 //!
+//! check.yaml's own presses, releases and sets are sim86's to do, planned
+//! before the board starts; the page is told of each as of its own, an
+//! `input` (`part`, `name`, `value`) or an `action` (`part`, `action`)
+//! with the board time it is done at, once the board is there and before
+//! any pin change from that time on.
+//!
 //! While the board runs, the stream also says the board's own time,
 //! `time` with `t_ms`, about every quarter of a second, pin change or
 //! not: sim86 may run slower than the wall clock, and the page keeps its
@@ -61,7 +67,7 @@ use ter_telemetry::Venue;
 use ter_telemetry::event::Stimulus;
 use ter_telemetry::sim86::{
     self, Answer, ERROR_LOG, FIRMWARE, Failure, FailureKind, LiveLine, OUTPUT_LOG, PINS_FILE, Plan,
-    ProgramLines, REQUEST_FILE, Sim86,
+    ProgramLines, REQUEST_FILE, SetupControl, Sim86,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -578,6 +584,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     };
 
     let nets = page_names(&venue.plan, &shown, &chip, &pins_json, &signals);
+    let setup = sim86::setup_controls(&stimuli, &venue.plan.buttons);
 
     let started_at = unix_ms();
     let (events, _) = broadcast::channel(4096);
@@ -615,6 +622,8 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             asked: BTreeMap::new(),
             text,
             stimuli,
+            setup,
+            setup_told: 0,
             started_text,
             nets,
             said,
@@ -623,6 +632,19 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         .run(over_tx),
     );
     Ok(Started::Live(live, first))
+}
+
+/// The value of `part`'s input `name` among the controls, as it is set.
+fn set_control(controls: &mut [Value], part: &str, name: &str, value: &Value) {
+    let set = controls
+        .iter_mut()
+        .filter(|p| p["id"] == part)
+        .filter_map(|p| p["controls"].as_array_mut())
+        .flatten()
+        .find(|c| c["kind"] == "input" && c["name"] == name);
+    if let Some(control) = set {
+        control["value"] = value.clone();
+    }
 }
 
 /// A going run and everything that follows it to its end.
@@ -649,6 +671,10 @@ struct Drive {
     /// check.yaml.
     text: String,
     stimuli: Vec<Stimulus>,
+    /// check.yaml's own presses, releases and sets, which sim86 does from
+    /// the scenario, and how many of them the page has been told of.
+    setup: Vec<SetupControl>,
+    setup_told: usize,
     started_text: String,
     nets: BTreeMap<String, (String, Option<String>)>,
     /// What the helper printed, less the pins, the serial lines and the
@@ -712,6 +738,7 @@ impl Drive {
                     let Ok(Some(line)) = line else { break };
                     match sim86::live_line(&line) {
                         Some(LiveLine::Pin { t_ns, net, level, volts }) => {
+                            self.setup_upto(t_ns as f64 / 1e6);
                             // A net left out as a pin already shown is not sent.
                             if let Some((name, pin)) = self.nets.get(&net).cloned() {
                                 let mut event = json!({
@@ -732,7 +759,10 @@ impl Drive {
                                 self.live.send("serial", json!({"t_ms": t_ms, "line": plain}));
                             }
                         }
-                        Some(LiveLine::Time { t_ns }) => self.board.heard(t_ns as f64 / 1e6),
+                        Some(LiveLine::Time { t_ns }) => {
+                            self.setup_upto(t_ns as f64 / 1e6);
+                            self.board.heard(t_ns as f64 / 1e6);
+                        }
                         other => {
                             self.said.push_str(&line);
                             self.said.push('\n');
@@ -755,6 +785,7 @@ impl Drive {
                                         // the old one did is not its own.
                                         program = ProgramLines::new(&self.venue.plan);
                                         self.board = BoardTime::default();
+                                        self.setup_told = 0;
                                         began = Instant::now();
                                         sim_reason = None;
                                         // The old run's post goes on, unsent.
@@ -861,6 +892,33 @@ impl Drive {
         ending.end(reason, &detail);
     }
 
+    /// Tell the page of check.yaml's presses, releases and sets the board
+    /// has reached by `t_ms`, in the words it is told of its own, at the
+    /// board time sim86 does each: before a pin change of that time or
+    /// later, so the page has them in order with what they bring about.
+    fn setup_upto(&mut self, t_ms: f64) {
+        while let Some(step) = self.setup.get(self.setup_told) {
+            let at_ms = step.at_ms as f64;
+            if at_ms > t_ms {
+                break;
+            }
+            self.setup_told += 1;
+            let mut data = step.data.clone();
+            data["t_ms"] = json!(at_ms);
+            if step.event == "input" {
+                let text = |k: &str| data[k].as_str().unwrap_or_default().to_string();
+                let (part, name) = (text("part"), text("name"));
+                set_control(
+                    &mut self.live.state().controls,
+                    &part,
+                    &name,
+                    &data["value"],
+                );
+            }
+            self.live.send(step.event, data);
+        }
+    }
+
     /// What the helper answered to what it was asked under `id`: the board
     /// paused, resumed or reset, said on the stream, and the answer to the
     /// page. True when the board is a new one from its time 0.
@@ -917,16 +975,7 @@ impl Drive {
                         Ok(answer)
                     }
                     LiveControl::Input { part, name, value } => {
-                        let set = state
-                            .controls
-                            .iter_mut()
-                            .filter(|p| p["id"] == part.as_str())
-                            .filter_map(|p| p["controls"].as_array_mut())
-                            .flatten()
-                            .find(|c| c["kind"] == "input" && c["name"] == name.as_str());
-                        if let Some(control) = set {
-                            control["value"] = value.clone();
-                        }
+                        set_control(&mut state.controls, &part, &name, &value);
                         let data =
                             json!({"part": part, "name": name, "value": value, "t_ms": t_ms});
                         self.live.send("input", data.clone());
