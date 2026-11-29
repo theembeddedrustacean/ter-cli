@@ -4,6 +4,12 @@
 //! microseconds after reset. Windows include both ends. A toggle, or an
 //! edge, is one change of level: a 1 Hz blink toggles twice a second. A
 //! pulse is a high pulse whose rise and fall both lie inside the window.
+//! A period is the time from one rise to the next, both inside the
+//! window; the stretch from the window's start to the first rise, and from
+//! the last rise to its end, may be no longer than the longest period
+//! either, and the window must hold as many periods as it can at that
+//! longest one: its length over max, less one, as where the first rise
+//! falls moves one period out.
 //! Serial bytes a venue could only place within a span of time are judged
 //! strictly: they count as `within` a limit only if the whole span is, and
 //! as `after` a time only if the whole span is. A serial line is in a
@@ -123,6 +129,17 @@ pub fn expected(check: &Check) -> String {
         What::PulseWidthMs { bounds, window, .. } => format!(
             "every high pulse {} ms wide {}",
             bounds_text(bounds),
+            window_text(*window)
+        ),
+        What::PeriodMs { bounds, window, .. } => format!(
+            "every period from rise to rise {} ms, at least {} {} {}",
+            bounds_text(bounds),
+            periods_wanted(bounds, *window),
+            if periods_wanted(bounds, *window) == 1 {
+                "period"
+            } else {
+                "periods"
+            },
             window_text(*window)
         ),
         What::DutyPct { bounds, window, .. } => format!(
@@ -271,6 +288,51 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
                 format!("{n} {}, {widths}", if n == 1 { "pulse" } else { "pulses" }),
             )
         }
+        What::PeriodMs {
+            pin,
+            bounds,
+            window,
+        } => {
+            let seen = periods(&Pin::of(rec, pin), bounds, *window);
+            let n = seen.periods.len();
+            let observed = match seen.found {
+                Periods::NoChange => "no level changes".to_string(),
+                Periods::NoRise => "no rise".to_string(),
+                Periods::OneRise(t) => format!("1 rise, at {} ms", ms(t)),
+                Periods::Outside { rise, period } => {
+                    format!(
+                        "a {} ms period from the rise at {} ms",
+                        ms(period),
+                        ms(rise)
+                    )
+                }
+                Periods::LateStart(t) => {
+                    format!("no rise from {} to {} ms", window.0, ms(t))
+                }
+                Periods::EarlyStop(t) => {
+                    format!("no rise from {} to {} ms", ms(t), window.1)
+                }
+                Periods::TooFew => format!(
+                    "{n} {}, at least {} wanted",
+                    if n == 1 { "period" } else { "periods" },
+                    periods_wanted(bounds, *window)
+                ),
+                Periods::Ok => {
+                    let lo = seen.periods.iter().min().expect("at least one");
+                    let hi = seen.periods.iter().max().expect("at least one");
+                    let spread = if lo == hi {
+                        format!("{} ms", ms(*lo))
+                    } else {
+                        format!("{} to {} ms", ms(*lo), ms(*hi))
+                    };
+                    format!(
+                        "{n} {}, {spread}",
+                        if n == 1 { "period" } else { "periods" }
+                    )
+                }
+            };
+            (seen.found == Periods::Ok, observed)
+        }
         What::DutyPct {
             pin,
             bounds,
@@ -287,6 +349,86 @@ fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             bounds,
             window,
         } => serial_number(rec, pattern, bounds, *window),
+    }
+}
+
+/// The fewest periods a `period_ms` window must hold: as many as fit at
+/// max, less the one that where the first rise falls can move out.
+pub(crate) fn periods_wanted(bounds: &Bounds, Window(a, b): Window) -> usize {
+    let max = bounds.max.expect("period_ms has a max");
+    let fit = ((b - a) as f64 / max).floor() as usize;
+    fit.saturating_sub(1).max(1)
+}
+
+/// What a `period_ms` check found, the first failure in the order judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Periods {
+    /// The pin never changed in the window.
+    NoChange,
+    /// It changed but never rose.
+    NoRise,
+    /// It rose once, at this µs.
+    OneRise(u64),
+    /// The period from the rise at `rise` to the next is out of bounds.
+    Outside {
+        rise: u64,
+        period: u64,
+    },
+    /// No rise from the window's start to this one, longer than max.
+    LateStart(u64),
+    /// No rise from this one to the window's end, longer than max.
+    EarlyStop(u64),
+    /// Fewer periods than [`periods_wanted`].
+    TooFew,
+    Ok,
+}
+
+/// A `period_ms` check's look at a pin: its rises and periods inside the
+/// window, in µs, and what they come to.
+pub(crate) struct PeriodSeen {
+    pub(crate) rises: Vec<u64>,
+    pub(crate) periods: Vec<u64>,
+    pub(crate) found: Periods,
+}
+
+pub(crate) fn periods(pin: &Pin, bounds: &Bounds, window: Window) -> PeriodSeen {
+    let edges = pin.edges_in(window);
+    let rises: Vec<u64> = edges
+        .iter()
+        .filter(|(_, l)| *l == Level::High)
+        .map(|(t, _)| *t)
+        .collect();
+    let periods: Vec<u64> = rises.windows(2).map(|w| w[1] - w[0]).collect();
+    let max = bounds.max.expect("period_ms has a max");
+    let longer = |us: u64| us as f64 / 1000.0 > max;
+    let found = if edges.is_empty() {
+        Periods::NoChange
+    } else if rises.is_empty() {
+        Periods::NoRise
+    } else if let [t] = rises[..] {
+        Periods::OneRise(t)
+    } else if let Some((rise, period)) = rises
+        .iter()
+        .zip(&periods)
+        .find(|(_, p)| !bounds.contains(**p as f64 / 1000.0))
+    {
+        Periods::Outside {
+            rise: *rise,
+            period: *period,
+        }
+    } else if longer(rises[0] - window.0 * MS) {
+        Periods::LateStart(rises[0])
+    } else if longer(window.1 * MS - rises[rises.len() - 1]) {
+        Periods::EarlyStop(rises[rises.len() - 1])
+    } else if periods.len() < periods_wanted(bounds, window) {
+        Periods::TooFew
+    } else {
+        Periods::Ok
+    };
+    PeriodSeen {
+        rises,
+        periods,
+        found,
     }
 }
 

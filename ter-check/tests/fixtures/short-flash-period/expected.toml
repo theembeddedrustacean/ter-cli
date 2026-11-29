@@ -1,0 +1,29 @@
+venue = "sim86"
+instruments = []
+target = "nucleo-f401re-nostd"
+cli_version = "0.1.10"
+elf_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+check_sha256 = "cdda65ed52044c5eb3cb42c961e3e9245dddb5c4d78c8a088c8e223abe53896a"
+started_at = "2026-11-29T12:00:00Z"
+ended_at = "2026-11-29T12:00:09Z"
+
+[[verdict]]
+id = "flash-width"
+req = "R1"
+requirement = "Each flash lasts 100 to 300 ms."
+status = "pass"
+expected = "on for 0.1 to 0.3 s each time, from 1 to 7 s after reset"
+observed = "LD2 blinked about 0.5 times a second (on for 0.19 s each time)"
+expected_raw = "every high pulse 100 to 300 ms wide between 1000 and 7000 ms"
+observed_raw = "3 pulses, 192 ms"
+
+[[verdict]]
+id = "flash-every"
+req = "R2"
+requirement = "A new flash starts every 0.6 to 1.6 seconds."
+status = "fail"
+expected = "a new flash starts every 0.6 to 1.6 s, from 1 to 7 s after reset"
+observed = "LD2 started a new flash every 1.68 s"
+expected_raw = "every period from rise to rise 600 to 1600 ms, at least 2 periods between 1000 and 7000 ms"
+observed_raw = "a 1680 ms period from the rise at 1980 ms"
+hint = "Check the count of the second waiting loop: the flash is the first one."

@@ -47,6 +47,9 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
         What::PulseWidthMs { .. } => format!(
             "This is how long {pin} stays on before it turns off again. Which wait in your program sets that time?"
         ),
+        What::PeriodMs { .. } => format!(
+            "A new flash starts each time {pin} turns on, so this is the time on plus the time off. Which waits in your program add up to it on each pass of your loop?"
+        ),
         What::DutyPct { .. } => format!(
             "This is the share of the time {pin} is on. Which value in your program sets it, and does it follow the input the check changes?"
         ),
@@ -96,6 +99,19 @@ mod tests {
             ..v
         };
         assert_eq!(hint(&f, &f.checks[0], &pass), None);
+    }
+
+    #[test]
+    fn a_failed_period_gets_the_on_plus_off_question() {
+        let f = CheckFile::parse("timeout_ms: 2500\nlabels:\n  user_led: LD2\nassert:\n  - id: every\n    pin: user_led\n    period_ms: {min: 200, max: 400}\n    window_ms: [0, 2500]\n").unwrap();
+        let v = evaluate(&f, &slow_blink()).remove(0);
+        assert_eq!(
+            hint(&f, &f.checks[0], &v).unwrap(),
+            "every: seen LD2 started a new flash every 1 s; \
+             expected a new flash starts every 0.2 to 0.4 s, in the first 2.5 s. \
+             A new flash starts each time LD2 turns on, so this is the time on plus the time off. \
+             Which waits in your program add up to it on each pass of your loop?"
+        );
     }
 
     #[test]

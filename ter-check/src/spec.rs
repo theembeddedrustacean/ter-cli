@@ -16,7 +16,8 @@
 //! Check kinds: `serial_contains` and `is` take one of `within_ms`,
 //! `after_ms`, `between_ms`; `toggles_per_s`, `edge_count`,
 //! `pulse_width_ms` and `duty_pct` take `{min, max}` (either or both) and
-//! `window_ms`; `serial_number` takes a regex whose first group is the
+//! `window_ms`; `period_ms` takes `{min, max}` (max always) and a
+//! `window_ms` at least twice max long; `serial_number` takes a regex whose first group is the
 //! number, `min` and `max` (either or both) and `window_ms`.
 //!
 //! A setup step may also `set` an input to a `value` (a dial's position, a
@@ -128,6 +129,14 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// The time from one turn-on of the pin to the next, in ms: every
+    /// such period inside the window is inside `bounds`, and the window
+    /// holds as many as it can at `bounds.max`.
+    PeriodMs {
+        pin: String,
+        bounds: Bounds,
+        window: Window,
+    },
     /// The share of the window the pin is high, in percent.
     DutyPct {
         pin: String,
@@ -178,6 +187,7 @@ impl Check {
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
             | What::PulseWidthMs { pin, .. }
+            | What::PeriodMs { pin, .. }
             | What::DutyPct { pin, .. } => Some(pin),
         }
     }
@@ -190,6 +200,7 @@ impl Check {
             What::TogglesPerS { .. } => "toggles_per_s",
             What::EdgeCount { .. } => "edge_count",
             What::PulseWidthMs { .. } => "pulse_width_ms",
+            What::PeriodMs { .. } => "period_ms",
             What::DutyPct { .. } => "duty_pct",
             What::SerialNumber { .. } => "serial_number",
         }
@@ -207,6 +218,7 @@ impl Check {
             What::TogglesPerS { window, .. }
             | What::EdgeCount { window, .. }
             | What::PulseWidthMs { window, .. }
+            | What::PeriodMs { window, .. }
             | What::DutyPct { window, .. }
             | What::SerialNumber { window, .. } => Some(window.1),
         }
@@ -386,6 +398,7 @@ struct RawCheck {
     toggles_per_s: Option<Bounds>,
     edge_count: Option<Bounds>,
     pulse_width_ms: Option<Bounds>,
+    period_ms: Option<Bounds>,
     duty_pct: Option<Bounds>,
     serial_number: Option<String>,
     min: Option<f64>,
@@ -567,12 +580,13 @@ impl RawCheck {
             self.toggles_per_s.is_some(),
             self.edge_count.is_some(),
             self.pulse_width_ms.is_some(),
+            self.period_ms.is_some(),
             self.duty_pct.is_some(),
             self.serial_number.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, duty_pct, serial_number"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, period_ms, duty_pct, serial_number"
                     .into(),
             ));
         }
@@ -658,6 +672,28 @@ impl RawCheck {
                     max: self.max,
                 },
                 window: window()?,
+            }
+        } else if let Some(b) = self.period_ms {
+            let b = bounds(b)?;
+            let Some(max) = b.max else {
+                return Err(err(
+                    "period_ms needs a max: the longest time from one turn-on to the next".into(),
+                ));
+            };
+            if max == 0.0 {
+                return Err(err("period_ms max must be positive".into()));
+            }
+            let window = window()?;
+            if ((window.1 - window.0) as f64) < 2.0 * max {
+                return Err(err(
+                    "period_ms needs a window_ms at least twice max long, to hold a whole period"
+                        .into(),
+                ));
+            }
+            What::PeriodMs {
+                pin: pin()?,
+                bounds: b,
+                window,
             }
         } else if let Some(b) = self.duty_pct {
             let b = bounds(b)?;
@@ -857,6 +893,60 @@ assert:
             CheckFile::parse("timeout_ms: 5\nsetup:\n  - release: b\n    at_ms: 1\n    hold_ms: 2\nassert:\n  - id: a\n    serial_contains: x\n    within_ms: 1\n")
                 .unwrap_err()
                 .contains("press only")
+        );
+    }
+
+    #[test]
+    fn a_period_check_parses_and_its_mistakes_are_refused() {
+        let parse = |body: &str| CheckFile::parse(&format!("timeout_ms: 8000\nassert:\n{body}"));
+        let f = parse(
+            "  - id: flash-every\n    pin: user_led\n    period_ms: {min: 600, max: 1600}\n    window_ms: [1000, 7000]\n",
+        )
+        .unwrap();
+        let c = &f.checks[0];
+        assert_eq!(
+            c.what,
+            What::PeriodMs {
+                pin: "user_led".into(),
+                bounds: Bounds {
+                    min: Some(600.0),
+                    max: Some(1600.0)
+                },
+                window: Window(1000, 7000),
+            }
+        );
+        assert_eq!(c.kind_name(), "period_ms");
+        assert_eq!(c.pin(), Some("user_led"));
+        assert_eq!(c.ends_ms(), Some(7000));
+        assert!(f.needs_sim());
+        let bad = |body: &str| parse(body).unwrap_err();
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {min: 600}\n    window_ms: [0, 7000]\n")
+                .contains("needs a max")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 0}\n    window_ms: [0, 7000]\n")
+                .contains("positive")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 1600}\n    window_ms: [0, 3199]\n")
+                .contains("twice max")
+        );
+        assert!(
+            parse("  - id: a\n    pin: p\n    period_ms: {max: 1600}\n    window_ms: [0, 3200]\n")
+                .is_ok()
+        );
+        assert!(
+            bad("  - id: a\n    period_ms: {max: 100}\n    window_ms: [0, 1000]\n")
+                .contains("needs a pin")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 100}\n    within_ms: 1000\n")
+                .contains("takes window_ms")
+        );
+        assert!(
+            bad("  - id: a\n    pin: p\n    period_ms: {max: 100}\n    toggles_per_s: {max: 1}\n    window_ms: [0, 1000]\n")
+                .contains("exactly one of")
         );
     }
 

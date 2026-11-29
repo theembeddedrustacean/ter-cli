@@ -1,0 +1,13 @@
+{"capture":{"venue":"sim86","instruments":[],"target":"nucleo-f401re-nostd","provides":["serial","pins","reset"],"pins":["user_led"],"stimuli":[],"end_us":8000000,"cli_version":"0.1.10","elf_sha256":"0000000000000000000000000000000000000000000000000000000000000000","started_at":"2026-11-29T12:00:00Z","ended_at":"2026-11-29T12:00:09Z"}}
+{"t_us":0,"kind":"reset"}
+{"t_us":0,"kind":"pin_edge","name":"user_led","level":"low"}
+{"t_us":300000,"kind":"pin_edge","name":"user_led","level":"high"}
+{"t_us":492000,"kind":"pin_edge","name":"user_led","level":"low"}
+{"t_us":1980000,"kind":"pin_edge","name":"user_led","level":"high"}
+{"t_us":2172000,"kind":"pin_edge","name":"user_led","level":"low"}
+{"t_us":3660000,"kind":"pin_edge","name":"user_led","level":"high"}
+{"t_us":3852000,"kind":"pin_edge","name":"user_led","level":"low"}
+{"t_us":5340000,"kind":"pin_edge","name":"user_led","level":"high"}
+{"t_us":5532000,"kind":"pin_edge","name":"user_led","level":"low"}
+{"t_us":7020000,"kind":"pin_edge","name":"user_led","level":"high"}
+{"t_us":7212000,"kind":"pin_edge","name":"user_led","level":"low"}

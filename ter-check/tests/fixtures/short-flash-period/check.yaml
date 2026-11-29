@@ -1,0 +1,22 @@
+# A short flash on a slow cycle, timed by the period from one flash to the
+# next. The program flashes for 192 ms every 1.68 s, so the flash width
+# passes and the period fails; a rate over the same 6 s window would pass it
+# (8 level changes is 1.33 toggles a second, inside 1.25 to 3.33).
+timeout_ms: 8000
+requirements:
+  R1: "Each flash lasts 100 to 300 ms."
+  R2: "A new flash starts every 0.6 to 1.6 seconds."
+labels:
+  user_led: LD2
+assert:
+  - id: flash-width
+    req: R1
+    pin: user_led
+    pulse_width_ms: { min: 100, max: 300 }
+    window_ms: [1000, 7000]
+  - id: flash-every
+    req: R2
+    pin: user_led
+    period_ms: { min: 600, max: 1600 }
+    window_ms: [1000, 7000]
+    hint: "Check the count of the second waiting loop: the flash is the first one."

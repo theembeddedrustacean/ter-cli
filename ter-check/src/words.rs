@@ -3,7 +3,8 @@
 //!
 //! A pin that is high is on and a pin that is low is off. A blink is two
 //! level changes, so a pin that changes 8 times a second blinks 4 times a
-//! second. Durations are seconds, rounded to what tells the result: a
+//! second. A flash starts each time the pin turns on, so a period is the
+//! time from one turn-on to the next. Durations are seconds, rounded to what tells the result: a
 //! number is made finer only when rounding it would move it by more than
 //! 15%, put min at or above max, or put a value on the wrong side of a
 //! bound. Times in check.yaml are said as they are written, from reset or
@@ -12,7 +13,7 @@
 
 use ter_telemetry::{Level, Recording};
 
-use crate::eval::{MS, Pin, Serial, num, readings, unit};
+use crate::eval::{MS, Periods, Pin, Serial, num, periods, readings, unit};
 use crate::spec::{Bounds, Check, CheckFile, Setup, What, When, Window};
 
 /// What `check` asks for, in board words.
@@ -137,6 +138,76 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
+        What::PeriodMs { bounds, window, .. } => {
+            let secs = Bounds {
+                min: bounds.min.map(|v| v / 1000.0),
+                max: bounds.max.map(|v| v / 1000.0),
+            };
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let seen = periods(&pin, bounds, *window);
+                (pin, seen)
+            });
+            let values: Vec<f64> = seen
+                .as_ref()
+                .map(|(_, s)| s.periods.iter().map(|p| *p as f64 / 1e6).collect())
+                .unwrap_or_default();
+            let shown = Shown::pick(Scale::Period, Some(&secs), &values);
+            let wanted = match (secs.min, secs.max) {
+                (None, Some(hi)) => format!("within {} s of the one before", shown.s(hi)),
+                _ => format!("every {}", range(&secs, &shown, " s")),
+            };
+            let expected = format!("a new flash starts {wanted}, {}", span(file, *window, true));
+            let observed = seen.map(|(pin, seen)| {
+                let every = || every(&values, &shown);
+                let gap = |us: u64| {
+                    let v = us as f64 / 1e6;
+                    Shown::pick(Scale::Period, None, &[v]).s(v)
+                };
+                match seen.found {
+                    Periods::NoChange => never(label, pin.at(window.0 * MS)),
+                    Periods::NoRise => format!(
+                        "{label} never turned on in that time: it {}",
+                        changes(&pin.edges_in(*window), *window)
+                    ),
+                    Periods::OneRise(t) => format!(
+                        "only one flash started in that time, at {} s",
+                        moment(t, *window)
+                    ),
+                    Periods::Outside { rise, period } => {
+                        let mut out = format!("{label} started a new flash {}", every());
+                        if values.len() > 1
+                            && values.iter().any(|v| shown.s(*v) != shown.s(values[0]))
+                        {
+                            out.push_str(&format!(
+                                "; the one at {} s came {} s after the one before",
+                                moment(rise + period, *window),
+                                shown.s(period as f64 / 1e6)
+                            ));
+                        }
+                        out
+                    }
+                    Periods::LateStart(t) => format!(
+                        "{label} started no flash until {} s, {} s into that time",
+                        moment(t, *window),
+                        gap(t - window.0 * MS)
+                    ),
+                    Periods::EarlyStop(t) => format!(
+                        "{label} started a new flash {} until {} s, then none for {} s",
+                        every(),
+                        moment(t, *window),
+                        gap(window.1 * MS - t)
+                    ),
+                    Periods::TooFew => format!(
+                        "only {} flashes started in that time, {}",
+                        seen.rises.len(),
+                        every()
+                    ),
+                    Periods::Ok => format!("{label} started a new flash {}", every()),
+                }
+            });
+            (expected, observed)
+        }
         What::DutyPct { bounds, window, .. } => {
             let seen = rec.map(|r| pin(r).duty_pct(*window));
             let values: Vec<f64> = seen.iter().flatten().copied().collect();
@@ -256,6 +327,8 @@ fn trimmed(v: f64, decimals: usize) -> String {
 #[derive(Clone, Copy)]
 enum Scale {
     Seconds,
+    /// A period: to the hundredth of a second, to the tenth from 10 s.
+    Period,
     Rate,
     Percent,
 }
@@ -299,6 +372,8 @@ impl Shown {
         let start = match self.scale {
             Scale::Seconds if v >= 1.0 => 1,
             Scale::Seconds => 2,
+            Scale::Period if v >= 10.0 => 1,
+            Scale::Period => 2,
             Scale::Rate if v >= 10.0 => 0,
             Scale::Rate => 1,
             Scale::Percent => 0,
@@ -340,6 +415,17 @@ fn on_for(widths: &[f64], shown: &Shown) -> String {
         format!("on for {} s each time", shown.s(lo))
     } else {
         format!("on for {} to {} s", shown.s(lo), shown.s(hi))
+    }
+}
+
+/// How far apart flashes started: "every 1.68 s", "every 0.98 to 1.02 s".
+fn every(periods: &[f64], shown: &Shown) -> String {
+    let lo = periods.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = periods.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if shown.s(lo) == shown.s(hi) {
+        format!("every {} s", shown.s(lo))
+    } else {
+        format!("every {} to {} s", shown.s(lo), shown.s(hi))
     }
 }
 
@@ -741,6 +827,195 @@ mod tests {
 
     fn words(f: &CheckFile, r: &Recording) -> (String, String) {
         said(f, &f.checks[0], r)
+    }
+
+    const FLASH_EVERY: &str = "  - id: p\n    pin: user_led\n    period_ms: { min: 600, max: 1600 }\n    window_ms: [1000, 7000]\n";
+
+    /// Flashes of 192 ms starting at each of `rises` (ms).
+    fn flashes(rises: &[f64]) -> Vec<f64> {
+        rises.iter().flat_map(|r| [*r, r + 192.0]).collect()
+    }
+
+    /// Rises every `period_ms` from `from` while before `to`.
+    fn every_ms(from: f64, to: f64, period_ms: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut t = from;
+        while t < to {
+            out.push(t);
+            t += period_ms;
+        }
+        out
+    }
+
+    /// The status, the raw observed and the board words of one period check.
+    fn period(f: &CheckFile, rises: &[f64]) -> (crate::CheckStatus, String, String) {
+        let r = rec(led(&flashes(rises)), 9000);
+        let v = crate::evaluate(f, &r).remove(0);
+        assert_eq!(v.observed, words(f, &r).1);
+        (v.status, v.observed_raw, v.observed)
+    }
+
+    #[test]
+    fn a_period_is_from_one_flash_to_the_next() {
+        use crate::CheckStatus::{Fail, Pass};
+        let f = file("", FLASH_EVERY);
+        assert_eq!(
+            expected(&f, &f.checks[0]),
+            "a new flash starts every 0.6 to 1.6 s, from 1 to 7 s after reset"
+        );
+        assert_eq!(
+            crate::eval::expected(&f.checks[0]),
+            "every period from rise to rise 600 to 1600 ms, at least 2 periods between 1000 and 7000 ms"
+        );
+        let status = |rises: &[f64]| period(&f, rises).0;
+        // At the bounds, both ends included, a rise on the window's start.
+        assert_eq!(status(&every_ms(1000.0, 8000.0, 600.0)), Pass);
+        assert_eq!(status(&every_ms(1000.0, 8000.0, 1600.0)), Pass);
+        // The 1600 ms phase that leaves the fewest whole periods inside.
+        assert_eq!(status(&every_ms(2599.0, 8000.0, 1600.0)), Pass);
+        // Just inside and just outside.
+        assert_eq!(status(&every_ms(1100.0, 8000.0, 601.0)), Pass);
+        assert_eq!(status(&every_ms(1100.0, 8000.0, 1599.0)), Pass);
+        assert_eq!(
+            period(&f, &every_ms(1100.0, 8000.0, 599.0)),
+            (
+                Fail,
+                "a 599 ms period from the rise at 1100 ms".into(),
+                "LD2 started a new flash every 0.599 s".into()
+            )
+        );
+        assert_eq!(
+            period(&f, &every_ms(1100.0, 8000.0, 1601.0)),
+            (
+                Fail,
+                "a 1601 ms period from the rise at 1100 ms".into(),
+                "LD2 started a new flash every 1.601 s".into()
+            )
+        );
+        // The two cycles a rate over 6 s gets wrong.
+        assert_eq!(
+            period(&f, &every_ms(300.0, 8000.0, 610.0)),
+            (
+                Pass,
+                "8 periods, 610 ms".into(),
+                "LD2 started a new flash every 0.61 s".into()
+            )
+        );
+        assert_eq!(
+            period(&f, &every_ms(300.0, 8000.0, 1680.0)),
+            (
+                Fail,
+                "a 1680 ms period from the rise at 1980 ms".into(),
+                "LD2 started a new flash every 1.68 s".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_period_check_says_what_kept_the_flashes_apart() {
+        use crate::CheckStatus::{Fail, Pass};
+        let f = file("", FLASH_EVERY);
+        // Jitter inside the bounds passes and reads as a spread.
+        let jitter: Vec<f64> = (0..8)
+            .map(|i| 1050.0 + i as f64 * 1000.0 + if i % 2 == 0 { 0.0 } else { 50.0 })
+            .collect();
+        assert_eq!(
+            period(&f, &jitter),
+            (
+                Pass,
+                "5 periods, 950 to 1050 ms".into(),
+                "LD2 started a new flash every 0.95 to 1.05 s".into()
+            )
+        );
+        // One late flash in a jittery run is named.
+        assert_eq!(
+            period(&f, &[1100.0, 2100.0, 3050.0, 4750.0, 5700.0, 6650.0]),
+            (
+                Fail,
+                "a 1700 ms period from the rise at 3050 ms".into(),
+                "LD2 started a new flash every 0.95 to 1.7 s; the one at 4.75 s came 1.7 s after the one before"
+                    .into()
+            )
+        );
+        // No edges, and a single one either way.
+        assert_eq!(
+            period(&f, &[]),
+            (
+                Fail,
+                "no level changes".into(),
+                "LD2 never changed: it stayed off".into()
+            )
+        );
+        let r = rec(led(&[2300.0]), 9000);
+        let v = crate::evaluate(&f, &r).remove(0);
+        assert_eq!(
+            (v.status, v.observed_raw.as_str(), v.observed.as_str()),
+            (
+                Fail,
+                "1 rise, at 2300 ms",
+                "only one flash started in that time, at 2.3 s"
+            )
+        );
+        let r = rec(led(&[500.0, 2300.0]), 9000);
+        let v = crate::evaluate(&f, &r).remove(0);
+        assert_eq!(
+            (v.status, v.observed_raw.as_str(), v.observed.as_str()),
+            (
+                Fail,
+                "no rise",
+                "LD2 never turned on in that time: it turned off at 2.3 s"
+            )
+        );
+        // A period that straddles an end is not judged, but a stretch
+        // without a flash longer than max is.
+        assert_eq!(
+            status_of(
+                &f,
+                &[1700.0, 2700.0, 3700.0, 4700.0, 5700.0, 6700.0, 9500.0]
+            ),
+            Pass
+        );
+        assert_eq!(
+            status_of(&f, &[0.0, 1500.0, 2500.0, 3500.0, 4500.0, 5500.0, 6500.0]),
+            Pass
+        );
+        assert_eq!(
+            period(&f, &[1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 7200.0]),
+            (
+                Fail,
+                "no rise from 5000 to 7000 ms".into(),
+                "LD2 started a new flash every 1 s until 5 s, then none for 2 s".into()
+            )
+        );
+        assert_eq!(
+            period(&f, &[2700.0, 3700.0, 4700.0, 5700.0, 6700.0]),
+            (
+                Fail,
+                "no rise from 1000 to 2700 ms".into(),
+                "LD2 started no flash until 2.7 s, 1.7 s into that time".into()
+            )
+        );
+        // Every stretch at max, yet fewer periods than the window holds.
+        let few = file(
+            "",
+            "  - id: p\n    pin: user_led\n    period_ms: { max: 1600 }\n    window_ms: [0, 6400]\n",
+        );
+        assert_eq!(
+            expected(&few, &few.checks[0]),
+            "a new flash starts within 1.6 s of the one before, in the first 6.4 s"
+        );
+        assert_eq!(
+            period(&few, &[1600.0, 3200.0, 4800.0]),
+            (
+                Fail,
+                "2 periods, at least 3 wanted".into(),
+                "only 3 flashes started in that time, every 1.6 s".into()
+            )
+        );
+    }
+
+    fn status_of(f: &CheckFile, rises: &[f64]) -> crate::CheckStatus {
+        period(f, rises).0
     }
 
     #[test]
