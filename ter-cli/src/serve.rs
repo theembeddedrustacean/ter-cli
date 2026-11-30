@@ -23,7 +23,11 @@
 //! then names a live run ([`crate::live`]) instead of carrying a posted
 //! one, and the page follows it on `/live/<id>/events`. A failed build,
 //! or a run sim86 did not start, answers as any `/run` does. There is one
-//! live run at a time: any new `/run` stops the one before.
+//! live run at a time: any new `/run` stops the one before. A live run
+//! that names no mode is a simulation whenever the exercise's `modes`
+//! allow one, on sim86 when the folder has its board, whatever the
+//! folder's `mode` and `venue` say (a folder fetched by an older ter may
+//! say "hardware").
 //!
 //! A page Run that would replace code edited in the folder since ter last
 //! wrote it backs that code up first, in `.ter/backup/<UTC stamp>/`, and
@@ -308,8 +312,14 @@ async fn handle(
     let backup = backup_page_run(&dir, &request)?;
     let not_written = write_files(&dir, &request)?;
     pagesync::wrote(&dir)?;
-    let venue = request.venue.clone();
-    let mode = mode_for(&dir, request.mode.as_deref());
+    let (mode, venue) = if request.live.is_some() {
+        live_mode(&dir, request.mode.as_deref(), request.venue.as_deref())
+    } else {
+        (
+            mode_for(&dir, request.mode.as_deref()),
+            request.venue.clone(),
+        )
+    };
     let limit = limit(&dir, mode, venue.as_deref());
     let on = match (&venue, &request.bench) {
         (Some(v), Some(b)) => format!(", {v} {b}"),
@@ -527,6 +537,33 @@ fn mode_for(dir: &Path, asked: Option<&str>) -> &'static str {
             _ => "simulation",
         },
     }
+}
+
+/// The mode and venue of a run the page asks for live. The page runs
+/// live on sim86 only, so a request that names no mode is a simulation
+/// whenever the exercise's `modes` include one, whatever the folder's
+/// `mode` and `venue` say, and on sim86 when the folder has a sim86
+/// board (else on the simulator it has, which [`run::only_sim86`]
+/// refuses). With no simulation among the modes it is what [`mode_for`]
+/// gives, refused the same way. A venue the page names is kept.
+fn live_mode(
+    dir: &Path,
+    asked: Option<&str>,
+    venue: Option<&str>,
+) -> (&'static str, Option<String>) {
+    let simulation =
+        TerToml::load(dir).is_ok_and(|ter| ter.modes.iter().any(|m| m == "simulation"));
+    let mode = match asked {
+        None if simulation => "simulation",
+        _ => mode_for(dir, asked),
+    };
+    let venue = match venue {
+        Some(v) => Some(v.to_string()),
+        None if mode == "simulation" && crate::sim86::has_board(dir) => Some("sim86".to_string()),
+        None if mode == "simulation" => Some(crate::sim::default_venue(dir).to_string()),
+        None => None,
+    };
+    (mode, venue)
 }
 
 /// The most a run may take: the build, then the venue's own budget for

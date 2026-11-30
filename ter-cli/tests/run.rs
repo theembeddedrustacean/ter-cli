@@ -3361,6 +3361,68 @@ async fn serve_shows_a_sim86_run_live_and_stops_it_when_told() {
     assert!(!v.to_string().contains(SIM86_KEY));
 }
 
+/// The lesson page asks for a live run naming no mode and no venue, as it
+/// does. A folder fetched by an older ter may say `mode = "hardware"` and
+/// `venue = "local"`: the run is a simulation on sim86 all the same,
+/// since the exercise's modes allow a simulation.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_live_run_is_on_sim86_when_the_exercise_allows_a_simulation_whatever_the_folder_says()
+ {
+    // As fetched (a Wokwi circuit beside the sim86 board), and with an
+    // old folder's hardware venue too.
+    for venue in ["", "venue = \"local\"\n"] {
+        let server = site("0.1.0", run_answer()).await;
+        let m = live_machine(GOOD, &live_blinky());
+        let toml = m.exercise().join("ter.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        assert!(text.contains("mode = \"hardware\"\n"), "{text}");
+        std::fs::write(&toml, format!("{venue}{text}")).unwrap();
+        let served = m.serve(&server.uri());
+
+        let (status, _, v) = served
+            .run(json!({"exercise_id": EXERCISE, "live": {"limit_s": 60}}))
+            .await;
+
+        assert_eq!(status, 200, "{venue}{v}");
+        assert_eq!(v["sim86_run"], "sim86-run-1", "{v}");
+        let id = v["live"].as_str().unwrap().to_string();
+        let mut events = LiveStream::open(&served, &id).await;
+        let (checks, _) = events.until("checks").await;
+        assert_eq!(checks["check_status"], "passed", "{checks}");
+        let run = &posted(&server, "run").await[0]["payload"];
+        assert_eq!(
+            (&run["mode"], &run["venue"]),
+            (&json!("simulation"), &json!("sim86"))
+        );
+        served.live_post(&id, "stop", json!({})).await;
+        events.until("ended").await;
+    }
+}
+
+/// An exercise that runs on a board only is still refused a live run from
+/// the page, before the build, in the same words as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_live_run_of_a_hardware_only_exercise_is_refused() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["hardware"]);
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served
+        .run(json!({"exercise_id": EXERCISE, "live": {"limit_s": 60}}))
+        .await;
+
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["code"], "bad_request", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "A live run is a simulation on sim86 for now, and this run would go to local (hardware). In a terminal: `ter run --sim sim86 --live`.",
+        "{v}"
+    );
+    assert!(posted(&server, "run").await.is_empty());
+}
+
 /// ter holds the limit: the run ends when its time is up, a minute at a
 /// time more when the page extends it, and never past ten minutes.
 #[cfg(unix)]
