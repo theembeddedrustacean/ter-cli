@@ -34,7 +34,15 @@
 //! `message` when it could not be done: the helper sends it to the board
 //! paused there, as sim86 runs a little ahead of the time it says, and a
 //! press asked for soon after another is sent as much later on the board,
-//! so a tap keeps its length.
+//! so a tap keeps its length. What the page set or sent before a reset
+//! and was not done by then is refused (`restarting`).
+//!
+//! While the board starts again (from `restarting` to `reset` on the
+//! stream) the limit waits and then moves on by as long, and the page's
+//! pause, resume, reset, input and action are refused with `restarting`
+//! (409), to be sent again once the board is back. Whatever the helper
+//! could not do as the run ends is answered `ended` (409), and the
+//! stream's `ended` says why it ended.
 //!
 //! check.yaml's own presses, releases and sets are sim86's to do, planned
 //! before the board starts; the page is told of each as of its own, an
@@ -153,6 +161,9 @@ struct State {
     paused_ms: u64,
     /// The parts the page can change, each input at its value now.
     controls: Vec<Value>,
+    /// Since when the board is being started again: the limit waits for
+    /// it, and moves on by as long once it has.
+    restarting: Option<Instant>,
 }
 
 impl State {
@@ -167,7 +178,16 @@ impl State {
             done: None,
             paused: None,
             paused_ms: 0,
+            restarting: None,
         }
+    }
+
+    /// Whether the board is being started again, for as long as starting
+    /// may take: a helper that never says it has does not hold the limit
+    /// off for good.
+    fn restarting(&self) -> bool {
+        self.restarting
+            .is_some_and(|since| since.elapsed() < patience("TER_LIVE_START_SECS", START_BUDGET))
     }
 
     /// How long the board has been paused, in all, in ms.
@@ -395,6 +415,12 @@ impl Live {
         let over = || CliError::new("ended", "This live run is over.");
         if self.ended() {
             return Err(over());
+        }
+        if self.state().restarting() {
+            return Err(CliError::new(
+                "restarting",
+                "The board is restarting; send it again once it has.",
+            ));
         }
         if let Some(why) = refused(&self.state().controls, &control) {
             return Err(CliError::new("bad_request", why));
@@ -801,7 +827,7 @@ impl Drive {
                                 Some(LiveLine::Ended { reason }) => sim_reason = Some(reason),
                                 Some(LiveLine::Done(done)) => failure = done.err(),
                                 Some(LiveLine::Reply { id, answer }) => {
-                                    if self.answered(id, answer, pause_cap) {
+                                    if self.answered(id, answer, pause_cap, asked.is_some()) {
                                         // A new board from its time 0: what
                                         // the old one did is not its own.
                                         program = ProgramLines::new(&self.venue.plan);
@@ -855,6 +881,16 @@ impl Drive {
                                             "part": part, "action": action})));
                                         None
                                     }
+                                    LiveControl::Reset => {
+                                        let mut state = self.live.state();
+                                        // The time paused so far counts as
+                                        // paused; the restart is its own.
+                                        state.unpause();
+                                        state.restarting = Some(Instant::now());
+                                        drop(state);
+                                        self.live.send("restarting", json!({}));
+                                        Some(reply)
+                                    }
                                     _ => Some(reply),
                                 };
                                 self.asked.insert(next_id, (control, reply));
@@ -876,14 +912,17 @@ impl Drive {
                     Some(_) => None,
                     None => {
                         let state = self.live.state();
-                        let paused_out = state.paused.is_some()
+                        let restarting = state.restarting();
+                        let paused_out = !restarting
+                            && state.paused.is_some()
                             && state.paused_for() >= u64::try_from(pause_cap.as_millis()).unwrap_or(u64::MAX);
-                        if paused_out || (state.paused.is_none() && unix_ms() >= state.ends_at) {
+                        if paused_out || (!restarting && state.paused.is_none() && unix_ms() >= state.ends_at) {
                             Some("limit")
                         } else if state.listeners == 0 && state.alone_since.elapsed() >= unwatched() {
                             Some("page-gone")
                         } else {
                             if state.paused.is_none()
+                                && !restarting
                                 && let Some(data) = self.board.due(Instant::now())
                             {
                                 self.live.send("time", data);
@@ -956,11 +995,43 @@ impl Drive {
     /// What the helper answered to what it was asked under `id`: the board
     /// paused, resumed or reset, an input set or an event sent, said on the
     /// stream, and the answer to the page if it waits for one. True when
-    /// the board is a new one from its time 0.
-    fn answered(&mut self, id: u64, answer: Result<Value, String>, pause_cap: Duration) -> bool {
+    /// the board is a new one from its time 0. `ending` when the run is
+    /// being stopped, so what sim86 no longer does is not its failure.
+    fn answered(
+        &mut self,
+        id: u64,
+        answer: Result<Value, String>,
+        pause_cap: Duration,
+        ending: bool,
+    ) -> bool {
         let Some((control, reply)) = self.asked.remove(&id) else {
             return false;
         };
+        if matches!(control, LiveControl::Reset) {
+            let mut state = self.live.state();
+            if let Some(since) = state.restarting.take() {
+                let took = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                state.ends_at = state.ends_at.saturating_add(took);
+            }
+            drop(state);
+            // What was asked of the old board and not done on it is not
+            // done on the new one.
+            let before: Vec<u64> = self.asked.range(..id).map(|(k, _)| *k).collect();
+            for old in before {
+                if let Some((_, reply)) = self.asked.remove(&old) {
+                    let message = "the board restarted before it was done";
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(CliError::new("restarting", message)));
+                        }
+                        None => self.live.send(
+                            "refused",
+                            json!({"id": old, "code": "restarting", "message": message}),
+                        ),
+                    }
+                }
+            }
+        }
         let mut reset = false;
         let answer = match answer {
             Ok(line) => {
@@ -1025,6 +1096,10 @@ impl Drive {
                         Ok(answer)
                     }
                 }
+            }
+            // The run is ending: the page is told so by `ended`.
+            Err(_) if ending || self.stdin.is_none() => {
+                Err(CliError::new("ended", "This live run is ending."))
             }
             Err(message) => Err(CliError::new(
                 "venue_unavailable",

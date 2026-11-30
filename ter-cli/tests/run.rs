@@ -5166,14 +5166,23 @@ async fn a_reset_live_run_starts_a_new_sim86_run_from_zero_and_is_judged_again()
     events.until("pin").await;
 
     // Before the window has run: nothing is posted for the first board.
+    // The end moves on by as long as the board took to start again.
     let (status, reset) = served.live_post(&id, "reset", json!({})).await;
     assert_eq!(status, 200, "{reset}");
     assert_eq!(
-        reset,
-        json!({"ok": true, "run": "fake-run-2", "ends_at": ends_at})
+        (&reset["ok"], &reset["run"]),
+        (&json!(true), &json!("fake-run-2")),
+        "{reset}"
     );
+    let moved = reset["ends_at"].as_u64().unwrap();
+    assert!(moved >= ends_at && moved < ends_at + 5_000, "{reset}");
     let (event, before) = events.until("reset").await;
-    assert_eq!(event, json!({"run": "fake-run-2", "ends_at": ends_at}));
+    assert_eq!(event, json!({"run": "fake-run-2", "ends_at": moved}));
+    assert_eq!(
+        before.last().map(String::as_str),
+        Some("restarting"),
+        "{before:?}"
+    );
     assert!(!before.contains(&"checks".to_string()), "{before:?}");
     assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
     let (pin, _) = events.until("pin").await;
@@ -5191,7 +5200,7 @@ async fn a_reset_live_run_starts_a_new_sim86_run_from_zero_and_is_judged_again()
     assert_eq!(status, 200, "{reset}");
     assert_eq!(reset["run"], "fake-run-3", "{reset}");
     assert!(
-        reset["ends_at"].as_u64().unwrap() >= ends_at + 1_000,
+        reset["ends_at"].as_u64().unwrap() >= moved + 1_000,
         "{reset}"
     );
     events.until("reset").await;
@@ -5399,9 +5408,42 @@ async fn the_page_sets_a_parts_input_and_sends_it_events_as_the_catalog_says() {
     assert_eq!((name.as_str(), &now["parts"][2]), ("controls", &ldr(500)));
     drop(late);
 
-    // A reset starts the LDR again at 250, on the new board at 0.
-    let (status, reset) = served.live_post(&id, "reset", json!({})).await;
+    // A reset starts the LDR again at 250, on the new board at 0. While
+    // the board starts again, what the page asks of it is refused, to be
+    // sent again once it is back.
+    std::fs::write(m.sim86_bin().join("slow-start"), "2").unwrap();
+    let pressed_meanwhile = async {
+        events.until("restarting").await;
+        let mut said = Vec::new();
+        for (what, body) in [
+            ("action", json!({"part": "btn1", "action": "pressed"})),
+            ("input", json!({"part": "ldr1", "name": "lux", "value": 9})),
+            ("pause", json!({})),
+            ("reset", json!({})),
+        ] {
+            said.push(served.live_post(&id, what, body).await);
+        }
+        said
+    };
+    let ((status, reset), said) =
+        tokio::join!(served.live_post(&id, "reset", json!({})), pressed_meanwhile);
+    std::fs::remove_file(m.sim86_bin().join("slow-start")).unwrap();
     assert_eq!(status, 200, "{reset}");
+    for (status, v) in said {
+        assert_eq!(
+            (
+                status,
+                v["error"]["code"].as_str(),
+                v["error"]["message"].as_str()
+            ),
+            (
+                409,
+                Some("restarting"),
+                Some("The board is restarting; send it again once it has.")
+            ),
+            "{v}"
+        );
+    }
     events.until("reset").await;
     let (name, again) = events.next().await.unwrap();
     assert_eq!((name.as_str(), &again), ("controls", &parts));
@@ -5571,6 +5613,44 @@ async fn a_page_press_is_answered_at_once_and_a_tap_keeps_its_length() {
     served.live_post(&id, "stop", json!({})).await;
     events.until("ended").await;
     assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
+/// A reset near the limit: the limit waits while the board starts again
+/// and moves on by as long, so the new board is not ended as it starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_limit_waits_while_the_board_restarts() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(3)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let ends_at = v["ends_at"].as_u64().unwrap();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+
+    // Past the limit before the new board is up.
+    std::fs::write(m.sim86_bin().join("slow-start"), "4").unwrap();
+    let asked = std::time::SystemTime::now();
+    let (status, reset) = served.live_post(&id, "reset", json!({})).await;
+    assert_eq!(status, 200, "{reset}");
+    let took = asked.elapsed().unwrap().as_millis() as u64;
+    assert!(took >= 4_000, "{took}");
+    let moved = reset["ends_at"].as_u64().unwrap();
+    assert!(moved >= ends_at + 3_500, "{reset}");
+    let (_, before) = events.until("reset").await;
+    assert!(!before.contains(&"ended".to_string()), "{before:?}");
+
+    let (ended, _) = events.until("ended").await;
+    assert_eq!(ended["reason"], "limit", "{ended}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(now + 500 >= moved, "ended {now}, limit {moved}");
+    assert!(sim86_says(&m, "stopped", "fake-run-2", 10).await);
 }
 
 /// A recorded run sets the parts' starting inputs too, and a board whose
