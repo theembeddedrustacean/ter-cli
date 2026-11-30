@@ -17,12 +17,16 @@ way: ter reads the object, never the exit code or any text.
 `live` prints one JSON object a line before that one, each with an "ev":
 "started" (the run exists, paused at 0, and now runs; with the programmed
 part's chip signal names when sim86's catalog gives them, and the
-"controls" of every part with inputs or events), "pin" and
+"controls" of every part with inputs or events; its "onboard" LEDs and
+buttons, from the catalog's description of the programmed part, and the
+"analog" nets), "pin" and
 "serial" as they happen (pins of the request's "watch" and "show" nets;
 on an analog net each "pin" also carries its "volts", said when they
 change and at most once per 50 ms of simulated time),
 "time" with the board's simulated time ("t_ns") after each look at
-the board that finds it further on (ten times a second or so),
+the board that finds it further on (ten times a second or so), "data"
+with what a part of the request's "data_parts" shows ("part", "t_ms",
+"state", the whole of it) each time sim86 says it changed,
 "recording" once the check's time is up (its window in full, in the shape
 `run` answers with; a run that ends sooner has none) and "ended". It runs with no simulated-time limit and stops the run when it
 reads the line `stop` on standard input, or when standard input closes, so
@@ -78,7 +82,7 @@ import threading
 import time
 import warnings
 
-HELPER = 17
+HELPER = 18
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -642,6 +646,67 @@ def start_inputs(run, starts, inputs):
     for part, values in starts.items():
         for name, value in values.items():
             set_input(run, inputs, part, name, value)
+
+
+def onboard(entry):
+    """The LEDs and buttons on the programmed part's own board, from its
+    catalog description ("the user LED LD2 is PA5, the user button B1 is
+    PC13 (low when pressed)"): the catalog names them nowhere else."""
+    found = []
+    pattern = r"\b(LED|button)\s+([A-Za-z][A-Za-z0-9_]*)\s+is\s+(P[A-Z]\d{1,2})\b(\s*\(low when pressed\))?"
+    for kind, name, pin, low in re.findall(pattern, (entry or {}).get("description") or ""):
+        item = {"kind": kind.lower(), "name": name, "pin": pin}
+        if low:
+            item["active_low"] = True
+        found.append(item)
+    return found
+
+
+class Shows:
+    """What the request's "data_parts" show while the board runs: each
+    part's state as sim86 sends it (a frame of changes, every 35 ms or so
+    while it changes), said whole each time it is new. Only the followed
+    run's: none of a run replaced."""
+
+    def __init__(self, parts):
+        self.parts = set(parts)
+        self.lock = threading.Lock()
+        self.run = None
+        self.state = {}
+
+    def follow(self, run):
+        with self.lock:
+            self.run, self.state = run, {}
+        for part in sorted(self.parts):
+            try:
+                run._send({"type": "subscribe", "component": part})
+            except Exception:  # noqa: BLE001 - what a part shows is a nicety
+                pass
+
+    def heard(self, run, frame):
+        if frame.get("type") != "data" or str(frame.get("ch", "")) not in self.parts:
+            return
+        part = str(frame["ch"])
+        with self.lock:
+            if run is not self.run:
+                return
+            for sample in frame.get("samples") or []:
+                try:
+                    t, value = float(sample[0]), sample[1]
+                except (TypeError, ValueError, IndexError):
+                    continue
+                state = dict(self.state.get(part, {}))
+                if isinstance(value, dict):
+                    state.update(value)
+                else:
+                    state = {"value": value}
+                if state != self.state.get(part):
+                    self.state[part] = state
+                    say({"ev": "data", "part": part, "t_ms": t, "state": state})
+
+    def leave(self):
+        with self.lock:
+            self.run = None
 
 
 def part_controls(board, client, starts):
@@ -1408,6 +1473,12 @@ def live(request):
     names = signals(request, client) if shown else {}
     controls = part_controls(board, client, starts)
     try:
+        mcu = next(iter(request.get("firmware") or {}))
+        lit = onboard(catalog(client, next(p.type for p in board.parts if p.id == mcu)))
+    except Exception:  # noqa: BLE001 - the board's own LEDs are a nicety
+        lit = []
+    shows = Shows(request.get("data_parts") or [])
+    try:
         analog = analog_nets(board, client, watch + shown)
     except Exception:  # noqa: BLE001 - volts are a nicety
         analog = set()
@@ -1427,8 +1498,13 @@ def live(request):
                 paused=True,
             )
         told.attach(new)
-        # sim86 says there when it does a press's plan.
-        new._frame_listener = lambda frame: told.worker.heard(new, frame)
+        # sim86 says there when it does a press's plan, and what a part
+        # shows.
+        def heard(frame):
+            told.worker.heard(new, frame)
+            shows.heard(new, frame)
+
+        new._frame_listener = heard
         try:
             halt = new.status()
             if not halt.paused or halt.time_ns != 0:
@@ -1453,8 +1529,10 @@ def live(request):
     lines = Lines()
     try:
         observed = watch + shown
-        say({"ev": "started", "run": run.id, "signals": names, "controls": controls})
+        say({"ev": "started", "run": run.id, "signals": names, "controls": controls,
+             "onboard": lit, "analog": sorted(analog)})
         lines.follow(run)
+        shows.follow(run)
         run.resume()
 
         def fresh():
@@ -1486,6 +1564,7 @@ def live(request):
                     pass
                 # The old run's last lines come before the reset is said.
                 lines.leave()
+                shows.leave()
                 try:
                     run, shown = begin(shown)
                 except Exception as e:  # noqa: BLE001 - said, then the end of the run
@@ -1498,6 +1577,7 @@ def live(request):
                 observed = watch + shown
                 say({"ev": "reset", "id": reset, "run": run.id})
                 lines.follow(run)
+                shows.follow(run)
                 run.resume()
                 tails, volts, readers = fresh()
                 # The old run's looks still out are left to it.
@@ -1578,11 +1658,13 @@ def live(request):
         else:
             reason = str(ended)
         lines.leave()
+        shows.leave()
         say({"ev": "ended", "reason": reason})
         return {"run": run.id}
     finally:
         # Nothing of the run is said after its end, or after the answer.
         lines.leave()
+        shows.leave()
         try:
             run.stop()
         except Exception:

@@ -5234,7 +5234,15 @@ async fn a_live_run_tells_the_page_the_boards_time_four_times_a_second() {
 
     let (status, paused) = served.live_post(&id, "pause", json!({})).await;
     assert_eq!(status, 200, "{paused}");
-    let (time, _) = events.until("time").await;
+    // A look that left before the pause can still be on its way to the
+    // page when the pause is answered: it is earlier.
+    let mut time;
+    loop {
+        (time, _) = events.until("time").await;
+        if time["t_ms"].as_f64() >= paused["t_ms"].as_f64() {
+            break;
+        }
+    }
     assert_eq!(
         time,
         json!({"t_ms": paused["t_ms"]}),

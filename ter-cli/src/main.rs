@@ -15,6 +15,7 @@ mod install;
 mod live;
 mod llm;
 mod login;
+mod model;
 mod new;
 mod output;
 mod pagesync;

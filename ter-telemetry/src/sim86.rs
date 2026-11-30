@@ -45,7 +45,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 17;
+pub const HELPER_VERSION: u64 = 18;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -901,11 +901,16 @@ pub enum LiveLine {
     /// programmed part's pins and the chip signal each is (`D12` is
     /// `PA6`), from sim86's catalog, when it answered. `controls`: each
     /// part with inputs or events, as the page is sent it
-    /// (`{id, label, type, controls}`).
+    /// (`{id, label, type, controls}`). `onboard`: the LEDs and buttons
+    /// on the programmed part's own board (`{kind, name, pin}`, a button
+    /// that reads low when pressed `active_low`), from its catalog
+    /// description. `analog`: the watched and shown nets that carry volts.
     Started {
         run: String,
         signals: BTreeMap<String, String>,
         controls: Vec<Value>,
+        onboard: Vec<Value>,
+        analog: Vec<String>,
     },
     /// A net's level at `t_ns` of simulated time, and on an analog net
     /// its voltage (said when it changes, at most every 50 ms of
@@ -915,6 +920,14 @@ pub enum LiveLine {
         net: String,
         level: u8,
         volts: Option<f64>,
+    },
+    /// What a part the request names in `data_parts` shows (a display's
+    /// pixels, a servo's angle), whole, at `t_ms` of simulated time: said
+    /// each time it changes.
+    Data {
+        part: String,
+        t_ms: f64,
+        state: Value,
     },
     /// A line a part printed, at `t_ms` of simulated time.
     Serial {
@@ -972,6 +985,31 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            onboard: v
+                .get("onboard")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|i| i["name"].is_string() && i["pin"].is_string())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            analog: v
+                .get("analog")
+                .and_then(Value::as_array)
+                .map(|nets| {
+                    nets.iter()
+                        .filter_map(|n| n.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        Some("data") => Some(LiveLine::Data {
+            part: text("part")?,
+            t_ms: v.get("t_ms")?.as_f64()?,
+            state: v.get("state").cloned().unwrap_or(Value::Null),
         }),
         Some("pin") => Some(LiveLine::Pin {
             t_ns: v.get("t_ns")?.as_u64()?,
@@ -2108,7 +2146,9 @@ mod tests {
             Some(LiveLine::Started {
                 run: "r1".into(),
                 signals: BTreeMap::new(),
-                controls: Vec::new()
+                controls: Vec::new(),
+                onboard: Vec::new(),
+                analog: Vec::new()
             })
         );
         let ldr = json!({"id": "ldr1", "label": "Photoresistor (LDR)", "type": "Ldr", "controls": [
@@ -2120,7 +2160,9 @@ mod tests {
             Some(LiveLine::Started {
                 run: "r1".into(),
                 signals: BTreeMap::new(),
-                controls: vec![ldr.clone()]
+                controls: vec![ldr.clone()],
+                onboard: Vec::new(),
+                analog: Vec::new()
             })
         );
         assert_eq!(
@@ -2128,7 +2170,32 @@ mod tests {
             Some(LiveLine::Started {
                 run: "r1".into(),
                 signals: BTreeMap::from([("D12".into(), "PA6".into())]),
-                controls: Vec::new()
+                controls: Vec::new(),
+                onboard: Vec::new(),
+                analog: Vec::new()
+            })
+        );
+        let led = json!({"kind": "led", "name": "LD2", "pin": "PA5"});
+        assert_eq!(
+            live_line(
+                &json!({"ev": "started", "run": "r1", "onboard": [led, {"kind": "led"}],
+                        "analog": ["mcu.A0", 3]})
+                .to_string()
+            ),
+            Some(LiveLine::Started {
+                run: "r1".into(),
+                signals: BTreeMap::new(),
+                controls: Vec::new(),
+                onboard: vec![led.clone()],
+                analog: vec!["mcu.A0".into()]
+            })
+        );
+        assert_eq!(
+            live_line(r#"{"ev": "data", "part": "sv1", "t_ms": 120.5, "state": {"angle": 90}}"#),
+            Some(LiveLine::Data {
+                part: "sv1".into(),
+                t_ms: 120.5,
+                state: json!({"angle": 90})
             })
         );
         assert_eq!(

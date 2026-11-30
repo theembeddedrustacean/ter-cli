@@ -74,11 +74,12 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use ter_remote::serve::{LIVE_CAP_S, LiveControl, LiveEvent, LiveEvents};
+use ter_remote::serve::{LIVE_CAP_S, LiveCommand, LiveControl, LiveEvent, LiveEvents, ModelEvents};
 use ter_telemetry::event::Stimulus;
 use ter_telemetry::sim86::{
     self, Answer, ERROR_LOG, FIRMWARE, Failure, FailureKind, LiveLine, OUTPUT_LOG, PINS_FILE, Plan,
@@ -89,6 +90,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::model::{self, Model};
 use crate::output::CliError;
 use crate::run::{self, Built, Done, LiveParts, RunArgs};
 
@@ -167,6 +169,8 @@ struct State {
     /// Since when the board is being started again: the limit waits for
     /// it, and moves on by as long once it has.
     restarting: Option<Instant>,
+    /// When the run ended.
+    ended_at: Option<Instant>,
 }
 
 impl State {
@@ -182,6 +186,7 @@ impl State {
             paused: None,
             paused_ms: 0,
             restarting: None,
+            ended_at: None,
         }
     }
 
@@ -270,7 +275,14 @@ impl BoardTime {
 
 /// What the page asked of the board, and where its answer goes.
 type Reply = oneshot::Sender<Result<Value, CliError>>;
-type Asked = (LiveControl, Reply);
+/// What the page asked of the board, where its answer goes, and the
+/// model command it was asked as, if any.
+type Asked = (LiveControl, Reply, Option<String>);
+
+/// How long a run's model can still be read once the run is over.
+const MODEL_KEPT: Duration = Duration::from_secs(600);
+/// How often the model's shown clock moves on.
+const MODEL_EVERY: Duration = Duration::from_millis(33);
 
 /// A run that is going on, or has been.
 pub struct Live {
@@ -283,6 +295,14 @@ pub struct Live {
     stop: mpsc::UnboundedSender<&'static str>,
     control: mpsc::UnboundedSender<Asked>,
     over: watch::Receiver<bool>,
+    /// The run's model, which `/live/<id>/model` sends.
+    model: Arc<Mutex<Model>>,
+    /// The wall clock the model keeps time by.
+    began: Instant,
+    /// The exercise, as the page asked for it.
+    exercise: OnceLock<String>,
+    /// How many commands ter made an id for.
+    commands: AtomicU64,
 }
 
 impl Live {
@@ -405,6 +425,8 @@ impl Live {
         }
         state.ends_at = ends_at;
         self.send("limit", json!({"ends_at": ends_at}));
+        drop(state);
+        self.model().limit(ends_at);
         Ok(ends_at)
     }
 
@@ -415,6 +437,15 @@ impl Live {
 
     /// Do `control` to the board; the answer once sim86 has done it.
     pub async fn control(&self, control: LiveControl) -> Result<Value, CliError> {
+        self.control_as(control, None).await
+    }
+
+    /// Do `control` to the board as the model's command `cmd`, if any.
+    async fn control_as(
+        &self,
+        control: LiveControl,
+        cmd: Option<String>,
+    ) -> Result<Value, CliError> {
         let over = || CliError::new("ended", "This live run is over.");
         if self.ended() {
             return Err(over());
@@ -435,7 +466,7 @@ impl Live {
             _ => patience("TER_LIVE_CONTROL_SECS", CONTROL_PATIENCE),
         };
         let (tx, rx) = oneshot::channel();
-        self.control.send((control, tx)).map_err(|_| over())?;
+        self.control.send((control, tx, cmd)).map_err(|_| over())?;
         match tokio::time::timeout(patience, rx).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(over()),
@@ -450,6 +481,201 @@ impl Live {
     pub async fn over(&self) {
         let mut over = self.over.clone();
         let _ = over.wait_for(|over| *over).await;
+    }
+
+    fn model(&self) -> std::sync::MutexGuard<'_, Model> {
+        self.model.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The wall time the model keeps its clock by, in s.
+    fn now(&self) -> f64 {
+        self.began.elapsed().as_secs_f64()
+    }
+
+    /// The exercise the run is of, as the page asked for it.
+    pub fn set_exercise(&self, exercise: &str) {
+        if self.exercise.set(exercise.to_string()).is_ok() {
+            self.model().set_exercise(exercise);
+        }
+    }
+
+    /// Whether the run's model can still be read: while it runs, and for
+    /// a while once it is over.
+    pub fn readable(&self) -> bool {
+        self.state()
+            .ended_at
+            .is_none_or(|at| at.elapsed() < MODEL_KEPT)
+    }
+
+    /// What `/live/current` says of the run.
+    pub fn current(&self) -> Value {
+        let model = self.model();
+        json!({"live": self.id, "status": model.run.status, "epoch": model.epoch,
+               "ends_at": model.run.ends_at, "exercise": self.exercise.get()})
+    }
+
+    /// The run's model: a snapshot, or the diffs after `last` when they
+    /// are all kept, then each diff as it is made. `None` once the model
+    /// is gone. A page that reads it keeps the run going as one that
+    /// listens to its events does.
+    pub fn model_listen(self: &Arc<Self>, last: Option<u64>) -> Option<ModelEvents> {
+        if !self.readable() {
+            return None;
+        }
+        let (first, mut from) = {
+            let mut model = self.model();
+            (model.since(last), model.subscribe())
+        };
+        let (tx, rx) = mpsc::channel(256);
+        let counted = {
+            let mut state = self.state();
+            if state.ended.is_none() {
+                state.listeners += 1;
+            }
+            state.ended.is_none()
+        };
+        let live = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut sent = 0;
+            for event in first {
+                sent = event.id;
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            loop {
+                let event = tokio::select! {
+                    () = tx.closed() => break,
+                    got = from.recv() => match got {
+                        Ok(event) if event.id > sent => event,
+                        Ok(_) => continue,
+                        // Too slow to keep up: a fresh snapshot.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(live) = live.upgrade() else { break };
+                            let mut model = live.model();
+                            from = model.subscribe();
+                            model.since(None).remove(0)
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+                sent = event.id;
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            if counted && let Some(live) = live.upgrade() {
+                let mut state = live.state();
+                state.listeners -= 1;
+                state.alone_since = Instant::now();
+            }
+        });
+        Some(rx)
+    }
+
+    /// Do what the page commands, on `/live/<id>/command`: answered at
+    /// once, the model then saying what came of it.
+    pub fn command(self: &Arc<Self>, command: LiveCommand) -> Result<Value, CliError> {
+        let id = command
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("t{}", self.commands.fetch_add(1, Ordering::Relaxed) + 1));
+        let restarting = || {
+            CliError::new(
+                "restarting",
+                "The board is restarting; send it again once it has.",
+            )
+        };
+        if self.ended() {
+            return Err(CliError::new("ended", "This live run is over."));
+        }
+        let epoch = self.model().epoch;
+        if command.epoch.is_some_and(|e| e != epoch) {
+            return Err(restarting());
+        }
+        let mut answer = json!({"ok": true, "id": id, "epoch": epoch});
+        match command.op.as_str() {
+            "press" | "release" | "set" => {
+                if self.state().restarting() {
+                    return Err(restarting());
+                }
+                let name = command.input.as_deref().unwrap_or_default();
+                let (input, control, value) = {
+                    let model = self.model();
+                    let manifest = model.manifest();
+                    let Some(input) = manifest.input(name) else {
+                        let ids: Vec<&str> =
+                            manifest.inputs.iter().map(|i| i.id.as_str()).collect();
+                        return Err(CliError::new(
+                            "bad_request",
+                            if ids.is_empty() {
+                                format!("There is no input {name:?}; this board has none.")
+                            } else {
+                                format!("There is no input {name:?}; there are {}.", ids.join(", "))
+                            },
+                        ));
+                    };
+                    let (control, value) = input
+                        .control(&command.op, command.value.as_ref())
+                        .map_err(|why| CliError::new("bad_request", why))?;
+                    (input.id.clone(), control, value)
+                };
+                let control = {
+                    let state = self.state();
+                    let control = named(&state.controls, control);
+                    if let Some(why) = refused(&state.controls, &control) {
+                        return Err(CliError::new("bad_request", why));
+                    }
+                    control
+                };
+                self.model().pending(&input, &id, value);
+                let (tx, rx) = oneshot::channel();
+                if self.control.send((control, tx, Some(id.clone()))).is_err() {
+                    self.model().refused(
+                        Some(&input),
+                        Some(&id),
+                        "ended",
+                        "This live run is over.",
+                    );
+                    return Err(CliError::new("ended", "This live run is over."));
+                }
+                let live = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(Err(e)) = rx.await {
+                        live.model()
+                            .refused(Some(&input), Some(&id), &e.code, &e.message);
+                    }
+                });
+            }
+            "pause" | "resume" | "reset" => {
+                if self.state().restarting() {
+                    return Err(restarting());
+                }
+                let control = match command.op.as_str() {
+                    "pause" => LiveControl::Pause,
+                    "resume" => LiveControl::Resume,
+                    _ => LiveControl::Reset,
+                };
+                let live = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = live.control_as(control, Some(id.clone())).await {
+                        live.model().refused(None, Some(&id), &e.code, &e.message);
+                    }
+                });
+            }
+            "stop" => self.stop("user-stop"),
+            "extend" => {
+                let ends_at = self.extend(command.add_s.unwrap_or(60))?;
+                answer["ends_at"] = json!(ends_at);
+            }
+            other => {
+                return Err(CliError::new(
+                    "bad_request",
+                    format!("There is no command {other:?}."),
+                ));
+            }
+        }
+        Ok(answer)
     }
 
     fn take_done(&self) -> Option<Box<Done>> {
@@ -502,24 +728,31 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     // The board's other wired pins, shown beside the checks' so the page's
     // logic analyzer has every pin the program drives.
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
-    let shown = sim86::wired(&read(&venue.board), &venue.plan);
+    let board_json = read(&venue.board);
+    let shown = sim86::wired(&board_json, &venue.plan);
     let pins_json = Path::new(PINS_FILE)
         .file_name()
         .map(|name| read(&venue.board.with_file_name(name)))
         .unwrap_or_default();
+    // The model also has the data of the parts no line drives (a display,
+    // a servo).
+    let lined: Vec<String> = shown
+        .iter()
+        .cloned()
+        .chain(venue.plan.watch.iter().map(|w| w.net.clone()))
+        .collect();
+    let data_parts = model::data_parts(&board_json, &venue.plan.mcu, &lined);
 
     if let Err(e) = venue.prepare(&elf) {
         return posted(built, run::infra(&e)).await;
     }
     let program = venue.program.clone().unwrap_or(elf);
     let request = sim86::absolute(&recording.join(REQUEST_FILE));
-    let asked = serde_json::to_string_pretty(&venue.live_request(
-        &stimuli,
-        &program,
-        LAST_RESORT_MS,
-        &shown,
-    ))
-    .expect("the request serialises");
+    let mut asked = venue.live_request(&stimuli, &program, LAST_RESORT_MS, &shown);
+    if let Some(fields) = asked.as_object_mut() {
+        fields.insert("data_parts".into(), json!(data_parts));
+    }
+    let asked = serde_json::to_string_pretty(&asked).expect("the request serialises");
     let io = |what: &str, e: std::io::Error| {
         CliError::new(
             "io_error",
@@ -569,7 +802,9 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
                             run,
                             signals,
                             controls,
-                        }) => break Ok((run, signals, controls)),
+                            onboard,
+                            analog,
+                        }) => break Ok((run, signals, controls, onboard, analog)),
                         Some(LiveLine::Done(Err(failure))) => break Err(failure),
                         _ => {}
                     }
@@ -593,7 +828,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             ),
         })
     });
-    let (sim86_run, signals, controls) = match began {
+    let (sim86_run, signals, controls, onboard, analog) = match began {
         Ok(began) => began,
         Err(failure) => {
             // A closed pipe tells the helper to stop: a run it is still
@@ -627,7 +862,25 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         step.data["name"] = json!(input_named(&controls, &text("part"), &text("name")));
     }
 
+    let checked: Vec<String> = venue.plan.watch.iter().map(|w| w.pin.clone()).collect();
+    let manifest = model::manifest(&model::Sources {
+        venue: "sim86",
+        exercise: None,
+        board_json: &board_json,
+        mcu: &venue.plan.mcu,
+        nets: &nets,
+        checked: &checked,
+        pins_json: &pins_json,
+        chip: &chip,
+        labels: &file.labels,
+        controls: &controls,
+        onboard: &onboard,
+        analog: &analog,
+        live_inputs: file.live_inputs.as_deref(),
+    });
+
     let started_at = unix_ms();
+    let ends_at = started_at + limit_s.min(LIVE_CAP_S) * 1_000;
     let (events, _) = broadcast::channel(4096);
     let (stop, stop_rx) = mpsc::unbounded_channel();
     let (control, control_rx) = mpsc::unbounded_channel();
@@ -636,17 +889,18 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         id: new_id(),
         started_at,
         helper: venue.helper.clone(),
-        state: Mutex::new(State::new(
-            sim86_run,
-            started_at + limit_s.min(LIVE_CAP_S) * 1_000,
-            controls.clone(),
-        )),
+        state: Mutex::new(State::new(sim86_run, ends_at, controls.clone())),
         events,
         stop,
         control,
         over,
+        model: Arc::new(Mutex::new(Model::new(manifest, ends_at))),
+        began: Instant::now(),
+        exercise: OnceLock::new(),
+        commands: AtomicU64::new(0),
     });
     let first = live.listen().expect("a run that has just started");
+    tick_model(Arc::downgrade(&live));
     tokio::spawn(
         Drive {
             live: live.clone(),
@@ -668,12 +922,48 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             setup_told: 0,
             started_text,
             nets,
+            tape: tape(&said),
             said,
             board: BoardTime::default(),
         }
+        .planned()
         .run(over_tx),
     );
     Ok(Started::Live(live, first))
+}
+
+/// The file `TER_LIVE_TAPE` names, with what the helper said before the
+/// run started, as come at time 0.
+fn tape(said: &str) -> Option<std::fs::File> {
+    use std::io::Write;
+    let path = std::env::var_os("TER_LIVE_TAPE")?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    for line in said.lines() {
+        let _ = writeln!(file, "{}", json!({"w": 0.0, "line": line}));
+    }
+    Some(file)
+}
+
+/// Move the model's shown clock on, about 30 times a second, until the
+/// run is over and all of it shown.
+fn tick_model(live: Weak<Live>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(MODEL_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(live) = live.upgrade() else { break };
+            if live.ended() {
+                break;
+            }
+            let now = live.now();
+            live.model().tick(now);
+        }
+    });
 }
 
 /// The name `part`'s input `name` has among the controls: `name`, or the
@@ -748,7 +1038,7 @@ struct Drive {
     /// was asked under, and who waits for the answer: nobody for an input
     /// or an event, which the page is answered at once and told of on the
     /// stream once it is done.
-    asked: BTreeMap<u64, (LiveControl, Option<Reply>)>,
+    asked: BTreeMap<u64, (LiveControl, Option<Reply>, Option<String>)>,
     /// check.yaml, and as read.
     text: String,
     file: ter_check::CheckFile,
@@ -763,6 +1053,9 @@ struct Drive {
     /// board's time.
     said: String,
     board: BoardTime,
+    /// Where each line the helper prints is kept with when it came, when
+    /// `TER_LIVE_TAPE` names a file: what the model's replay tests read.
+    tape: Option<std::fs::File>,
 }
 
 /// Ends the run for whoever follows it, whatever happens to the task
@@ -782,8 +1075,10 @@ impl Ending {
         {
             let mut state = self.live.state();
             state.ended = Some(data.clone());
+            state.ended_at = Some(Instant::now());
             self.live.send("ended", data);
         }
+        self.live.model().ended(reason, detail);
         let _ = over.send(true);
     }
 }
@@ -795,6 +1090,33 @@ impl Drop for Ending {
 }
 
 impl Drive {
+    /// Put check.yaml's own presses, releases and sets in the model, at
+    /// the board times sim86 does them: as the board starts, and again
+    /// when it starts again.
+    fn planned(self) -> Self {
+        self.planned_again();
+        self
+    }
+
+    fn planned_again(&self) {
+        let mut model = self.live.model();
+        for step in &self.setup {
+            let text = |k: &str| step.data[k].as_str().unwrap_or_default().to_string();
+            let control = match step.event {
+                "input" => LiveControl::Input {
+                    part: text("part"),
+                    name: text("name"),
+                    value: step.data["value"].clone(),
+                },
+                _ => LiveControl::Action {
+                    part: text("part"),
+                    action: text("action"),
+                },
+            };
+            model.heard_control(&control, step.at_ms as f64, None);
+        }
+    }
+
     async fn run(mut self, over: watch::Sender<bool>) {
         let mut ending = Ending {
             live: self.live.clone(),
@@ -818,9 +1140,15 @@ impl Drive {
             let stop = tokio::select! {
                 line = self.lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
+                    if let Some(tape) = self.tape.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(tape, "{}", json!({"w": self.live.now(), "line": line}));
+                    }
                     match sim86::live_line(&line) {
                         Some(LiveLine::Pin { t_ns, net, level, volts }) => {
                             self.setup_upto(t_ns as f64 / 1e6);
+                            let now = self.live.now();
+                            self.live.model().heard_edge(now, &net, t_ns as f64 / 1e6, level, volts);
                             // A net left out as a pin already shown is not sent.
                             if let Some((name, pin)) = self.nets.get(&net).cloned() {
                                 let mut event = json!({
@@ -838,12 +1166,20 @@ impl Drive {
                         Some(LiveLine::Serial { t_ms, source, line }) => {
                             let plain = ter_telemetry::strip_ansi(&line);
                             if program.take(t_ms, &source, &line) && !plain.is_empty() {
+                                let now = self.live.now();
+                                self.live.model().heard_serial(now, t_ms, &plain);
                                 self.live.send("serial", json!({"t_ms": t_ms, "line": plain}));
                             }
                         }
                         Some(LiveLine::Time { t_ns }) => {
                             self.setup_upto(t_ns as f64 / 1e6);
                             self.board.heard(t_ns as f64 / 1e6);
+                            let now = self.live.now();
+                            self.live.model().heard_time(now, t_ns as f64 / 1e6);
+                        }
+                        Some(LiveLine::Data { part, t_ms, state }) => {
+                            let now = self.live.now();
+                            self.live.model().heard_part(now, &part, t_ms, state);
                         }
                         other => {
                             self.said.push_str(&line);
@@ -892,11 +1228,13 @@ impl Drive {
                 }
                 checks = async { posting.as_mut().expect("posting").await }, if posting.is_some() => {
                     posting = None;
-                    self.live.send("checks", checks.unwrap_or_else(|e| unposted(&e.to_string())));
+                    let checks = checks.unwrap_or_else(|e| unposted(&e.to_string()));
+                    self.live.model().scored(&checks, self.file.timeout_ms as f64);
+                    self.live.send("checks", checks);
                     None
                 }
                 Some(reason) = self.stop_rx.recv() => Some(reason),
-                Some((control, reply)) = self.control_rx.recv() => {
+                Some((control, reply, cmd)) = self.control_rx.recv() => {
                     match (&asked, self.stdin.as_mut()) {
                         (None, Some(stdin)) => {
                             next_id += 1;
@@ -933,12 +1271,13 @@ impl Drive {
                                         state.unpause();
                                         state.restarting = Some(Instant::now());
                                         drop(state);
+                                        self.live.model().restarting();
                                         self.live.send("restarting", json!({}));
                                         Some(reply)
                                     }
                                     _ => Some(reply),
                                 };
-                                self.asked.insert(next_id, (control, reply));
+                                self.asked.insert(next_id, (control, reply, cmd));
                             } else {
                                 let _ = reply.send(Err(CliError::new("ended", "This live run is over.")));
                             }
@@ -994,11 +1333,11 @@ impl Drive {
         // Checks still being posted come before the end; the post has a
         // limit of its own.
         if let Some(posting) = posting.take() {
-            let checks = posting.await;
-            self.live.send(
-                "checks",
-                checks.unwrap_or_else(|e| unposted(&e.to_string())),
-            );
+            let checks = posting.await.unwrap_or_else(|e| unposted(&e.to_string()));
+            self.live
+                .model()
+                .scored(&checks, self.file.timeout_ms as f64);
+            self.live.send("checks", checks);
         }
         // A run that ended before the check's time was up is not an
         // attempt: it is dropped unposted.
@@ -1049,7 +1388,7 @@ impl Drive {
         pause_cap: Duration,
         ending: bool,
     ) -> bool {
-        let Some((control, reply)) = self.asked.remove(&id) else {
+        let Some((control, reply, cmd)) = self.asked.remove(&id) else {
             return false;
         };
         if matches!(control, LiveControl::Reset) {
@@ -1063,8 +1402,13 @@ impl Drive {
             // done on the new one.
             let before: Vec<u64> = self.asked.range(..id).map(|(k, _)| *k).collect();
             for old in before {
-                if let Some((_, reply)) = self.asked.remove(&old) {
+                if let Some((_, reply, old_cmd)) = self.asked.remove(&old) {
                     let message = "the board restarted before it was done";
+                    if let Some(old_cmd) = &old_cmd {
+                        self.live
+                            .model()
+                            .refused(None, Some(old_cmd), "restarting", message);
+                    }
                     match reply {
                         Some(reply) => {
                             let _ = reply.send(Err(CliError::new("restarting", message)));
@@ -1092,6 +1436,9 @@ impl Drive {
                             state.paused = Some((Instant::now(), data.clone()));
                             self.live
                                 .send("time", self.board.sent_at(t_ms, Instant::now()));
+                            self.live
+                                .model()
+                                .paused(t_ms, unix_ms().saturating_add(left));
                             self.live.send("paused", data);
                         }
                         let (_, data) = state.paused.as_ref().expect("paused");
@@ -1102,6 +1449,8 @@ impl Drive {
                     }
                     LiveControl::Resume => {
                         if state.unpause() {
+                            let now = self.live.now();
+                            self.live.model().resumed(now, state.ends_at);
                             self.live
                                 .send("resumed", json!({"t_ms": t_ms, "ends_at": state.ends_at}));
                             self.live.send("limit", json!({"ends_at": state.ends_at}));
@@ -1118,6 +1467,8 @@ impl Drive {
                         state.controls = self.controls.clone();
                         drop(state);
                         self.renew();
+                        self.live.model().reset(self.live.ends_at());
+                        self.planned_again();
                         let data = json!({"run": run, "ends_at": self.live.ends_at()});
                         self.live.send("reset", data.clone());
                         self.live.send("controls", json!({"parts": self.controls}));
@@ -1127,6 +1478,12 @@ impl Drive {
                     }
                     LiveControl::Input { part, name, value } => {
                         set_control(&mut state.controls, &part, &name, &value);
+                        let done = LiveControl::Input {
+                            part: part.clone(),
+                            name: name.clone(),
+                            value: value.clone(),
+                        };
+                        self.live.model().heard_control(&done, t_ms, cmd.clone());
                         let data = json!({"id": id, "part": part, "name": name, "value": value, "t_ms": t_ms});
                         self.live.send("input", data.clone());
                         let mut answer = data;
@@ -1134,6 +1491,11 @@ impl Drive {
                         Ok(answer)
                     }
                     LiveControl::Action { part, action } => {
+                        let done = LiveControl::Action {
+                            part: part.clone(),
+                            action: action.clone(),
+                        };
+                        self.live.model().heard_control(&done, t_ms, cmd.clone());
                         let data = json!({"id": id, "part": part, "action": action, "t_ms": t_ms});
                         self.live.send("action", data.clone());
                         let mut answer = data;
@@ -1157,6 +1519,11 @@ impl Drive {
             }
             None => {
                 if let Err(e) = answer {
+                    if let Some(cmd) = &cmd {
+                        self.live
+                            .model()
+                            .refused(None, Some(cmd), &e.code, &e.message);
+                    }
                     self.live.send(
                         "refused",
                         json!({"id": id, "code": e.code, "message": e.message}),
@@ -1883,6 +2250,17 @@ mod tests {
             stop,
             control,
             over,
+            model: Arc::new(Mutex::new(Model::new(
+                model::Manifest {
+                    json: json!({}),
+                    lines: BTreeMap::new(),
+                    inputs: Vec::new(),
+                },
+                0,
+            ))),
+            began: Instant::now(),
+            exercise: OnceLock::new(),
+            commands: AtomicU64::new(0),
         });
         let mut listening = live.listen().expect("a run that is on");
         let ending = Ending {

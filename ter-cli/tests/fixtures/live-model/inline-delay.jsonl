@@ -1,0 +1,319 @@
+{"exercise": "sandbox-stm32-inline-delay", "board_json": "{\n  \"name\": \"ter-nucleo-f401re-bare\",\n  \"parts\": [\n    {\"id\": \"mcu\", \"type\": \"NucleoF401RE\", \"firmware\": \"firmware.elf\"},\n    {\"id\": \"tp1\", \"type\": \"TestPoint\"}\n  ],\n  \"wires\": [\n    [\"mcu.D13\", \"tp1.1\"]\n  ]\n}\n", "pins_json": "{\"user_led\": \"mcu.D13\",\n \"user_button\": {\"part\": \"mcu\", \"input\": \"button\"}}\n", "controls": [{"id": "mcu", "label": "ST NUCLEO-F401RE", "type": "NucleoF401RE", "controls": [{"kind": "input", "name": "button", "label": "User button B1 (PC13)", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "button", "value": 0.0}, {"kind": "input", "name": "usb", "label": "USB power", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "idd_jumper", "label": "IDD jumper (JP6)", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "power_jumper", "label": "Power jumper (JP5)", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "cn2", "label": "CN2 jumpers (ST-LINK to the chip)", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb13", "label": "SB13: PA2 to the ST-LINK serial port", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb14", "label": "SB14: ST-LINK serial port to PA3", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb62", "label": "SB62: PA3 to D0", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb63", "label": "SB63: PA2 to D1", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb21", "label": "SB21: PA5 to LD2", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb17", "label": "SB17: PC13 to button B1", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb50", "label": "SB50: ST-LINK 8 MHz clock to PH0", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb55", "label": "SB55: PH0 to the header", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb54", "label": "SB54: PH1 to the header", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb49", "label": "SB49: PC14 to the header", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb48", "label": "SB48: PC15 to the header", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb45", "label": "SB45: VBAT to VDD", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb57", "label": "SB57: AVDD to VDD", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb56", "label": "SB56: A4 to PC1", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb51", "label": "SB51: A5 to PC0", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 1.0}, {"kind": "input", "name": "sb46", "label": "SB46: A4 to PB9", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}, {"kind": "input", "name": "sb52", "label": "SB52: A5 to PB8", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0, "widget": "toggle", "advanced": true, "value": 0.0}]}], "onboard": [{"kind": "led", "name": "LD2", "pin": "PA5"}, {"kind": "button", "name": "B1", "pin": "PC13", "active_low": true}], "analog": [], "manifest": {"exercise": "sandbox-stm32-inline-delay", "history_ms": 10000.0, "inputs": [{"id": "mcu.button", "kind": "button", "label": "B1", "part": "mcu", "start": false}], "lines": [{"analog": false, "checked": true, "drives": ["mcu.LD2"], "label": "LD2", "name": "user_led", "net": "mcu.D13", "observed": true, "pin": "PA5"}], "parts": [{"id": "mcu", "label": "mcu", "type": "NucleoF401RE"}, {"id": "tp1", "label": "tp1", "type": "TestPoint"}, {"id": "mcu.B1", "input": "mcu.button", "label": "B1", "pin": "PC13", "type": "onboard-button"}, {"id": "mcu.LD2", "label": "LD2", "pin": "PA5", "type": "onboard-led"}], "v": 1, "venue": "sim86", "wires": [["mcu.D13", "tp1.1"]]}, "asked": {"1": ["mcu.button", "press", "p0"], "2": ["mcu.button", "release", "r0"], "3": ["mcu.button", "press", "p1"], "4": ["mcu.button", "release", "r1"]}, "planned": [[700.0, "mcu.button", true], [705.0, "mcu.button", false], [1100.0, "mcu.button", true], [1700.0, "mcu.button", false], [2150.0, "mcu.button", true], [2155.0, "mcu.button", false]]}
+{"w": 0.5054, "line": "{\"ev\": \"pin\", \"t_ns\": 1513313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 0.5056, "line": "{\"ev\": \"pin\", \"t_ns\": 128392750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 0.5056, "line": "{\"ev\": \"pin\", \"t_ns\": 255269125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 0.5057, "line": "{\"ev\": \"time\", \"t_ns\": 304270813}"}
+{"w": 0.6047, "line": "{\"ev\": \"pin\", \"t_ns\": 382145438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 0.6049, "line": "{\"ev\": \"time\", \"t_ns\": 404147125}"}
+{"w": 0.7073, "line": "{\"ev\": \"time\", \"t_ns\": 506147125}"}
+{"w": 0.8074, "line": "{\"ev\": \"pin\", \"t_ns\": 509021813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 0.8076, "line": "{\"ev\": \"time\", \"t_ns\": 606023500}"}
+{"w": 0.9742, "line": "{\"ev\": \"pin\", \"t_ns\": 635898125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 0.9744, "line": "{\"ev\": \"pin\", \"t_ns\": 705003375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 0.9745, "line": "{\"ev\": \"time\", \"t_ns\": 708005063}"}
+{"w": 1.0437, "line": "{\"ev\": \"pin\", \"t_ns\": 777504688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 1.0438, "line": "{\"ev\": \"time\", \"t_ns\": 810506375}"}
+{"w": 1.1779, "line": "{\"ev\": \"pin\", \"t_ns\": 850006063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 1.178, "line": "{\"ev\": \"pin\", \"t_ns\": 922507375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 1.1781, "line": "{\"ev\": \"time\", \"t_ns\": 977509063}"}
+{"w": 1.2777, "line": "{\"ev\": \"pin\", \"t_ns\": 995008750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 1.278, "line": "{\"ev\": \"pin\", \"t_ns\": 1067510063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 1.2781, "line": "{\"ev\": \"time\", \"t_ns\": 1076511750}"}
+{"w": 1.4051, "line": "{\"ev\": \"time\", \"t_ns\": 1180000000}"}
+{"w": 1.4806, "line": "{\"ev\": \"time\", \"t_ns\": 1279000000}"}
+{"w": 1.6094, "line": "{\"ev\": \"time\", \"t_ns\": 1407000000}"}
+{"w": 1.7093, "line": "{\"ev\": \"time\", \"t_ns\": 1507000000}"}
+{"w": 1.8137, "line": "{\"ev\": \"time\", \"t_ns\": 1613000000}"}
+{"w": 1.9804, "line": "{\"ev\": \"pin\", \"t_ns\": 1700004500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 1.9808, "line": "{\"ev\": \"time\", \"t_ns\": 1711006188}"}
+{"w": 2.0498, "line": "{\"ev\": \"pin\", \"t_ns\": 1718130813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.0499, "line": "{\"ev\": \"pin\", \"t_ns\": 1736257188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.05, "line": "{\"ev\": \"pin\", \"t_ns\": 1754383500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.05, "line": "{\"ev\": \"pin\", \"t_ns\": 1772509875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.0501, "line": "{\"ev\": \"pin\", \"t_ns\": 1790636188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.0501, "line": "{\"ev\": \"pin\", \"t_ns\": 1808762563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.0502, "line": "{\"ev\": \"time\", \"t_ns\": 1816764250}"}
+{"w": 2.1835, "line": "{\"ev\": \"pin\", \"t_ns\": 1826888875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.1838, "line": "{\"ev\": \"pin\", \"t_ns\": 1845015250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.1839, "line": "{\"ev\": \"pin\", \"t_ns\": 1863141563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.184, "line": "{\"ev\": \"pin\", \"t_ns\": 1881267938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.1841, "line": "{\"ev\": \"pin\", \"t_ns\": 1899394250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.1842, "line": "{\"ev\": \"pin\", \"t_ns\": 1917520625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.1843, "line": "{\"ev\": \"pin\", \"t_ns\": 1935646938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.1843, "line": "{\"ev\": \"pin\", \"t_ns\": 1953773313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.1844, "line": "{\"ev\": \"pin\", \"t_ns\": 1971899625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.1844, "line": "{\"ev\": \"time\", \"t_ns\": 1982901313}"}
+{"w": 2.2831, "line": "{\"ev\": \"pin\", \"t_ns\": 1990026000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.2833, "line": "{\"ev\": \"pin\", \"t_ns\": 2008152313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.2834, "line": "{\"ev\": \"pin\", \"t_ns\": 2026278688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.2836, "line": "{\"ev\": \"pin\", \"t_ns\": 2044405000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.2837, "line": "{\"ev\": \"pin\", \"t_ns\": 2062531375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.2838, "line": "{\"ev\": \"pin\", \"t_ns\": 2080657688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.2839, "line": "{\"ev\": \"time\", \"t_ns\": 2082659375}"}
+{"w": 2.4875, "line": "{\"ev\": \"pin\", \"t_ns\": 2098784063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.4875, "line": "{\"ev\": \"pin\", \"t_ns\": 2116910375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.4876, "line": "{\"ev\": \"pin\", \"t_ns\": 2135036750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.4876, "line": "{\"ev\": \"pin\", \"t_ns\": 2155003250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.4877, "line": "{\"ev\": \"time\", \"t_ns\": 2186004938}"}
+{"w": 2.6897, "line": "{\"ev\": \"pin\", \"t_ns\": 2281879625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.6898, "line": "{\"ev\": \"pin\", \"t_ns\": 2408755938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.6899, "line": "{\"ev\": \"time\", \"t_ns\": 2487757625}"}
+{"w": 2.796, "line": "{\"ev\": \"pin\", \"t_ns\": 2535632313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.7961, "line": "{\"ev\": \"time\", \"t_ns\": 2594634000}"}
+{"w": 2.8935, "line": "{\"ev\": \"pin\", \"t_ns\": 2662508625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 2.8936, "line": "{\"ev\": \"time\", \"t_ns\": 2692510313}"}
+{"w": 2.9985, "line": "{\"ev\": \"pin\", \"t_ns\": 2789385000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 2.9987, "line": "{\"ev\": \"time\", \"t_ns\": 2798386688}"}
+{"w": 3.0998, "line": "{\"ev\": \"time\", \"t_ns\": 2897386688}"}
+{"w": 3.3429, "line": "{\"ev\": \"pin\", \"t_ns\": 2916261313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 3.3431, "line": "{\"ev\": \"time\", \"t_ns\": 3000263000}"}
+{"w": 3.5049, "line": "{\"ev\": \"pin\", \"t_ns\": 3043137688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 3.5052, "line": "{\"ev\": \"pin\", \"t_ns\": 3170014000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 3.5054, "line": "{\"ev\": \"pin\", \"t_ns\": 3296890375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 3.5056, "line": "{\"ev\": \"time\", \"t_ns\": 3303892063}"}
+{"w": 3.6071, "line": "{\"ev\": \"time\", \"t_ns\": 3404892063}"}
+{"w": 3.707, "line": "{\"ev\": \"pin\", \"t_ns\": 3423766688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 3.7072, "line": "{\"ev\": \"time\", \"t_ns\": 3506768375}"}
+{"w": 3.8102, "line": "{\"ev\": \"pin\", \"t_ns\": 3550643063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 3.8104, "line": "{\"ev\": \"time\", \"t_ns\": 3608644750}"}
+{"w": 3.9467, "line": "{\"ev\": \"input\", \"id\": 1, \"t_ns\": 3743000000}"}
+{"w": 4.0164, "line": "{\"ev\": \"pin\", \"t_ns\": 3677519375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.0167, "line": "{\"ev\": \"time\", \"t_ns\": 3747000000}"}
+{"w": 4.055, "line": "{\"ev\": \"time\", \"t_ns\": 3815000000}"}
+{"w": 4.182, "line": "{\"ev\": \"input\", \"id\": 2, \"t_ns\": 3946000000}"}
+{"w": 4.2502, "line": "{\"ev\": \"pin\", \"t_ns\": 3946003938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.2505, "line": "{\"ev\": \"time\", \"t_ns\": 4018005625}"}
+{"w": 4.3201, "line": "{\"ev\": \"pin\", \"t_ns\": 4018505250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.3203, "line": "{\"ev\": \"pin\", \"t_ns\": 4091006625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.3204, "line": "{\"ev\": \"time\", \"t_ns\": 4120008313}"}
+{"w": 4.4537, "line": "{\"ev\": \"pin\", \"t_ns\": 4163507938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.4541, "line": "{\"ev\": \"pin\", \"t_ns\": 4236009313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.4543, "line": "{\"ev\": \"time\", \"t_ns\": 4252011000}"}
+{"w": 4.5572, "line": "{\"ev\": \"pin\", \"t_ns\": 4308510625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.5575, "line": "{\"ev\": \"time\", \"t_ns\": 4354512313}"}
+{"w": 4.6546, "line": "{\"ev\": \"pin\", \"t_ns\": 4381012000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.6549, "line": "{\"ev\": \"pin\", \"t_ns\": 4453513313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.655, "line": "{\"ev\": \"time\", \"t_ns\": 4454515000}"}
+{"w": 4.7599, "line": "{\"ev\": \"pin\", \"t_ns\": 4526014688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.7601, "line": "{\"ev\": \"time\", \"t_ns\": 4559016375}"}
+{"w": 4.86, "line": "{\"ev\": \"pin\", \"t_ns\": 4598516000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.8602, "line": "{\"ev\": \"time\", \"t_ns\": 4659517688}"}
+{"w": 4.9645, "line": "{\"ev\": \"pin\", \"t_ns\": 4671017375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 4.9647, "line": "{\"ev\": \"pin\", \"t_ns\": 4743518688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 4.9649, "line": "{\"ev\": \"time\", \"t_ns\": 4762520375}"}
+{"w": 5.1223, "line": "{\"ev\": \"pin\", \"t_ns\": 4816020063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.1225, "line": "{\"ev\": \"pin\", \"t_ns\": 4888521375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.1227, "line": "{\"ev\": \"time\", \"t_ns\": 4921523063}"}
+{"w": 5.199, "line": "{\"ev\": \"input\", \"id\": 3, \"t_ns\": 4950000000}"}
+{"w": 5.2365, "line": "{\"ev\": \"time\", \"t_ns\": 5000000000}"}
+{"w": 5.3825, "line": "{\"ev\": \"time\", \"t_ns\": 5149000000}"}
+{"w": 5.4386, "line": "{\"ev\": \"input\", \"id\": 4, \"t_ns\": 5153000000}"}
+{"w": 5.4713, "line": "{\"ev\": \"pin\", \"t_ns\": 5153003938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.4716, "line": "{\"ev\": \"pin\", \"t_ns\": 5171130250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.4717, "line": "{\"ev\": \"pin\", \"t_ns\": 5189256625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.4718, "line": "{\"ev\": \"pin\", \"t_ns\": 5207382938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.472, "line": "{\"ev\": \"pin\", \"t_ns\": 5225509313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.4721, "line": "{\"ev\": \"time\", \"t_ns\": 5238511000}"}
+{"w": 5.5859, "line": "{\"ev\": \"pin\", \"t_ns\": 5243635625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.5862, "line": "{\"ev\": \"pin\", \"t_ns\": 5261762000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.5863, "line": "{\"ev\": \"pin\", \"t_ns\": 5279888313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.5864, "line": "{\"ev\": \"pin\", \"t_ns\": 5298014688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.5865, "line": "{\"ev\": \"pin\", \"t_ns\": 5316141000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.5865, "line": "{\"ev\": \"pin\", \"t_ns\": 5334267375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.5866, "line": "{\"ev\": \"pin\", \"t_ns\": 5352393688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.5867, "line": "{\"ev\": \"pin\", \"t_ns\": 5370520063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.5867, "line": "{\"ev\": \"time\", \"t_ns\": 5384521750}"}
+{"w": 5.6849, "line": "{\"ev\": \"pin\", \"t_ns\": 5388646375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.6851, "line": "{\"ev\": \"pin\", \"t_ns\": 5406772750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.6852, "line": "{\"ev\": \"pin\", \"t_ns\": 5424899063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.6852, "line": "{\"ev\": \"pin\", \"t_ns\": 5443025438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.6853, "line": "{\"ev\": \"pin\", \"t_ns\": 5461151750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.6854, "line": "{\"ev\": \"pin\", \"t_ns\": 5479278125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.6854, "line": "{\"ev\": \"time\", \"t_ns\": 5484279813}"}
+{"w": 5.7892, "line": "{\"ev\": \"pin\", \"t_ns\": 5497404438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.7894, "line": "{\"ev\": \"pin\", \"t_ns\": 5515530813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.7895, "line": "{\"ev\": \"pin\", \"t_ns\": 5533657125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.7896, "line": "{\"ev\": \"pin\", \"t_ns\": 5551783500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.7896, "line": "{\"ev\": \"pin\", \"t_ns\": 5569909813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.7897, "line": "{\"ev\": \"pin\", \"t_ns\": 5588036188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.7898, "line": "{\"ev\": \"time\", \"t_ns\": 5589037875}"}
+{"w": 5.8895, "line": "{\"ev\": \"pin\", \"t_ns\": 5606162500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.8898, "line": "{\"ev\": \"pin\", \"t_ns\": 5624288875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.8899, "line": "{\"ev\": \"pin\", \"t_ns\": 5642415188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.89, "line": "{\"ev\": \"pin\", \"t_ns\": 5660541563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.89, "line": "{\"ev\": \"pin\", \"t_ns\": 5678667875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.8901, "line": "{\"ev\": \"time\", \"t_ns\": 5688669563}"}
+{"w": 5.992, "line": "{\"ev\": \"pin\", \"t_ns\": 5696794250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.9922, "line": "{\"ev\": \"pin\", \"t_ns\": 5714920563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.9924, "line": "{\"ev\": \"pin\", \"t_ns\": 5733046938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.9926, "line": "{\"ev\": \"pin\", \"t_ns\": 5751173250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.9928, "line": "{\"ev\": \"pin\", \"t_ns\": 5769299625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 5.9929, "line": "{\"ev\": \"pin\", \"t_ns\": 5787425938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 5.9931, "line": "{\"ev\": \"time\", \"t_ns\": 5790427625}"}
+{"w": 6.0964, "line": "{\"ev\": \"pin\", \"t_ns\": 5805552313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.0966, "line": "{\"ev\": \"pin\", \"t_ns\": 5823678625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.0967, "line": "{\"ev\": \"pin\", \"t_ns\": 5841805000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.0967, "line": "{\"ev\": \"pin\", \"t_ns\": 5859931313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.0968, "line": "{\"ev\": \"pin\", \"t_ns\": 5878057688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.0969, "line": "{\"ev\": \"time\", \"t_ns\": 5892059375}"}
+{"w": 6.1962, "line": "{\"ev\": \"pin\", \"t_ns\": 5896184000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.1963, "line": "{\"ev\": \"pin\", \"t_ns\": 5914310375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.1964, "line": "{\"ev\": \"pin\", \"t_ns\": 5932436688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.1965, "line": "{\"ev\": \"pin\", \"t_ns\": 5950563063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.1965, "line": "{\"ev\": \"pin\", \"t_ns\": 5968689375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.1966, "line": "{\"ev\": \"pin\", \"t_ns\": 5986815750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.1967, "line": "{\"ev\": \"time\", \"t_ns\": 5994817438}"}
+{"w": 6.2998, "line": "{\"ev\": \"pin\", \"t_ns\": 6004942063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.3, "line": "{\"ev\": \"pin\", \"t_ns\": 6023068438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.3, "line": "{\"ev\": \"pin\", \"t_ns\": 6041194750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.3001, "line": "{\"ev\": \"pin\", \"t_ns\": 6059321125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.3002, "line": "{\"ev\": \"pin\", \"t_ns\": 6077447438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.3003, "line": "{\"ev\": \"pin\", \"t_ns\": 6095573813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.3003, "line": "{\"ev\": \"time\", \"t_ns\": 6098575500}"}
+{"w": 6.4007, "line": "{\"ev\": \"pin\", \"t_ns\": 6113700125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.401, "line": "{\"ev\": \"pin\", \"t_ns\": 6131826500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.4013, "line": "{\"ev\": \"pin\", \"t_ns\": 6149952813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.4013, "line": "{\"ev\": \"pin\", \"t_ns\": 6168079188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.4014, "line": "{\"ev\": \"pin\", \"t_ns\": 6186205500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.4015, "line": "{\"ev\": \"time\", \"t_ns\": 6199207188}"}
+{"w": 6.508, "line": "{\"ev\": \"pin\", \"t_ns\": 6204331875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.5083, "line": "{\"ev\": \"pin\", \"t_ns\": 6222458188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.5085, "line": "{\"ev\": \"pin\", \"t_ns\": 6240584563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.5087, "line": "{\"ev\": \"pin\", \"t_ns\": 6258710875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.5088, "line": "{\"ev\": \"pin\", \"t_ns\": 6276837250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.509, "line": "{\"ev\": \"pin\", \"t_ns\": 6294963563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.5091, "line": "{\"ev\": \"time\", \"t_ns\": 6302965250}"}
+{"w": 6.6073, "line": "{\"ev\": \"pin\", \"t_ns\": 6313089938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.6076, "line": "{\"ev\": \"pin\", \"t_ns\": 6331216250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.6076, "line": "{\"ev\": \"pin\", \"t_ns\": 6349342625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.6077, "line": "{\"ev\": \"pin\", \"t_ns\": 6367468938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.6078, "line": "{\"ev\": \"pin\", \"t_ns\": 6385595313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.6079, "line": "{\"ev\": \"pin\", \"t_ns\": 6403721625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.6079, "line": "{\"ev\": \"time\", \"t_ns\": 6406723313}"}
+{"w": 6.7119, "line": "{\"ev\": \"pin\", \"t_ns\": 6421848000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.7122, "line": "{\"ev\": \"pin\", \"t_ns\": 6439974313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.7123, "line": "{\"ev\": \"pin\", \"t_ns\": 6458100688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.7125, "line": "{\"ev\": \"pin\", \"t_ns\": 6476227000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.7127, "line": "{\"ev\": \"pin\", \"t_ns\": 6494353375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.7128, "line": "{\"ev\": \"time\", \"t_ns\": 6509355063}"}
+{"w": 6.8138, "line": "{\"ev\": \"pin\", \"t_ns\": 6512479688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.8142, "line": "{\"ev\": \"pin\", \"t_ns\": 6530606063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.8144, "line": "{\"ev\": \"pin\", \"t_ns\": 6548732375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.8146, "line": "{\"ev\": \"pin\", \"t_ns\": 6566858750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.8148, "line": "{\"ev\": \"pin\", \"t_ns\": 6584985063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.815, "line": "{\"ev\": \"pin\", \"t_ns\": 6603111438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.8151, "line": "{\"ev\": \"time\", \"t_ns\": 6613113125}"}
+{"w": 6.9162, "line": "{\"ev\": \"pin\", \"t_ns\": 6621237750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.9165, "line": "{\"ev\": \"pin\", \"t_ns\": 6639364125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.9166, "line": "{\"ev\": \"pin\", \"t_ns\": 6657490438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.9167, "line": "{\"ev\": \"pin\", \"t_ns\": 6675616813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.9168, "line": "{\"ev\": \"pin\", \"t_ns\": 6693743125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 6.9169, "line": "{\"ev\": \"pin\", \"t_ns\": 6711869500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 6.9169, "line": "{\"ev\": \"time\", \"t_ns\": 6714871188}"}
+{"w": 7.0182, "line": "{\"ev\": \"pin\", \"t_ns\": 6729995813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.0184, "line": "{\"ev\": \"pin\", \"t_ns\": 6748122188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.0185, "line": "{\"ev\": \"pin\", \"t_ns\": 6766248500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.0186, "line": "{\"ev\": \"pin\", \"t_ns\": 6784374875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.0186, "line": "{\"ev\": \"pin\", \"t_ns\": 6802501188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.0187, "line": "{\"ev\": \"time\", \"t_ns\": 6816502875}"}
+{"w": 7.1184, "line": "{\"ev\": \"pin\", \"t_ns\": 6820627563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.1187, "line": "{\"ev\": \"pin\", \"t_ns\": 6838753875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.1189, "line": "{\"ev\": \"pin\", \"t_ns\": 6856880250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.119, "line": "{\"ev\": \"pin\", \"t_ns\": 6875006563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.119, "line": "{\"ev\": \"pin\", \"t_ns\": 6893132938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.1191, "line": "{\"ev\": \"pin\", \"t_ns\": 6911259250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.1192, "line": "{\"ev\": \"time\", \"t_ns\": 6918260938}"}
+{"w": 7.2213, "line": "{\"ev\": \"pin\", \"t_ns\": 6929385625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.2216, "line": "{\"ev\": \"pin\", \"t_ns\": 6947511938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.2218, "line": "{\"ev\": \"pin\", \"t_ns\": 6965638313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.222, "line": "{\"ev\": \"pin\", \"t_ns\": 6983764625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.2221, "line": "{\"ev\": \"pin\", \"t_ns\": 7001891000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.2223, "line": "{\"ev\": \"time\", \"t_ns\": 7018892688}"}
+{"w": 7.3221, "line": "{\"ev\": \"pin\", \"t_ns\": 7020017313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.3225, "line": "{\"ev\": \"pin\", \"t_ns\": 7038143688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.3228, "line": "{\"ev\": \"pin\", \"t_ns\": 7056270000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.3229, "line": "{\"ev\": \"pin\", \"t_ns\": 7074396375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.323, "line": "{\"ev\": \"pin\", \"t_ns\": 7092522688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.3232, "line": "{\"ev\": \"pin\", \"t_ns\": 7110649063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.3233, "line": "{\"ev\": \"time\", \"t_ns\": 7120650750}"}
+{"w": 7.4235, "line": "{\"ev\": \"pin\", \"t_ns\": 7128775375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.4237, "line": "{\"ev\": \"pin\", \"t_ns\": 7146901750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.4238, "line": "{\"ev\": \"pin\", \"t_ns\": 7165028063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.4239, "line": "{\"ev\": \"pin\", \"t_ns\": 7183154438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.4239, "line": "{\"ev\": \"pin\", \"t_ns\": 7201280750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.424, "line": "{\"ev\": \"pin\", \"t_ns\": 7219407125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.4241, "line": "{\"ev\": \"time\", \"t_ns\": 7222408813}"}
+{"w": 7.5246, "line": "{\"ev\": \"pin\", \"t_ns\": 7237533438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.5248, "line": "{\"ev\": \"pin\", \"t_ns\": 7255659813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.5248, "line": "{\"ev\": \"pin\", \"t_ns\": 7273786125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.5249, "line": "{\"ev\": \"pin\", \"t_ns\": 7291912500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.525, "line": "{\"ev\": \"pin\", \"t_ns\": 7310038813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.5251, "line": "{\"ev\": \"time\", \"t_ns\": 7324040500}"}
+{"w": 7.6267, "line": "{\"ev\": \"pin\", \"t_ns\": 7328165188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.6271, "line": "{\"ev\": \"pin\", \"t_ns\": 7346291500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.6273, "line": "{\"ev\": \"pin\", \"t_ns\": 7364417875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.6275, "line": "{\"ev\": \"pin\", \"t_ns\": 7382544188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.6277, "line": "{\"ev\": \"pin\", \"t_ns\": 7400670563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.6279, "line": "{\"ev\": \"pin\", \"t_ns\": 7418796875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.6281, "line": "{\"ev\": \"time\", \"t_ns\": 7424798563}"}
+{"w": 7.7277, "line": "{\"ev\": \"pin\", \"t_ns\": 7436923250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.7279, "line": "{\"ev\": \"pin\", \"t_ns\": 7455049563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.728, "line": "{\"ev\": \"pin\", \"t_ns\": 7473175938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.7281, "line": "{\"ev\": \"pin\", \"t_ns\": 7491302250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.7282, "line": "{\"ev\": \"pin\", \"t_ns\": 7509428625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.7282, "line": "{\"ev\": \"time\", \"t_ns\": 7525430313}"}
+{"w": 7.8383, "line": "{\"ev\": \"pin\", \"t_ns\": 7527554938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.8387, "line": "{\"ev\": \"pin\", \"t_ns\": 7545681313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.8389, "line": "{\"ev\": \"pin\", \"t_ns\": 7563807625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.8391, "line": "{\"ev\": \"pin\", \"t_ns\": 7581934000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.8393, "line": "{\"ev\": \"pin\", \"t_ns\": 7600060313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.8394, "line": "{\"ev\": \"pin\", \"t_ns\": 7618186688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.8396, "line": "{\"ev\": \"time\", \"t_ns\": 7628188375}"}
+{"w": 7.9313, "line": "{\"ev\": \"pin\", \"t_ns\": 7636313000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.9316, "line": "{\"ev\": \"pin\", \"t_ns\": 7654439375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.9318, "line": "{\"ev\": \"pin\", \"t_ns\": 7672565688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.932, "line": "{\"ev\": \"pin\", \"t_ns\": 7690692063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.9322, "line": "{\"ev\": \"pin\", \"t_ns\": 7708818375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 7.9324, "line": "{\"ev\": \"pin\", \"t_ns\": 7726944750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 7.9326, "line": "{\"ev\": \"time\", \"t_ns\": 7730946438}"}
+{"w": 8.0426, "line": "{\"ev\": \"pin\", \"t_ns\": 7745071063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.043, "line": "{\"ev\": \"pin\", \"t_ns\": 7763197438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.0432, "line": "{\"ev\": \"pin\", \"t_ns\": 7781323750, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.0434, "line": "{\"ev\": \"pin\", \"t_ns\": 7799450125, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.0436, "line": "{\"ev\": \"pin\", \"t_ns\": 7817576438, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.0438, "line": "{\"ev\": \"pin\", \"t_ns\": 7835702813, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.044, "line": "{\"ev\": \"time\", \"t_ns\": 7840704500}"}
+{"w": 8.1427, "line": "{\"ev\": \"pin\", \"t_ns\": 7853829125, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.143, "line": "{\"ev\": \"pin\", \"t_ns\": 7871955500, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.1432, "line": "{\"ev\": \"pin\", \"t_ns\": 7890081813, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.1435, "line": "{\"ev\": \"pin\", \"t_ns\": 7908208188, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.1436, "line": "{\"ev\": \"pin\", \"t_ns\": 7926334500, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.1438, "line": "{\"ev\": \"time\", \"t_ns\": 7940336188}"}
+{"w": 8.2445, "line": "{\"ev\": \"pin\", \"t_ns\": 7944460875, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.2448, "line": "{\"ev\": \"pin\", \"t_ns\": 7962587188, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.245, "line": "{\"ev\": \"pin\", \"t_ns\": 7980713563, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.2452, "line": "{\"ev\": \"pin\", \"t_ns\": 7998839875, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.2455, "line": "{\"ev\": \"pin\", \"t_ns\": 8016966250, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.2456, "line": "{\"ev\": \"pin\", \"t_ns\": 8035092563, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.2457, "line": "{\"ev\": \"time\", \"t_ns\": 8043094250}"}
+{"w": 8.3488, "line": "{\"ev\": \"pin\", \"t_ns\": 8053218938, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.3491, "line": "{\"ev\": \"pin\", \"t_ns\": 8071345250, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.3494, "line": "{\"ev\": \"pin\", \"t_ns\": 8089471625, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.3496, "line": "{\"ev\": \"pin\", \"t_ns\": 8107597938, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.3497, "line": "{\"ev\": \"pin\", \"t_ns\": 8125724313, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.3499, "line": "{\"ev\": \"pin\", \"t_ns\": 8143850625, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.3501, "line": "{\"ev\": \"time\", \"t_ns\": 8144852313}"}
+{"w": 8.446, "line": "{\"ev\": \"pin\", \"t_ns\": 8161977000, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.4463, "line": "{\"ev\": \"pin\", \"t_ns\": 8180103313, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.4465, "line": "{\"ev\": \"pin\", \"t_ns\": 8198229688, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.4466, "line": "{\"ev\": \"pin\", \"t_ns\": 8216356000, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.4467, "line": "{\"ev\": \"pin\", \"t_ns\": 8234482375, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.4468, "line": "{\"ev\": \"time\", \"t_ns\": 8245484063}"}
+{"w": 8.5511, "line": "{\"ev\": \"pin\", \"t_ns\": 8252608688, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.5513, "line": "{\"ev\": \"pin\", \"t_ns\": 8270735063, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.5514, "line": "{\"ev\": \"pin\", \"t_ns\": 8288861375, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.5515, "line": "{\"ev\": \"pin\", \"t_ns\": 8306987750, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.5516, "line": "{\"ev\": \"pin\", \"t_ns\": 8325114063, \"net\": \"mcu.D13\", \"level\": 1}"}
+{"w": 8.5517, "line": "{\"ev\": \"pin\", \"t_ns\": 8343240438, \"net\": \"mcu.D13\", \"level\": 0}"}
+{"w": 8.5518, "line": "{\"ev\": \"time\", \"t_ns\": 8349242125}"}
+{"w": 8.652, "line": "{\"ev\": \"ended\", \"reason\": \"stopped\"}"}

@@ -1,0 +1,666 @@
+use super::*;
+use ter_telemetry::sim86::{self, LiveLine};
+
+const EXERCISES: [&str; 8] = [
+    "blinky",
+    "button-toggle",
+    "first-build",
+    "inline-delay",
+    "interrupt-alarm",
+    "interrupt-slow-down",
+    "loop-flash",
+    "poll-variation",
+];
+
+/// A recorded live run of one STM32 exercise: what ter had as the run
+/// started, then each helper line with the wall time it came.
+struct Tape {
+    head: Value,
+    lines: Vec<(f64, String)>,
+}
+
+fn tape(exercise: &str) -> Tape {
+    let path = format!(
+        "{}/tests/fixtures/live-model/{exercise}.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut rows = text.lines().filter(|l| !l.trim().is_empty());
+    let head: Value = serde_json::from_str(rows.next().unwrap()).unwrap();
+    let lines = rows
+        .map(|row| {
+            let row: Value = serde_json::from_str(row).unwrap();
+            (
+                row["w"].as_f64().unwrap(),
+                row["line"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    Tape { head, lines }
+}
+
+/// The manifest ter builds for the tape's run, from what it had.
+fn tape_manifest(tape: &Tape) -> Manifest {
+    let head = &tape.head;
+    let recorded = head["manifest"]["lines"].as_array().unwrap();
+    let nets: BTreeMap<String, (String, Option<String>)> = recorded
+        .iter()
+        .map(|l| {
+            let pin = l["pin"].as_str().map(str::to_string);
+            (
+                l["net"].as_str().unwrap().to_string(),
+                (l["name"].as_str().unwrap().to_string(), pin),
+            )
+        })
+        .collect();
+    let checked: Vec<String> = recorded
+        .iter()
+        .filter(|l| l["checked"] == true)
+        .map(|l| l["name"].as_str().unwrap().to_string())
+        .collect();
+    // ter.toml's pins of the Nucleo exercises.
+    let chip: BTreeMap<String, String> = [("user_led", "PA5"), ("user_button", "PC13")]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let analog: Vec<String> = serde_json::from_value(head["analog"].clone()).unwrap();
+    manifest(&Sources {
+        venue: "sim86",
+        exercise: head["exercise"].as_str(),
+        board_json: head["board_json"].as_str().unwrap(),
+        mcu: "mcu",
+        nets: &nets,
+        checked: &checked,
+        pins_json: head["pins_json"].as_str().unwrap(),
+        chip: &chip,
+        labels: &[],
+        controls: head["controls"].as_array().unwrap(),
+        onboard: head["onboard"].as_array().unwrap(),
+        analog: &analog,
+        live_inputs: None,
+    })
+}
+
+/// What the page holds: a snapshot's state with diffs applied as the
+/// page applies them.
+fn apply(state: &mut Value, diff: &Value) {
+    state["seq"] = diff["seq"].clone();
+    state["epoch"] = diff["epoch"].clone();
+    for op in diff["ops"].as_array().unwrap() {
+        let op = op.as_array().unwrap();
+        match op[0].as_str().unwrap() {
+            "clock" => state["clock"] = json!({"shown_ms": op[1], "playout_ms": op[2]}),
+            "edge" => {
+                let l = &mut state["lines"][op[1].as_str().unwrap()];
+                if !l["summary"].is_null() {
+                    l["summary"] = Value::Null;
+                    l["edges"] = json!([]);
+                }
+                l["level"] = op[3].clone();
+                l["edges"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!([op[2], op[3]]));
+            }
+            "volts" => state["lines"][op[1].as_str().unwrap()]["volts"] = op[3].clone(),
+            "summary" => {
+                let l = &mut state["lines"][op[1].as_str().unwrap()];
+                l["summary"] =
+                    json!({"from_ms": op[2], "to_ms": op[3], "duty": op[4], "hz": op[5]});
+                l["level"] = op[6].clone();
+            }
+            "serial" => {
+                let serial = state["serial"].as_array_mut().unwrap();
+                serial.push(json!([op[1], op[2]]));
+                if serial.len() > SERIAL_KEPT {
+                    serial.remove(0);
+                }
+            }
+            "input" => {
+                let s = &mut state["inputs"][op[1].as_str().unwrap()];
+                s["value"] = op[3].clone();
+                if !op[4].is_null() && s["pending"] == op[4] {
+                    s["pending"] = Value::Null;
+                    s["asked"] = Value::Null;
+                }
+            }
+            "pending" => {
+                let s = &mut state["inputs"][op[1].as_str().unwrap()];
+                s["pending"] = op[2].clone();
+                s["asked"] = op[3].clone();
+            }
+            "refused" => {
+                let id = op[1].as_str().map(str::to_string).or_else(|| {
+                    state["inputs"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .find(|(_, s)| s["pending"] == op[2])
+                        .map(|(id, _)| id.clone())
+                });
+                if let Some(id) = id {
+                    let s = &mut state["inputs"][&id];
+                    if s["pending"] == op[2] {
+                        s["pending"] = Value::Null;
+                        s["asked"] = Value::Null;
+                    }
+                }
+            }
+            "part" => {
+                state["parts"][op[1].as_str().unwrap()] = json!({"t_ms": op[2], "data": op[3]})
+            }
+            "run" => state["run"] = op[1].clone(),
+            "scored" => state["scored"] = op[1].clone(),
+            other => panic!("unknown op {other}"),
+        }
+    }
+    // The page trims what is older than its history.
+    let from = state["clock"]["shown_ms"].as_f64().unwrap() - HISTORY_MS;
+    for l in state["lines"].as_object_mut().unwrap().values_mut() {
+        let edges = l["edges"].as_array_mut().unwrap();
+        edges.retain(|e| e[0].as_f64().unwrap() >= from);
+        while edges.len() > EDGES_KEPT {
+            edges.remove(0);
+        }
+    }
+}
+
+/// The board time of a timed op, the latest when it spans some.
+fn op_time(op: &[Value]) -> Option<f64> {
+    match op[0].as_str().unwrap() {
+        "edge" | "volts" | "input" | "part" => op[2].as_f64(),
+        "summary" => op[3].as_f64(),
+        "serial" => op[1].as_f64(),
+        _ => None,
+    }
+}
+
+struct Replayed {
+    model: Model,
+    /// The state at each seq the model was at after a tick.
+    states: Vec<Value>,
+    diffs: Vec<Value>,
+    shown: Vec<f64>,
+}
+
+/// Feed a tape to a model as live.rs does, ticking it every 33 ms of the
+/// tape's wall time.
+fn replay(tape: &Tape) -> Replayed {
+    let mut model = Model::new(tape_manifest(tape), 0);
+    let mut rx = model.subscribe();
+    let manifest = model.manifest().clone();
+    let control = |input: &str, op: &str| manifest.input(input).unwrap().control(op, None).unwrap();
+    for step in tape.head["planned"].as_array().unwrap() {
+        let op = if step[2] == true { "press" } else { "release" };
+        let (c, _) = control(step[1].as_str().unwrap(), op);
+        model.heard_control(&c, step[0].as_f64().unwrap(), None);
+    }
+    let mut out = Replayed {
+        model,
+        states: Vec::new(),
+        diffs: Vec::new(),
+        shown: Vec::new(),
+    };
+    let drain = |out: &mut Replayed, rx: &mut broadcast::Receiver<ModelEvent>| {
+        while let Ok(event) = rx.try_recv() {
+            assert_eq!(event.name, "diff");
+            out.diffs.push(serde_json::from_str(&event.data).unwrap());
+        }
+    };
+    let mut wall = 0.0;
+    for (w, line) in &tape.lines {
+        while wall + 0.033 <= *w {
+            wall += 0.033;
+            let seq = out.model.seq;
+            out.model.tick(wall);
+            out.shown.push(out.model.clock.shown());
+            drain(&mut out, &mut rx);
+            if out.model.seq != seq {
+                out.states.push(out.model.state());
+            }
+        }
+        let now = *w;
+        match sim86::live_line(line) {
+            Some(LiveLine::Pin {
+                t_ns,
+                net,
+                level,
+                volts,
+            }) => out
+                .model
+                .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts),
+            Some(LiveLine::Time { t_ns }) => out.model.heard_time(now, t_ns as f64 / 1e6),
+            Some(LiveLine::Serial { t_ms, line, .. }) => out.model.heard_serial(now, t_ms, &line),
+            Some(LiveLine::Data { part, t_ms, state }) => {
+                out.model.heard_part(now, &part, t_ms, state)
+            }
+            Some(LiveLine::Reply { id, answer: Ok(v) }) => {
+                let asked = &tape.head["asked"][id.to_string()];
+                let (input, op, cmd) = (
+                    asked[0].as_str().unwrap(),
+                    asked[1].as_str().unwrap(),
+                    asked[2].as_str().unwrap(),
+                );
+                let (c, value) = control(input, op);
+                out.model.pending(input, cmd, value);
+                out.model.heard_control(
+                    &c,
+                    v["t_ns"].as_f64().unwrap() / 1e6,
+                    Some(cmd.to_string()),
+                );
+            }
+            Some(LiveLine::Ended { reason }) => {
+                out.model.ended(&reason, "");
+                out.shown.push(out.model.clock.shown());
+                drain(&mut out, &mut rx);
+                out.states.push(out.model.state());
+            }
+            other => panic!("unexpected line {other:?}: {line}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn the_manifest_of_each_stm32_exercise_has_one_b1_and_no_other_input() {
+    for exercise in EXERCISES {
+        let tape = tape(exercise);
+        let manifest = tape_manifest(&tape);
+        let ids: Vec<&str> = manifest.inputs.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["mcu.button"], "{exercise}");
+        let json = &manifest.json;
+        assert_eq!(json["inputs"].as_array().unwrap().len(), 1, "{exercise}");
+        // B1 is drawn as the Nucleo's own button, and it has no line.
+        let b1: Vec<&Value> = json["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["input"] == "mcu.button")
+            .collect();
+        assert_eq!(b1.len(), 1, "{exercise}");
+        assert_eq!(b1[0]["label"], "B1");
+        assert!(json["inputs"][0].get("line").is_none(), "{exercise}");
+        // LD2 is lit by the user_led line.
+        let led = &json["lines"][0];
+        assert_eq!(led["name"], "user_led");
+        assert_eq!(led["drives"], json!(["mcu.LD2"]));
+        // What the run's page was sent is what the manifest is.
+        let mut recorded = tape.head["manifest"].clone();
+        recorded["history_ms"] = json!(HISTORY_MS);
+        assert_eq!(*json, recorded, "{exercise}");
+    }
+}
+
+#[test]
+fn a_snapshot_at_any_seq_plus_the_later_diffs_is_the_final_state() {
+    for exercise in EXERCISES {
+        let run = replay(&tape(exercise));
+        let last = run.states.last().unwrap();
+        assert_eq!(last["run"]["status"], "ended", "{exercise}");
+        assert!(
+            run.states.len() > 10,
+            "{exercise}: {} states",
+            run.states.len()
+        );
+        // The diffs are each seq once, in order.
+        for pair in run.diffs.windows(2) {
+            assert_eq!(
+                pair[1]["seq"].as_u64(),
+                Some(pair[0]["seq"].as_u64().unwrap() + 1)
+            );
+        }
+        for state in &run.states {
+            let seq = state["seq"].as_u64().unwrap();
+            let mut page = state.clone();
+            for diff in run
+                .diffs
+                .iter()
+                .filter(|d| d["seq"].as_u64().unwrap() > seq)
+            {
+                apply(&mut page, diff);
+            }
+            assert_eq!(page, *last, "{exercise}: snapshot at seq {seq}");
+        }
+        // And from nothing, the page sees every edge the board made.
+        let edges = run
+            .diffs
+            .iter()
+            .flat_map(|d| d["ops"].as_array().unwrap().clone())
+            .filter(|op| op[0] == "edge")
+            .count();
+        let heard = tape(exercise)
+            .lines
+            .iter()
+            .filter(|(_, l)| l.contains("\"ev\": \"pin\""))
+            .count();
+        assert!(
+            edges > 0 && edges <= heard,
+            "{exercise}: {edges} edges of {heard}"
+        );
+    }
+}
+
+#[test]
+fn no_published_op_is_past_the_shown_time() {
+    for exercise in EXERCISES {
+        let run = replay(&tape(exercise));
+        let mut shown = 0.0;
+        for diff in &run.diffs {
+            let ops = diff["ops"].as_array().unwrap();
+            for op in ops {
+                if op[0] == "clock" {
+                    shown = op[1].as_f64().unwrap();
+                }
+            }
+            for op in ops {
+                if let Some(t) = op_time(op.as_array().unwrap()) {
+                    assert!(t <= shown + 1e-6, "{exercise}: {op} sent at shown {shown}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shown_clock_of_a_recorded_run_only_moves_forward() {
+    for exercise in EXERCISES {
+        let run = replay(&tape(exercise));
+        for pair in run.shown.windows(2) {
+            assert!(
+                pair[1] >= pair[0],
+                "{exercise}: {} then {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // The page's presses: each pending, then the board's answer.
+        let ops: Vec<Value> = run
+            .diffs
+            .iter()
+            .flat_map(|d| d["ops"].as_array().unwrap().clone())
+            .collect();
+        let pending = ops.iter().filter(|o| o[0] == "pending").count();
+        let answered = ops
+            .iter()
+            .filter(|o| o[0] == "input" && !o[4].is_null())
+            .count();
+        assert_eq!((pending, answered), (4, 4), "{exercise}");
+        let last = run.states.last().unwrap();
+        assert_eq!(
+            last["inputs"]["mcu.button"]["pending"],
+            Value::Null,
+            "{exercise}"
+        );
+        assert_eq!(last["inputs"]["mcu.button"]["value"], false, "{exercise}");
+    }
+}
+
+#[test]
+fn a_reconnect_gets_the_diffs_after_its_seq_or_a_snapshot() {
+    let tape = tape("button-toggle");
+    let mut run = replay(&tape);
+    let seq = run.model.seq;
+    assert!(run.model.since(Some(seq)).is_empty());
+    let later = run.model.since(Some(seq - 3));
+    assert_eq!(
+        later.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [seq - 2, seq - 1, seq]
+    );
+    assert!(later.iter().all(|e| e.name == "diff"));
+    for last in [None, Some(0), Some(seq + 5)] {
+        let first = run.model.since(last);
+        assert_eq!((first.len(), first[0].name), (1, "snapshot"), "{last:?}");
+    }
+    // A reset starts an epoch: what was before it gets a snapshot.
+    run.model.reset(0);
+    let first = run.model.since(Some(seq));
+    assert_eq!(first[0].name, "snapshot");
+    let snapshot: Value = serde_json::from_str(&first[0].data).unwrap();
+    let state = &snapshot["state"];
+    assert_eq!(state["epoch"], 2);
+    assert!(state["seq"].as_u64().unwrap() > seq);
+    assert_eq!(state["clock"]["shown_ms"], 0.0);
+    assert_eq!(state["lines"]["user_led"]["edges"], json!([]));
+    assert_eq!(state["inputs"]["mcu.button"]["value"], false);
+    assert_eq!(state["run"]["status"], "running");
+    assert_eq!(snapshot["manifest"]["inputs"][0]["id"], "mcu.button");
+}
+
+/// A board at `speed` whose looks reach ter in bursts: every `burst` s,
+/// all it did since, each look `look` s apart.
+fn bursty(speed: f64, look: f64, burst: f64, seconds: f64) -> (Clock, Vec<(f64, f64, f64, f64)>) {
+    let mut clock = Clock::default();
+    let mut trace = Vec::new();
+    let (mut looks, mut bursts) = (0.0, 1.0);
+    let mut wall = 0.0;
+    while wall < seconds {
+        wall += 0.033;
+        while bursts * burst <= wall {
+            while looks * look <= bursts * burst + 1e-9 {
+                clock.report(bursts * burst, looks * look * 1000.0 * speed);
+                looks += 1.0;
+            }
+            bursts += 1.0;
+        }
+        clock.advance(wall);
+        trace.push((wall, clock.shown(), clock.playout(), clock.complete));
+    }
+    (clock, trace)
+}
+
+#[test]
+fn the_clock_moves_forward_does_not_stall_and_settles_with_bursty_arrival() {
+    for (speed, look, burst) in [
+        (1.0, 0.1, 0.5),
+        (0.66, 0.1, 0.3),
+        (1.0, 0.05, 1.0),
+        (2.0, 0.1, 0.2),
+    ] {
+        let (_, trace) = bursty(speed, look, burst, 30.0);
+        let what = format!("speed {speed}, looks {look} s, bursts {burst} s");
+        for pair in trace.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            // Only forward.
+            assert!(b.1 >= a.1, "{what}: {a:?} then {b:?}");
+            // Never stalls while what it has not shown is buffered.
+            if b.0 > 2.0 && a.1 < a.3 - 1.0 {
+                assert!(b.1 > a.1, "{what}: stalled at {a:?}");
+            }
+        }
+        // It settles: in the last 10 s the playout holds still, and the
+        // shown time runs at the board's speed, its playout behind it.
+        let tail: Vec<_> = trace.iter().filter(|t| t.0 >= 20.0).collect();
+        let playouts: Vec<f64> = tail.iter().map(|t| t.2).collect();
+        let (lo, hi) = (
+            playouts.iter().cloned().fold(f64::MAX, f64::min),
+            playouts.iter().cloned().fold(f64::MIN, f64::max),
+        );
+        assert!(hi - lo <= 0.2 * hi, "{what}: playout {lo}..{hi}");
+        // ... and the shown time never jumps.
+        for pair in tail.windows(2) {
+            let step = (pair[1].1 - pair[0].1) / ((pair[1].0 - pair[0].0) * 1000.0);
+            assert!(
+                step <= speed * 1.1,
+                "{what}: a step of {step} at {:?}",
+                pair[1]
+            );
+        }
+        assert!(
+            hi <= burst * 1000.0 * speed.max(1.0) + 150.0,
+            "{what}: playout {hi}"
+        );
+        let (first, last) = (tail[0], tail[tail.len() - 1]);
+        let rate = (last.1 - first.1) / ((last.0 - first.0) * 1000.0);
+        assert!(
+            (rate / speed - 1.0).abs() < 0.03,
+            "{what}: shown runs at {rate}"
+        );
+        // Nothing heard is ever shown before it is complete.
+        assert!(tail.iter().all(|t| t.1 <= t.3), "{what}");
+    }
+}
+
+#[test]
+fn the_playout_comes_down_when_the_bursts_stop() {
+    let mut clock = Clock::default();
+    let mut wall: f64 = 0.0;
+    let mut shown = Vec::new();
+    // 10 s of 1 s bursts, then a look every 0.1 s as it comes: the
+    // shown time catches up 5% fast.
+    while wall < 40.0 {
+        wall += 0.1;
+        if wall < 10.0 {
+            if ((wall * 10.0).round() as u64).is_multiple_of(10) {
+                for i in 0..10 {
+                    clock.report(wall, (wall - 1.0 + 0.1 * (i + 1) as f64) * 1000.0);
+                }
+            }
+        } else {
+            clock.report(wall, wall * 1000.0);
+        }
+        clock.advance(wall);
+        shown.push(clock.shown());
+    }
+    assert!(shown.windows(2).all(|p| p[1] >= p[0]));
+    assert!(clock.playout() < 200.0, "playout {}", clock.playout());
+    assert!(
+        wall * 1000.0 - clock.shown() < 300.0,
+        "shown {}",
+        clock.shown()
+    );
+}
+
+#[test]
+fn a_paused_board_is_shown_up_to_its_pause_and_runs_on_after() {
+    let mut clock = Clock::default();
+    for i in 0..=50 {
+        let wall = i as f64 * 0.1;
+        clock.report(wall, wall * 1000.0);
+        clock.advance(wall);
+    }
+    clock.hold(5000.0);
+    let mut wall = 5.0;
+    while wall < 8.0 {
+        wall += 0.033;
+        clock.advance(wall);
+    }
+    assert_eq!(clock.shown(), 5000.0);
+    clock.release(wall);
+    let before = clock.shown();
+    let resumed = wall;
+    for _ in 0..30 {
+        wall += 0.033;
+        clock.report(wall, 5000.0 + (wall - resumed) * 1000.0);
+        clock.advance(wall);
+    }
+    assert!(
+        clock.shown() > before + 500.0,
+        "{} after {before}",
+        clock.shown()
+    );
+}
+
+fn led_model() -> Model {
+    let tape = tape("blinky");
+    Model::new(tape_manifest(&tape), 0)
+}
+
+#[test]
+fn a_press_is_pending_until_the_board_does_it_at_the_shown_time() {
+    let mut model = led_model();
+    let input = model.manifest().input("mcu.button").unwrap().clone();
+    let (control, value) = input.control("press", None).unwrap();
+    assert_eq!(
+        control,
+        LiveControl::Input {
+            part: "mcu".into(),
+            name: "button".into(),
+            value: json!(1)
+        }
+    );
+    model.pending("mcu.button", "c1", value);
+    model.flush();
+    assert_eq!(model.state()["inputs"]["mcu.button"]["pending"], "c1");
+    model.heard_control(&control, 1500.0, Some("c1".into()));
+    let mut wall = 0.0;
+    while wall < 1.0 {
+        wall += 0.033;
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    }
+    // Not shown yet: the board did it at 1.5 s.
+    assert_eq!(model.state()["inputs"]["mcu.button"]["pending"], "c1");
+    while wall < 3.0 {
+        wall += 0.033;
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    }
+    let state = model.state();
+    assert_eq!(state["inputs"]["mcu.button"]["value"], true);
+    assert_eq!(state["inputs"]["mcu.button"]["pending"], Value::Null);
+    // A refused one clears its pending.
+    model.pending("mcu.button", "c2", json!(false));
+    model.refused(None, Some("c2"), "sim_error", "no");
+    assert_eq!(
+        model.state()["inputs"]["mcu.button"]["pending"],
+        Value::Null
+    );
+    assert!(input.control("set", Some(&json!(true))).is_ok());
+    assert!(input.control("set", Some(&json!(3))).is_err());
+    assert!(input.control("extend", None).is_err());
+}
+
+#[test]
+fn a_fast_line_is_sent_as_summaries_and_its_edges_again_once_slow() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut first = None;
+    let mut wall = 0.0;
+    // 1 kHz, 25% high, for 1 s of board time, then a slow 2 Hz blink.
+    let mut t = 0.0;
+    while t < 3000.0 {
+        if t < 1000.0 {
+            model.heard_edge(wall, "mcu.D13", t, 1, None);
+            model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None);
+            t += 1.0;
+        } else {
+            model.heard_edge(wall, "mcu.D13", t, 1, None);
+            model.heard_edge(wall, "mcu.D13", t + 250.0, 0, None);
+            t += 500.0;
+        }
+        model.heard_time(wall, t);
+        if (t as u64).is_multiple_of(33) || t >= 1000.0 {
+            wall = t / 1000.0;
+            model.tick(wall);
+            if first.is_none() {
+                first = Some(model.state());
+            }
+        }
+    }
+    for _ in 0..200 {
+        wall += 0.033;
+        model.tick(wall);
+    }
+    let mut ops = Vec::new();
+    let mut page = first.unwrap();
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        if diff["seq"].as_u64() > page["seq"].as_u64() {
+            apply(&mut page, &diff);
+        }
+        ops.extend(diff["ops"].as_array().unwrap().clone());
+    }
+    let summaries: Vec<&Value> = ops.iter().filter(|o| o[0] == "summary").collect();
+    assert!(summaries.len() >= 8, "{} summaries", summaries.len());
+    let mid = summaries[3];
+    assert_eq!(
+        (mid[4].as_f64(), mid[5].as_f64()),
+        (Some(0.25), Some(1000.0)),
+        "{mid}"
+    );
+    let edges = ops.iter().filter(|o| o[0] == "edge").count();
+    assert!(edges < 40, "{edges} edges sent");
+    let state = model.state();
+    assert_eq!(state["lines"]["user_led"]["summary"], Value::Null);
+    assert_eq!(page, state);
+}

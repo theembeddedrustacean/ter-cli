@@ -17,6 +17,15 @@
 //! and ends it with `/live/<id>/stop`. `/health` says `"live": true` when the service does
 //! this.
 //!
+//! A service that keeps a live run's model (`"live_model": 1` in
+//! `/health`) also answers `/live/<id>/model`, Server-Sent Events whose
+//! first message is the whole model (`snapshot`) and the rest its changes
+//! (`diff`), each with an `id` a reconnecting page sends back as
+//! `Last-Event-ID` (or `?last_event_id=`); `/live/<id>/command`, what the
+//! page asks of the board in one shape (press, release, set, pause,
+//! resume, reset, stop, extend), answered 202 at once; and
+//! `/live/current`, the run whose model can be read.
+//!
 //! `GET /code?exercise_id=<id>&user=<email>` answers the code in the
 //! folder the exercise was fetched to, and whether it was edited there
 //! since ter last wrote it, so the page can offer to take it.
@@ -119,6 +128,107 @@ pub struct LiveEvent {
 
 /// A live run's events from now on; it closes after `ended`.
 pub type LiveEvents = tokio::sync::mpsc::Receiver<LiveEvent>;
+
+/// One message of a live run's model, as `/live/<id>/model` sends it:
+/// `id` the model's seq once it is applied, `name` `snapshot` or `diff`,
+/// `data` its JSON, written once for every listener.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelEvent {
+    pub id: u64,
+    pub name: &'static str,
+    pub data: Arc<str>,
+}
+
+/// A live run's model messages: a snapshot or the diffs a listener
+/// missed, then each diff as it is made.
+pub type ModelEvents = tokio::sync::mpsc::Receiver<ModelEvent>;
+
+/// What the page asks of a live run on `/live/<id>/command`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCommand {
+    /// The page's own id for it, which the model's `pending`, `input` and
+    /// `refused` carry; ter makes one when there is none.
+    pub id: Option<String>,
+    /// `press`, `release`, `set`, `pause`, `resume`, `reset`, `stop` or
+    /// `extend`.
+    pub op: String,
+    /// The manifest input pressed, released or set.
+    pub input: Option<String>,
+    /// What `set` sets it to: a number, true or false, a list of numbers
+    /// (one per axis), or null.
+    pub value: Option<Value>,
+    /// How many seconds `extend` adds.
+    pub add_s: Option<u64>,
+    /// The model epoch the page saw; a command for an older one is
+    /// refused.
+    pub epoch: Option<u64>,
+}
+
+/// The ops `/live/<id>/command` takes.
+pub const COMMAND_OPS: [&str; 8] = [
+    "press", "release", "set", "pause", "resume", "reset", "stop", "extend",
+];
+
+impl LiveCommand {
+    pub fn parse(body: &[u8]) -> Result<Self, ServeError> {
+        let shape = "Send {\"op\": \"press\", \"input\": \"mcu.button\"}: op is one of press, release, set, pause, resume, reset, stop, extend; set also takes a value, extend add_s.";
+        let body: Value =
+            serde_json::from_slice(body).map_err(|_| ServeError::bad_request(shape))?;
+        let op = body_text(&body, "op")
+            .filter(|op| COMMAND_OPS.contains(&op.as_str()))
+            .ok_or_else(|| ServeError::bad_request(shape))?;
+        let id = match body.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 64 => {
+                Some(id.trim().to_string())
+            }
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(_) => return Err(ServeError::bad_request("id is a short string.")),
+        };
+        let input = body_text(&body, "input");
+        if matches!(op.as_str(), "press" | "release" | "set") && input.is_none() {
+            return Err(ServeError::bad_request(format!(
+                "{op} needs the manifest input it is for: {{\"input\": \"mcu.button\"}}."
+            )));
+        }
+        let number = |v: &Value| v.is_number();
+        let value = body.get("value").cloned();
+        if op == "set"
+            && !value.as_ref().is_some_and(|v| {
+                number(v)
+                    || v.is_null()
+                    || v.is_boolean()
+                    || v.as_array()
+                        .is_some_and(|a| !a.is_empty() && a.iter().all(number))
+            })
+        {
+            return Err(ServeError::bad_request(
+                "set needs a value: a number, true or false, a list of numbers or null.",
+            ));
+        }
+        let add_s = match body.get("add_s") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|s| *s >= 1).ok_or_else(|| {
+                ServeError::bad_request("add_s is a whole number of seconds, 1 or more.")
+            })?),
+        };
+        let epoch = match body.get("epoch") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| ServeError::bad_request("epoch is the model's epoch."))?,
+            ),
+        };
+        Ok(Self {
+            id,
+            op,
+            input,
+            value,
+            add_s,
+            epoch,
+        })
+    }
+}
 
 /// What the lesson page asks of a running board, beside extending and
 /// stopping it.
@@ -232,6 +342,22 @@ pub trait Service: Send + Sync + 'static {
     /// async threads).
     fn live_view(&self, id: &str) -> Result<String, ServeError> {
         Err(no_live(id))
+    }
+    /// Live run `id`'s model from `last_event_id` on (the diffs after it
+    /// when they are all still kept, else a snapshot), then as it
+    /// changes; `None` when there is no such model.
+    fn live_model(&self, _id: &str, _last_event_id: Option<u64>) -> Option<ModelEvents> {
+        None
+    }
+    /// Take `command` for live run `id`: answered at once (`{"ok", "id",
+    /// "epoch"}`), what it comes to is in the model.
+    fn live_command(&self, id: &str, _command: LiveCommand) -> Result<Value, ServeError> {
+        Err(no_live(id))
+    }
+    /// `/live/current`: `{"live": id or null, "status", "epoch",
+    /// "ends_at", "exercise"}`.
+    fn live_current(&self) -> Value {
+        json!({"live": null})
     }
     /// `/code`'s answer: the code of the folder exercise `exercise_id` was
     /// fetched to, for the page's signed-in `user` (when it sends one):
@@ -464,6 +590,9 @@ pub fn router(service: Arc<dyn Service>, port: u16, site_origin: &str, dev: bool
         .route("/live/{id}/input", post(live_input))
         .route("/live/{id}/action", post(live_action))
         .route("/live/{id}/view", get(live_view))
+        .route("/live/current", get(live_current))
+        .route("/live/{id}/model", get(live_model))
+        .route("/live/{id}/command", post(live_command))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(ctx.clone(), guard))
         .with_state(ctx)
@@ -556,6 +685,81 @@ async fn live_events(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r
+}
+
+/// A live run's model as the body of an SSE response.
+struct ModelStream {
+    events: ModelEvents,
+    beat: tokio::time::Interval,
+}
+
+impl futures_core::Stream for ModelStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.events.poll_recv(cx) {
+            Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(Bytes::from(format!(
+                "id: {}\nevent: {}\ndata: {}\n\n",
+                event.id, event.name, event.data
+            ))))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => match self.beat.poll_tick(cx) {
+                Poll::Ready(_) => Poll::Ready(Some(Ok(Bytes::from_static(b": ter\n\n")))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+/// The seq a reconnecting page last had: `Last-Event-ID`, else the
+/// query's `last_event_id`.
+fn last_event_id(headers: &HeaderMap, uri: &Uri) -> Option<u64> {
+    let header = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
+    header.or_else(|| {
+        let url = reqwest::Url::parse(&format!("http://ter/?{}", uri.query()?)).ok()?;
+        url.query_pairs()
+            .find(|(k, _)| k == "last_event_id")
+            .and_then(|(_, v)| v.trim().parse().ok())
+    })
+}
+
+async fn live_model(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Some(events) = ctx.service.live_model(&id, last_event_id(&headers, &uri)) else {
+        return no_live(&id).into_response();
+    };
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + KEEP_ALIVE, KEEP_ALIVE);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut r = Response::new(Body::from_stream(ModelStream { events, beat }));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r
+}
+
+async fn live_command(State(ctx): State<Ctx>, Path(id): Path<String>, body: Bytes) -> Response {
+    let command = match LiveCommand::parse(&body) {
+        Ok(command) => command,
+        Err(e) => return e.into_response(),
+    };
+    match ctx.service.live_command(&id, command) {
+        Ok(answer) => (StatusCode::ACCEPTED, axum::Json(answer)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn live_current(State(ctx): State<Ctx>) -> Response {
+    axum::Json(ctx.service.live_current()).into_response()
 }
 
 async fn live_extend(State(ctx): State<Ctx>, Path(id): Path<String>, body: Bytes) -> Response {
@@ -684,7 +888,7 @@ fn is_view(method: &Method, path: &str) -> bool {
 async fn not_found() -> Response {
     ServeError::new(
         "not_found",
-        "ter serve answers /health, /run, /code and /live/<id>/events, /extend, /pause, /resume, /reset, /input, /action, /stop and /view.",
+        "ter serve answers /health, /run, /code, /live/current and /live/<id>/model, /command, /events, /extend, /pause, /resume, /reset, /input, /action, /stop and /view.",
     )
     .into_response()
 }
@@ -753,7 +957,7 @@ async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Response
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Content-Type"),
+            HeaderValue::from_static("Content-Type, Last-Event-ID"),
         );
         h.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -921,7 +1125,10 @@ mod tests {
                     .unwrap()
                     .contains("POST")
             );
-            assert_eq!(h[header::ACCESS_CONTROL_ALLOW_HEADERS], "Content-Type");
+            assert_eq!(
+                h[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                "Content-Type, Last-Event-ID"
+            );
             assert_eq!(h["access-control-allow-private-network"], "true");
 
             let (status, h, v) = send(&app, req("POST", "/run", Some(origin), BODY)).await;
@@ -1394,6 +1601,178 @@ mod tests {
         }
     }
 
+    /// A service with one live model, `l1`, whose snapshot is seq 4 and
+    /// which keeps the diffs from seq 3 on.
+    struct Modelled {
+        commands: Mutex<Vec<LiveCommand>>,
+    }
+
+    impl Service for Modelled {
+        fn health(&self) -> Value {
+            json!({"live": true, "live_model": 1})
+        }
+        fn run(&self, _: RunRequest) -> RunFuture {
+            Box::pin(async { Ok(json!({"live": "l1"})) })
+        }
+        fn live_model(&self, id: &str, last: Option<u64>) -> Option<ModelEvents> {
+            if id != "l1" {
+                return None;
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let event = |id, name, data: &str| ModelEvent {
+                id,
+                name,
+                data: data.into(),
+            };
+            match last {
+                Some(2..=3) => tx.try_send(event(4, "diff", r#"{"seq":4}"#)).unwrap(),
+                Some(4) => {}
+                _ => tx
+                    .try_send(event(4, "snapshot", r#"{"state":{"seq":4}}"#))
+                    .unwrap(),
+            }
+            Some(rx)
+        }
+        fn live_command(&self, id: &str, command: LiveCommand) -> Result<Value, ServeError> {
+            if id != "l1" {
+                return Err(no_live(id));
+            }
+            if command.epoch.is_some_and(|e| e != 2) {
+                return Err(ServeError::new("restarting", "That was the board before."));
+            }
+            let answer =
+                json!({"ok": true, "id": command.id.clone().unwrap_or("t1".into()), "epoch": 2});
+            self.commands.lock().unwrap().push(command);
+            Ok(answer)
+        }
+        fn live_current(&self) -> Value {
+            json!({"live": "l1", "status": "running", "epoch": 2})
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_model_is_read_from_a_snapshot_or_a_last_event_id_and_commanded() {
+        let service = Arc::new(Modelled {
+            commands: Mutex::new(Vec::new()),
+        });
+        let app = router(service.clone(), PORT, SITE_ORIGIN, false);
+        let read = |r: Request| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(r).await.unwrap();
+                let status = resp.status();
+                let kind = resp.headers().get(header::CONTENT_TYPE).cloned();
+                // The stream stays open: read what is there, then stop.
+                let mut body = resp.into_body();
+                let mut text = String::new();
+                while let Ok(Some(Ok(frame))) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    std::future::poll_fn(|cx| {
+                        axum::body::HttpBody::poll_frame(Pin::new(&mut body), cx)
+                    }),
+                )
+                .await
+                {
+                    if let Ok(chunk) = frame.into_data() {
+                        text.push_str(&String::from_utf8_lossy(&chunk));
+                    }
+                }
+                (status, kind, text)
+            }
+        };
+        let (status, kind, text) = read(req("GET", "/live/l1/model", Some(SITE), "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kind.unwrap(), "text/event-stream");
+        assert_eq!(
+            text,
+            "id: 4\nevent: snapshot\ndata: {\"state\":{\"seq\":4}}\n\n"
+        );
+        let mut again = req("GET", "/live/l1/model", Some(SITE), "");
+        again
+            .headers_mut()
+            .insert("last-event-id", HeaderValue::from_static("3"));
+        let (_, _, text) = read(again).await;
+        assert_eq!(text, "id: 4\nevent: diff\ndata: {\"seq\":4}\n\n");
+        let (_, _, text) = read(req("GET", "/live/l1/model?last_event_id=4", Some(SITE), "")).await;
+        assert_eq!(text, "");
+        let (status, _, _) = read(req("GET", "/live/l2/model", Some(SITE), "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = read(req("GET", "/live/l1/model", None, "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, v) = send(&app, req("GET", "/live/current", Some(SITE), "")).await;
+        assert_eq!((status, v["live"].clone()), (StatusCode::OK, json!("l1")));
+
+        let (status, _, v) = send(
+            &app,
+            req(
+                "POST",
+                "/live/l1/command",
+                Some(SITE),
+                r#"{"id": "c7", "op": "press", "input": "mcu.button", "epoch": 2}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, v),
+            (
+                StatusCode::ACCEPTED,
+                json!({"ok": true, "id": "c7", "epoch": 2})
+            )
+        );
+        let (status, _, v) = send(
+            &app,
+            req(
+                "POST",
+                "/live/l1/command",
+                Some(SITE),
+                r#"{"op": "set", "input": "us1.distance", "value": null}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, v["id"].clone()),
+            (StatusCode::ACCEPTED, json!("t1"))
+        );
+        let (status, _, v) = send(
+            &app,
+            req(
+                "POST",
+                "/live/l1/command",
+                Some(SITE),
+                r#"{"op": "reset", "epoch": 1}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(v["error"]["code"], "restarting");
+        for body in [
+            "",
+            "{}",
+            r#"{"op": "jump"}"#,
+            r#"{"op": "press"}"#,
+            r#"{"op": "set", "input": "us1.distance"}"#,
+            r#"{"op": "set", "input": "us1.distance", "value": "far"}"#,
+            r#"{"op": "extend", "add_s": 0}"#,
+            r#"{"op": "pause", "epoch": "2"}"#,
+            r#"{"op": "pause", "id": {"a": 1}}"#,
+        ] {
+            let (status, _, v) =
+                send(&app, req("POST", "/live/l1/command", Some(SITE), body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+        }
+        let (status, _, _) = send(
+            &app,
+            req("POST", "/live/l2/command", Some(SITE), r#"{"op": "stop"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let commands = service.commands.lock().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1].value, Some(Value::Null));
+        assert_eq!(commands[0].op, "press");
+    }
+
     #[tokio::test]
     async fn a_live_run_is_followed_extended_and_stopped_by_the_lesson_page_only() {
         let app = router(Arc::new(Watched), PORT, SITE_ORIGIN, false);
@@ -1568,7 +1947,10 @@ mod tests {
             let (status, h, _) = send(&app, r).await;
             assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
             assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], SITE);
-            assert_eq!(h[header::ACCESS_CONTROL_ALLOW_HEADERS], "Content-Type");
+            assert_eq!(
+                h[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                "Content-Type, Last-Event-ID"
+            );
             assert_eq!(h["access-control-allow-private-network"], "true");
         }
 

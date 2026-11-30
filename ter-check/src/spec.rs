@@ -74,6 +74,16 @@
 //!     window_ms: [250, 690]
 //!     hint: "Count to the largest of the three numbers first."
 //! ```
+//!
+//! `live.inputs` names what the page may press or set while the board runs
+//! live, when that is less than every input the board has: an input
+//! (`btn1.pressed`), a part (`us1`) or a pins.json name (`user_button`).
+//! It is for the live view only; nothing is judged by it.
+//!
+//! ```yaml
+//! live:
+//!   inputs: [user_button]
+//! ```
 
 use std::collections::BTreeSet;
 
@@ -90,6 +100,9 @@ pub struct CheckFile {
     pub labels: Vec<(String, String)>,
     pub setup: Vec<Setup>,
     pub checks: Vec<Check>,
+    /// What a live run's page may press or set, when check.yaml narrows
+    /// it (`live.inputs`): input ids, part ids or pins.json names.
+    pub live_inputs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +416,13 @@ struct RawFile {
     setup: Vec<RawSetup>,
     #[serde(rename = "assert", default)]
     asserts: Vec<RawCheck>,
+    live: Option<RawLive>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLive {
+    inputs: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -525,6 +545,25 @@ impl RawFile {
             labels: Vec::new(),
             setup,
             checks,
+            live_inputs: None,
+        };
+        let live_inputs = match self.live.and_then(|live| live.inputs) {
+            Some(inputs) => {
+                let mut kept: Vec<String> = Vec::new();
+                for input in inputs {
+                    let input = input.trim().to_string();
+                    if input.is_empty() || input.len() > 64 || input.contains(char::is_whitespace) {
+                        return Err(format!(
+                            "live.inputs: {input:?} is not an input, part or pin name"
+                        ));
+                    }
+                    if !kept.contains(&input) {
+                        kept.push(input);
+                    }
+                }
+                Some(kept)
+            }
+            None => None,
         };
         let pins = [file.watched_pins(), file.driven_pins(), file.set_pins()].concat();
         let mut labels = Vec::new();
@@ -540,7 +579,11 @@ impl RawFile {
             }
             labels.push((pin, label.to_string()));
         }
-        Ok(CheckFile { labels, ..file })
+        Ok(CheckFile {
+            labels,
+            live_inputs,
+            ..file
+        })
     }
 }
 
@@ -1283,6 +1326,31 @@ assert:
         let wide = "L".repeat(33);
         assert!(bad(&format!("labels:\n  user_led: {wide}\n"), "").contains("short label"));
         assert!(bad("labels: [LD2]\n", "").contains("labels"));
+    }
+
+    #[test]
+    fn live_inputs_parse_and_are_for_the_live_view_only() {
+        let head = "timeout_ms: 1000\nassert:\n  - id: a\n    pin: user_led\n    is: high\n    after_ms: 1\n";
+        let f = CheckFile::parse(head).unwrap();
+        assert_eq!(f.live_inputs, None);
+        let f = CheckFile::parse(&format!(
+            "{head}live:\n  inputs: [user_button, \" btn1.pressed\", user_button]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            f.live_inputs,
+            Some(vec!["user_button".to_string(), "btn1.pressed".to_string()])
+        );
+        assert_eq!(
+            CheckFile::parse(&format!("{head}live:\n  inputs: []\n"))
+                .unwrap()
+                .live_inputs,
+            Some(Vec::new())
+        );
+        let bad = |live: &str| CheckFile::parse(&format!("{head}{live}")).unwrap_err();
+        assert!(bad("live:\n  inputs: [\"\"]\n").contains("live.inputs"));
+        assert!(bad("live:\n  inputs: [\"a b\"]\n").contains("live.inputs"));
+        assert!(bad("live:\n  shown: [a]\n").contains("shown"));
     }
 
     #[test]

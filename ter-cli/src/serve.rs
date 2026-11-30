@@ -52,8 +52,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use ter_check::CheckFile;
 use ter_remote::serve::{
-    LiveControl, LiveEvents, RunFuture, RunRequest, ServeError, Service, editable, no_live,
-    origin_of,
+    LiveCommand, LiveControl, LiveEvents, ModelEvents, RunFuture, RunRequest, ServeError, Service,
+    editable, no_live, origin_of,
 };
 use ter_sdk::project::TerToml;
 use ter_telemetry::sim86::Sim86;
@@ -159,7 +159,33 @@ impl Service for Serve {
             }
         };
         json!({"version": env!("CARGO_PKG_VERSION"), "posts_to_site": posts,
-               "venues": VENUES, "simulators": simulators, "live": true})
+               "venues": VENUES, "simulators": simulators, "live": true, "live_model": 1})
+    }
+
+    fn live_model(&self, id: &str, last_event_id: Option<u64>) -> Option<ModelEvents> {
+        self.0
+            .live(id)
+            .and_then(|live| live.model_listen(last_event_id))
+    }
+
+    fn live_command(&self, id: &str, command: LiveCommand) -> Result<Value, ServeError> {
+        let live = self.0.live(id).ok_or_else(|| no_live(id))?;
+        live.command(command)
+            .map_err(|e| ServeError::new(&e.code, e.message))
+    }
+
+    fn live_current(&self) -> Value {
+        let live = self
+            .0
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match live.filter(|live| live.readable()) {
+            Some(live) => live.current(),
+            None => json!({"live": null, "status": null, "epoch": null, "ends_at": null,
+                           "exercise": null}),
+        }
     }
 
     fn live_events(&self, id: &str) -> Option<LiveEvents> {
@@ -373,6 +399,7 @@ async fn handle(
                         // The page listens from here on; with no listener the
                         // run stops by itself.
                         Started::Live(live, _events) => {
+                            live.set_exercise(&request.exercise_id);
                             let answer = live.answer();
                             let before = inner
                                 .live

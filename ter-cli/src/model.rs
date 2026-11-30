@@ -1,0 +1,1302 @@
+//! A live run's model: one document ter keeps for each live run and
+//! publishes to the lesson page, which draws nothing but what it says.
+//!
+//! The manifest says what the board is, once per run: its parts, wires,
+//! the lines (nets) shown with their names, chip pins and the parts each
+//! drives, and the inputs the page may press or set. It is built from
+//! sim86/board.json, sim86/pins.json, ter.toml, check.yaml (its labels and
+//! `live.inputs`) and sim86's catalog, as the helper tells it.
+//!
+//! The state is what the board shows at one board time, `shown_ms`: each
+//! line's level and recent edges, each input's value, each part's data,
+//! the serial lines, the run's status and its score. What the producer
+//! hears goes into a heard buffer stamped with its board time and moves
+//! into the state only once the shown clock passes that time, so the LED,
+//! the analyzer and the serial log all show the same moment. Each change
+//! is an op; ops are sent as diffs, numbered by `seq`, and the last 2000
+//! diffs are kept so a page that reconnects gets what it missed.
+//!
+//! The shown clock runs at the board's measured speed, `playout_ms` behind
+//! the latest board time heard, and never past the time everything is
+//! known to have been heard up to. `playout_ms` follows how late what is
+//! heard really arrives (its p95 over 5 s plus 50 ms, 400 to begin with):
+//! the clock slows when it rises and runs 5% fast when it falls, and never
+//! jumps or goes back within an epoch.
+//!
+//! The producer is the live run's helper today (see `live.rs`); a
+//! hardware run would be another, calling the same `heard_*` methods with
+//! device times. Lines a venue cannot see are `observed: false`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use ter_remote::serve::{LiveControl, ModelEvent};
+use tokio::sync::broadcast;
+
+/// How far behind the shown time a line's edges are kept.
+pub const HISTORY_MS: f64 = 10_000.0;
+/// The most edges kept per line.
+const EDGES_KEPT: usize = 2_000;
+/// The most serial lines kept.
+const SERIAL_KEPT: usize = 500;
+/// The most diffs kept for a page that reconnects.
+const RING: usize = 2_000;
+/// The playout delay until there are enough samples to measure it.
+const PLAYOUT_START_MS: f64 = 400.0;
+const PLAYOUT_MARGIN_MS: f64 = 50.0;
+const PLAYOUT_SAMPLES: usize = 10;
+/// How long lateness samples are kept, in s.
+const LATE_WINDOW_S: f64 = 5.0;
+/// How long board time reports are kept to measure the board's speed, in s.
+const SPEED_WINDOW_S: f64 = 3.0;
+/// How recent a report must be for the board time to be extrapolated
+/// from it, in s.
+const FRESH_S: f64 = 2.0;
+/// How fast the shown clock catches up when playout falls.
+const CATCH_UP: f64 = 1.05;
+/// Board time reports this close in wall time came together.
+const TOGETHER_S: f64 = 0.02;
+/// A line is fast above this many edges per bucket of board time
+/// (200 a second), and slow again below half.
+const BUCKET_MS: f64 = 100.0;
+const FAST_EDGES: usize = 20;
+const SLOW_EDGES: usize = 10;
+
+/// What a live run's page may press or set, and how ter does it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Input {
+    /// The manifest id: `<part>.<input>` or `<part>.pressed`.
+    pub id: String,
+    pub part: String,
+    /// `button`, `toggle`, `number` or `event`.
+    pub kind: &'static str,
+    pub how: How,
+    /// Its value as the board starts.
+    pub start: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum How {
+    /// A part input set to a value (a button input: 1 pressed, 0 not).
+    Set { name: String },
+    /// A part's `pressed` and `released` events.
+    Presses,
+    /// One other event of a part.
+    Event { action: String },
+}
+
+impl Input {
+    /// What `op` with `value` asks of the board, and the value the input
+    /// takes; `Err` with why when the input does not take it.
+    pub fn control(&self, op: &str, value: Option<&Value>) -> Result<(LiveControl, Value), String> {
+        let part = self.part.clone();
+        let input = |name: &str, sent: Value| LiveControl::Input {
+            part: part.clone(),
+            name: name.to_string(),
+            value: sent,
+        };
+        let pressed = match (op, value) {
+            ("press", _) => Some(true),
+            ("release", _) => Some(false),
+            ("set", Some(Value::Bool(b))) if self.kind != "number" => Some(*b),
+            _ => None,
+        };
+        match (&self.how, self.kind, pressed) {
+            (How::Set { name }, "button" | "toggle", Some(on)) => {
+                Ok((input(name, json!(u8::from(on))), json!(on)))
+            }
+            (How::Set { name }, "toggle", None) if op == "set" => {
+                let on = value.and_then(Value::as_f64).is_some_and(|v| v != 0.0);
+                Ok((input(name, json!(u8::from(on))), json!(on)))
+            }
+            (How::Set { name }, "number", None) if op == "set" => {
+                let value = value.cloned().unwrap_or(Value::Null);
+                Ok((input(name, value.clone()), value))
+            }
+            (How::Presses, _, Some(on)) => Ok((
+                LiveControl::Action {
+                    part,
+                    action: if on { "pressed" } else { "released" }.into(),
+                },
+                json!(on),
+            )),
+            (How::Event { action }, _, Some(true)) => Ok((
+                LiveControl::Action {
+                    part,
+                    action: action.clone(),
+                },
+                Value::Null,
+            )),
+            _ => Err(format!("{} ({}) does not take {op}.", self.id, self.kind)),
+        }
+    }
+
+    /// The value this input takes when `control` is done, if it is this
+    /// input's: `t_ms` for an event.
+    fn took(&self, control: &LiveControl, t_ms: f64) -> Option<Value> {
+        match (control, &self.how) {
+            (LiveControl::Input { part, name, value }, How::Set { name: own })
+                if *part == self.part && name == own =>
+            {
+                Some(match self.kind {
+                    "button" | "toggle" => json!(value.as_f64().is_some_and(|v| v != 0.0)),
+                    _ => value.clone(),
+                })
+            }
+            (LiveControl::Action { part, action }, How::Presses) if *part == self.part => {
+                match action.as_str() {
+                    "pressed" => Some(json!(true)),
+                    "released" => Some(json!(false)),
+                    _ => None,
+                }
+            }
+            (LiveControl::Action { part, action }, How::Event { action: own })
+                if *part == self.part && action == own =>
+            {
+                Some(json!(t_ms))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the manifest is built from.
+pub struct Sources<'a> {
+    pub venue: &'a str,
+    pub exercise: Option<&'a str>,
+    pub board_json: &'a str,
+    /// The programmed part's id.
+    pub mcu: &'a str,
+    /// The nets shown, as the live run names them: `(name, chip pin)`.
+    pub nets: &'a BTreeMap<String, (String, Option<String>)>,
+    /// The check names of the nets the checks watch.
+    pub checked: &'a [String],
+    pub pins_json: &'a str,
+    /// ter.toml's chip pins by name.
+    pub chip: &'a BTreeMap<String, String>,
+    /// check.yaml's labels.
+    pub labels: &'a [(String, String)],
+    /// The helper's `controls`, `onboard` and `analog`.
+    pub controls: &'a [Value],
+    pub onboard: &'a [Value],
+    pub analog: &'a [String],
+    /// check.yaml's `live.inputs`.
+    pub live_inputs: Option<&'a [String]>,
+}
+
+/// A run's manifest, and what the model reads from it.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub json: Value,
+    /// Each line's name by the net sim86 names it by.
+    pub lines: BTreeMap<String, String>,
+    pub inputs: Vec<Input>,
+}
+
+impl Manifest {
+    pub fn input(&self, id: &str) -> Option<&Input> {
+        self.inputs.iter().find(|i| i.id == id)
+    }
+
+    /// The input `control` changes, and the value it takes.
+    pub fn took(&self, control: &LiveControl, t_ms: f64) -> Option<(&Input, Value)> {
+        self.inputs
+            .iter()
+            .find_map(|i| i.took(control, t_ms).map(|v| (i, v)))
+    }
+}
+
+fn wire_ends(board: &Value) -> Vec<[(String, String); 2]> {
+    let end = |v: &Value| -> Option<(String, String)> {
+        let (part, pin) = v.as_str()?.split_once('.')?;
+        Some((part.to_string(), pin.to_string()))
+    };
+    board["wires"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some([end(w.get(0)?)?, end(w.get(1)?)?]))
+        .collect()
+}
+
+fn board_parts(board: &Value) -> Vec<&Value> {
+    board
+        .get("parts")
+        .or_else(|| board.get("components"))
+        .and_then(Value::as_array)
+        .map(|p| p.iter().collect())
+        .unwrap_or_default()
+}
+
+/// Parts that pass a signal on or only hold the board together: never
+/// drawn from a line, never sent data for.
+const PASSIVE: [&str; 5] = ["Resistor", "TestPoint", "Supply", "Ground", "Wire"];
+
+/// The parts wired to `net`, directly or through one resistor.
+fn wired_to(net: &str, mcu: &str, board: &Value) -> Vec<String> {
+    let wires = wire_ends(board);
+    let type_of = |id: &str| -> String {
+        board_parts(board)
+            .iter()
+            .find(|p| p["id"] == id)
+            .and_then(|p| p["type"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let joined = |end: &(String, String)| -> Vec<(String, String)> {
+        wires
+            .iter()
+            .filter_map(|[a, b]| {
+                if a == end {
+                    Some(b.clone())
+                } else if b == end {
+                    Some(a.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let Some((part, pin)) = net.split_once('.') else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (other, other_pin) in joined(&(part.to_string(), pin.to_string())) {
+        if other == mcu {
+            continue;
+        }
+        if type_of(&other) == "Resistor" {
+            // On through the resistor's other leg.
+            for [a, b] in &wires {
+                for (end, far) in [(a, b), (b, a)] {
+                    if end.0 == other && end.1 != other_pin && far.0 != mcu && far.0 != other {
+                        found.push(far.0.clone());
+                    }
+                }
+            }
+        } else {
+            found.push(other);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The board's other parts whose data sim86 should forward: those not
+/// wired to any of `nets` (through one resistor), and not passive. A part
+/// a line drives is drawn from the line.
+pub fn data_parts(board_json: &str, mcu: &str, nets: &[String]) -> Vec<String> {
+    let Ok(board) = serde_json::from_str::<Value>(board_json) else {
+        return Vec::new();
+    };
+    let driven: Vec<String> = nets
+        .iter()
+        .flat_map(|net| wired_to(net, mcu, &board))
+        .collect();
+    board_parts(&board)
+        .into_iter()
+        .filter_map(|p| {
+            let id = p["id"].as_str()?;
+            let kind = p["type"].as_str().unwrap_or_default();
+            (id != mcu && !PASSIVE.contains(&kind) && !driven.iter().any(|d| d == id))
+                .then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// The manifest of a run.
+pub fn manifest(src: &Sources) -> Manifest {
+    let board: Value = serde_json::from_str(src.board_json).unwrap_or(Value::Null);
+    let pins: BTreeMap<String, Value> = serde_json::from_str(src.pins_json).unwrap_or_default();
+    let label_of = |name: &str| {
+        src.labels
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, l)| l.clone())
+    };
+    let onboard_on = |kind: &str, pin: &str| -> Option<String> {
+        src.onboard
+            .iter()
+            .find(|o| o["kind"] == kind && o["pin"] == pin)
+            .and_then(|o| o["name"].as_str())
+            .map(str::to_string)
+    };
+    let has_controls = |id: &str| src.controls.iter().any(|p| p["id"] == id);
+
+    // Lines: the nets as named, a pins.json name in place of a bare board
+    // pin. sim86 shows only wired nets: a board input on a pin nothing is
+    // wired to (the Nucleo's B1 on PC13) is an input with no line.
+    let mut lines: Vec<Value> = Vec::new();
+    let mut by_net: BTreeMap<String, String> = BTreeMap::new();
+    let mut add_line = |net: &str, name: String, pin: Option<String>, checked: bool| {
+        if by_net.contains_key(net) || by_net.values().any(|n| *n == name) {
+            return;
+        }
+        let mut drives: Vec<String> = wired_to(net, src.mcu, &board)
+            .into_iter()
+            .filter(|p| !has_controls(p))
+            .filter(|p| {
+                let kind = board_parts(&board)
+                    .iter()
+                    .find(|b| b["id"] == p.as_str())
+                    .and_then(|b| b["type"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                !PASSIVE.contains(&kind.as_str())
+            })
+            .collect();
+        let onboard = pin.as_deref().and_then(|p| onboard_on("led", p));
+        if let Some(led) = &onboard {
+            drives.push(format!("{}.{led}", src.mcu));
+        }
+        let label = label_of(&name)
+            .or(onboard)
+            .or_else(|| pin.as_deref().and_then(|p| onboard_on("button", p)));
+        let mut line = json!({
+            "name": name, "net": net, "pin": pin,
+            "analog": src.analog.iter().any(|a| a == net),
+            "checked": checked, "drives": drives, "observed": true,
+        });
+        if let Some(label) = label {
+            line["label"] = json!(label);
+        }
+        by_net.insert(net.to_string(), name);
+        lines.push(line);
+    };
+    for (net, (name, pin)) in src.nets {
+        if src.checked.contains(name) {
+            add_line(net, name.clone(), pin.clone(), true);
+        }
+    }
+    for (net, (name, pin)) in src.nets {
+        if src.checked.contains(name) {
+            continue;
+        }
+        let named = pins
+            .iter()
+            .find(|(_, v)| v.as_str() == Some(net.as_str()))
+            .map(|(k, _)| k.clone());
+        add_line(
+            net,
+            named.unwrap_or_else(|| name.clone()),
+            pin.clone(),
+            false,
+        );
+    }
+
+    // Parts: the board's, then the programmed board's own LEDs and buttons.
+    let mut parts: Vec<Value> = board_parts(&board)
+        .into_iter()
+        .filter_map(|p| {
+            let id = p["id"].as_str()?;
+            let label = p["label"].as_str().unwrap_or(id);
+            Some(json!({"id": id, "type": p["type"], "label": label}))
+        })
+        .collect();
+
+    // Inputs: the programmed part's that pins.json names, then each other
+    // part's, less what the catalog marks advanced.
+    let mut inputs: Vec<(Input, Value)> = Vec::new();
+    let control_of = |part: &str, name: &str| -> Option<Value> {
+        src.controls
+            .iter()
+            .filter(|p| p["id"] == part)
+            .filter_map(|p| p["controls"].as_array())
+            .flatten()
+            .find(|c| c["kind"] == "input" && c["name"] == name)
+            .cloned()
+    };
+    let number_input = |part: &str, c: &Value| -> (Input, Value) {
+        let name = c["name"].as_str().unwrap_or_default().to_string();
+        let kind = match c["widget"].as_str() {
+            Some("button") => "button",
+            Some("toggle") => "toggle",
+            _ => "number",
+        };
+        let start = match kind {
+            "number" => c["value"].clone(),
+            _ => json!(c["value"].as_f64().is_some_and(|v| v != 0.0)),
+        };
+        let id = format!("{part}.{name}");
+        let mut spec = json!({"id": id, "part": part, "kind": kind, "start": start});
+        for key in ["label", "unit", "min", "max", "step", "nullable", "axes"] {
+            if (kind == "number" || key == "label")
+                && let Some(v) = c.get(key).filter(|v| !v.is_null())
+            {
+                spec[key] = v.clone();
+            }
+        }
+        (
+            Input {
+                id,
+                part: part.to_string(),
+                kind,
+                how: How::Set { name },
+                start,
+            },
+            spec,
+        )
+    };
+    for (name, v) in &pins {
+        let (Some(part), Some(input)) = (v["part"].as_str(), v["input"].as_str()) else {
+            continue;
+        };
+        if part != src.mcu {
+            continue;
+        }
+        let Some(c) = control_of(part, input) else {
+            continue;
+        };
+        let (input, mut spec) = number_input(part, &c);
+        let pin = src.chip.get(name);
+        let onboard = pin.and_then(|p| onboard_on("button", p));
+        if let Some(label) = label_of(name).or(onboard.clone()) {
+            spec["label"] = json!(label);
+        }
+        if by_net.values().any(|n| n == name) {
+            spec["line"] = json!(name);
+        }
+        if let (Some(button), Some(pin)) = (onboard, pin) {
+            parts.push(
+                json!({"id": format!("{}.{button}", src.mcu), "type": "onboard-button",
+                              "label": button, "pin": pin, "input": input.id}),
+            );
+        }
+        inputs.push((input, spec));
+    }
+    for led in src.onboard.iter().filter(|o| o["kind"] == "led") {
+        let name = led["name"].as_str().unwrap_or_default();
+        parts.push(
+            json!({"id": format!("{}.{name}", src.mcu), "type": "onboard-led",
+                          "label": name, "pin": led["pin"]}),
+        );
+    }
+    for part in src.controls.iter().filter(|p| p["id"] != src.mcu) {
+        let id = part["id"].as_str().unwrap_or_default();
+        for c in part["controls"].as_array().into_iter().flatten() {
+            if c["advanced"] == true {
+                continue;
+            }
+            if c["kind"] == "input" {
+                inputs.push(number_input(id, c));
+                continue;
+            }
+            let actions: Vec<&str> = c["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if actions.contains(&"pressed") {
+                let input = Input {
+                    id: format!("{id}.pressed"),
+                    part: id.to_string(),
+                    kind: "button",
+                    how: How::Presses,
+                    start: json!(false),
+                };
+                let spec = json!({"id": input.id, "part": id, "kind": "button", "start": false});
+                inputs.push((input, spec));
+            }
+            for action in actions
+                .into_iter()
+                .filter(|a| !["pressed", "released"].contains(a))
+            {
+                let input = Input {
+                    id: format!("{id}.{action}"),
+                    part: id.to_string(),
+                    kind: "event",
+                    how: How::Event {
+                        action: action.to_string(),
+                    },
+                    start: Value::Null,
+                };
+                let spec = json!({"id": input.id, "part": id, "kind": "event", "start": null});
+                inputs.push((input, spec));
+            }
+        }
+    }
+    if let Some(wanted) = src.live_inputs {
+        // An input is kept when check.yaml names it, its part, or the
+        // pins.json name of either.
+        inputs.retain(|(input, _)| {
+            wanted.iter().any(|w| {
+                *w == input.id
+                    || *w == input.part
+                    || pins.get(w).is_some_and(|v| match (&input.how, v) {
+                        (_, Value::Object(o))
+                            if o.get("part").and_then(Value::as_str) == Some(&input.part) =>
+                        {
+                            match (o.get("input").and_then(Value::as_str), &input.how) {
+                                (Some(name), How::Set { name: own }) => name == own,
+                                (Some(_), _) => false,
+                                (None, _) => true,
+                            }
+                        }
+                        _ => false,
+                    })
+            })
+        });
+    }
+    let json = json!({
+        "v": 1, "venue": src.venue, "exercise": src.exercise,
+        "parts": parts,
+        "wires": board["wires"].as_array().cloned().unwrap_or_default(),
+        "lines": lines,
+        "inputs": inputs.iter().map(|(_, spec)| spec.clone()).collect::<Vec<_>>(),
+        "history_ms": HISTORY_MS,
+    });
+    Manifest {
+        json,
+        lines: by_net,
+        inputs: inputs.into_iter().map(|(input, _)| input).collect(),
+    }
+}
+
+/// The one board clock the page is shown: `shown` moves on in wall time
+/// at the board's measured speed, `playout` behind the board time heard.
+#[derive(Debug, Clone)]
+pub struct Clock {
+    shown: f64,
+    playout: f64,
+    /// The board time everything is known to have been heard up to.
+    complete: f64,
+    /// The latest board time of anything heard.
+    latest: f64,
+    /// Board time reports, `(wall s, board ms)`.
+    reports: VecDeque<(f64, f64)>,
+    /// How late what was heard arrived, `(wall s, ms)`.
+    late: VecDeque<(f64, f64)>,
+    last: Option<f64>,
+    /// The board time it is held at, while paused or restarting.
+    held: Option<f64>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            shown: 0.0,
+            playout: PLAYOUT_START_MS,
+            complete: 0.0,
+            latest: 0.0,
+            reports: VecDeque::new(),
+            late: VecDeque::new(),
+            last: None,
+            held: None,
+        }
+    }
+}
+
+impl Clock {
+    #[cfg(test)]
+    pub fn shown(&self) -> f64 {
+        self.shown
+    }
+
+    #[cfg(test)]
+    pub fn playout(&self) -> f64 {
+        self.playout
+    }
+
+    /// Board ms per wall ms, from the reports of the last few seconds.
+    pub fn speed(&self) -> f64 {
+        match (self.reports.front(), self.reports.back()) {
+            (Some(a), Some(b)) if b.0 - a.0 >= 1.0 => {
+                ((b.1 - a.1) / ((b.0 - a.0) * 1000.0)).clamp(0.05, 4.0)
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// The board time now, as best known: the recent reports run on at
+    /// the board's speed, never past where it is held.
+    fn ideal(&self, now: f64) -> f64 {
+        let speed = self.speed();
+        let run_on = self
+            .reports
+            .iter()
+            .filter(|(w, _)| now - w <= FRESH_S)
+            .map(|(w, b)| b + (now - w).max(0.0) * 1000.0 * speed)
+            .fold(self.complete, f64::max);
+        match self.held {
+            Some(at) => run_on.min(at.max(self.complete)),
+            None => run_on,
+        }
+    }
+
+    /// Everything up to board time `t` has been heard, at wall time `now`.
+    pub fn report(&mut self, now: f64, t: f64) {
+        // Reports that come together say one time, the latest: a burst
+        // of them is not the board running fast.
+        match self.reports.back_mut() {
+            Some(last) if now - last.0 < TOGETHER_S => last.1 = last.1.max(t),
+            _ => self.reports.push_back((now, t)),
+        }
+        while self.reports.len() > 2
+            && self
+                .reports
+                .front()
+                .is_some_and(|(w, _)| now - w > SPEED_WINDOW_S)
+        {
+            self.reports.pop_front();
+        }
+        self.complete = self.complete.max(t);
+        self.arrived(now, t);
+    }
+
+    /// Something of board time `t` arrived at `now`: how late it is sets
+    /// the playout delay.
+    pub fn arrived(&mut self, now: f64, t: f64) {
+        self.latest = self.latest.max(t);
+        let late = (self.ideal(now) - t).max(0.0);
+        self.late.push_back((now, late));
+        while self
+            .late
+            .front()
+            .is_some_and(|(w, _)| now - w > LATE_WINDOW_S)
+        {
+            self.late.pop_front();
+        }
+        if self.late.len() >= PLAYOUT_SAMPLES {
+            let mut lates: Vec<f64> = self.late.iter().map(|(_, l)| *l).collect();
+            lates.sort_by(f64::total_cmp);
+            let at = ((lates.len() as f64) * 0.95).ceil() as usize;
+            let p95 = lates[at.clamp(1, lates.len()) - 1];
+            self.playout = (p95 + PLAYOUT_MARGIN_MS).clamp(PLAYOUT_MARGIN_MS, 5_000.0);
+        }
+    }
+
+    /// Hold the board at `t`: paused, or restarting.
+    pub fn hold(&mut self, t: f64) {
+        self.complete = self.complete.max(t);
+        self.latest = self.latest.max(t);
+        self.held = Some(t);
+    }
+
+    /// The board runs on from where it was held, at `now`.
+    pub fn release(&mut self, now: f64) {
+        if let Some(at) = self.held.take() {
+            self.reports.clear();
+            self.reports.push_back((now, at.max(self.complete)));
+        }
+    }
+
+    /// Move the shown time on to wall time `now`.
+    pub fn advance(&mut self, now: f64) {
+        let Some(last) = self.last.replace(now) else {
+            return;
+        };
+        let dt = (now - last).max(0.0) * 1000.0;
+        let step = if let Some(at) = self.held {
+            // Held: shown runs on to where the board stopped, and stops.
+            (at - self.shown).clamp(0.0, dt)
+        } else {
+            let target = self.ideal(now) - self.playout;
+            let rate = if self.shown < target - 10.0 {
+                CATCH_UP
+            } else if self.shown > target + 10.0 {
+                (1.0 - (self.shown - target) / self.playout).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            dt * self.speed() * rate
+        };
+        self.shown = (self.shown + step).min(self.complete).max(self.shown);
+    }
+
+    /// The run is over: everything heard is shown.
+    pub fn end(&mut self) {
+        self.shown = self.shown.max(self.complete).max(self.latest);
+        self.held = Some(self.shown);
+    }
+}
+
+/// What was heard, waiting for the shown time to reach it.
+#[derive(Debug, Clone)]
+enum Heard {
+    Edge {
+        line: String,
+        level: u8,
+    },
+    Volts {
+        line: String,
+        volts: f64,
+    },
+    Serial(String),
+    Part {
+        part: String,
+        data: Value,
+    },
+    Input {
+        id: String,
+        value: Value,
+        cmd: Option<String>,
+    },
+    Scored(Value),
+}
+
+#[derive(Debug, Clone, Default)]
+struct Line {
+    level: Option<u8>,
+    /// The level the page was last sent: a fast line's changes only
+    /// with its summaries.
+    sent: Option<u8>,
+    volts: Option<f64>,
+    edges: VecDeque<(f64, u8)>,
+    summary: Option<Value>,
+    fast: bool,
+    /// The bucket of board time being counted, from its start.
+    bucket: f64,
+    count: usize,
+    rises: usize,
+    high_ms: f64,
+    /// When the level last changed, in this bucket.
+    since: f64,
+}
+
+#[derive(Debug, Clone)]
+struct InputState {
+    value: Value,
+    pending: Option<String>,
+    asked: Option<Value>,
+}
+
+/// The run's status as its `run` op says it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub status: &'static str,
+    pub ends_at: u64,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+    pub pause_ends_at: Option<u64>,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        json!({"status": self.status, "ends_at": self.ends_at, "reason": self.reason,
+               "detail": self.detail, "pause_ends_at": self.pause_ends_at})
+    }
+}
+
+/// A live run's model.
+pub struct Model {
+    manifest: Manifest,
+    pub seq: u64,
+    pub epoch: u64,
+    /// The seq of the snapshot the epoch began with.
+    epoch_seq: u64,
+    pub run: Run,
+    pub clock: Clock,
+    heard: Vec<(f64, u64, Heard)>,
+    heard_n: u64,
+    lines: BTreeMap<String, Line>,
+    inputs: BTreeMap<String, InputState>,
+    parts: BTreeMap<String, (f64, Value)>,
+    serial: VecDeque<(f64, String)>,
+    scored: Value,
+    ops: Vec<Value>,
+    ring: VecDeque<ModelEvent>,
+    sent_clock: (f64, f64),
+    tx: broadcast::Sender<ModelEvent>,
+}
+
+impl Model {
+    pub fn new(manifest: Manifest, ends_at: u64) -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        let mut model = Self {
+            manifest,
+            seq: 1,
+            epoch: 1,
+            epoch_seq: 1,
+            run: Run {
+                status: "running",
+                ends_at,
+                reason: None,
+                detail: None,
+                pause_ends_at: None,
+            },
+            clock: Clock::default(),
+            heard: Vec::new(),
+            heard_n: 0,
+            lines: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            serial: VecDeque::new(),
+            scored: Value::Null,
+            ops: Vec::new(),
+            ring: VecDeque::new(),
+            sent_clock: (-1.0, -1.0),
+            tx,
+        };
+        model.clear();
+        model
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The exercise the run is of, in the manifest.
+    pub fn set_exercise(&mut self, exercise: &str) {
+        self.manifest.json["exercise"] = json!(exercise);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ModelEvent> {
+        self.tx.subscribe()
+    }
+
+    /// The state as the epoch starts: nothing heard, inputs at their starts.
+    fn clear(&mut self) {
+        self.clock = Clock::default();
+        self.heard.clear();
+        self.ops.clear();
+        self.ring.clear();
+        self.serial.clear();
+        self.parts.clear();
+        self.sent_clock = (-1.0, -1.0);
+        self.lines = self
+            .manifest
+            .lines
+            .values()
+            .map(|name| (name.clone(), Line::default()))
+            .collect();
+        self.inputs = self
+            .manifest
+            .inputs
+            .iter()
+            .map(|i| {
+                (
+                    i.id.clone(),
+                    InputState {
+                        value: i.start.clone(),
+                        pending: None,
+                        asked: None,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    fn hear(&mut self, t: f64, what: Heard) {
+        self.heard_n += 1;
+        let key = (t, self.heard_n);
+        let at = self.heard.partition_point(|(ht, hn, _)| (*ht, *hn) <= key);
+        self.heard.insert(at, (t, self.heard_n, what));
+    }
+
+    /// A level (and on an analog line, volts) on net `net` at board time
+    /// `t`, heard at wall time `now`. A net not shown is left out.
+    pub fn heard_edge(&mut self, now: f64, net: &str, t: f64, level: u8, volts: Option<f64>) {
+        let Some(line) = self.manifest.lines.get(net).cloned() else {
+            return;
+        };
+        self.clock.arrived(now, t);
+        if let Some(volts) = volts {
+            self.hear(
+                t,
+                Heard::Volts {
+                    line: line.clone(),
+                    volts,
+                },
+            );
+        }
+        self.hear(t, Heard::Edge { line, level });
+    }
+
+    /// Everything up to board time `t` has been heard.
+    pub fn heard_time(&mut self, now: f64, t: f64) {
+        self.clock.report(now, t);
+    }
+
+    pub fn heard_serial(&mut self, now: f64, t: f64, text: &str) {
+        self.clock.arrived(now, t);
+        self.hear(t, Heard::Serial(text.to_string()));
+    }
+
+    pub fn heard_part(&mut self, now: f64, part: &str, t: f64, data: Value) {
+        self.clock.arrived(now, t);
+        self.hear(
+            t,
+            Heard::Part {
+                part: part.to_string(),
+                data,
+            },
+        );
+    }
+
+    /// The board did `control` at board time `t`: the page's command
+    /// `cmd`, or check.yaml's own (`None`).
+    pub fn heard_control(&mut self, control: &LiveControl, t: f64, cmd: Option<String>) {
+        if let Some((input, value)) = self.manifest.took(control, t) {
+            let id = input.id.clone();
+            self.hear(t, Heard::Input { id, value, cmd });
+        }
+    }
+
+    /// The page asked for `input` to take `value`, as command `cmd`.
+    pub fn pending(&mut self, input: &str, cmd: &str, value: Value) {
+        if let Some(state) = self.inputs.get_mut(input) {
+            state.pending = Some(cmd.to_string());
+            state.asked = Some(value.clone());
+        }
+        self.ops.push(json!(["pending", input, cmd, value]));
+    }
+
+    /// The command `cmd` (for `input`, if any) was not done.
+    pub fn refused(&mut self, input: Option<&str>, cmd: Option<&str>, code: &str, message: &str) {
+        let input = input.map(str::to_string).or_else(|| {
+            let cmd = cmd?;
+            self.inputs
+                .iter()
+                .find(|(_, s)| s.pending.as_deref() == Some(cmd))
+                .map(|(id, _)| id.clone())
+        });
+        if let Some(state) = input.as_ref().and_then(|i| self.inputs.get_mut(i))
+            && state.pending.as_deref() == cmd
+        {
+            state.pending = None;
+            state.asked = None;
+        }
+        self.ops.push(json!(["refused", input, cmd, code, message]));
+    }
+
+    fn set_run(&mut self) {
+        let run = self.run.json();
+        self.ops.push(json!(["run", run]));
+    }
+
+    pub fn paused(&mut self, t: f64, pause_ends_at: u64) {
+        self.clock.hold(t);
+        self.run.status = "paused";
+        self.run.pause_ends_at = Some(pause_ends_at);
+        self.set_run();
+    }
+
+    pub fn resumed(&mut self, now: f64, ends_at: u64) {
+        self.clock.release(now);
+        self.run.status = "running";
+        self.run.ends_at = ends_at;
+        self.run.pause_ends_at = None;
+        self.set_run();
+    }
+
+    pub fn limit(&mut self, ends_at: u64) {
+        self.run.ends_at = ends_at;
+        self.set_run();
+    }
+
+    /// The board is being started again: what it showed stays until it is.
+    pub fn restarting(&mut self) {
+        let t = self.clock.complete;
+        self.clock.hold(t);
+        self.run.status = "restarting";
+        self.run.pause_ends_at = None;
+        self.set_run();
+    }
+
+    /// The board starts again from its time 0: a new epoch, sent to every
+    /// listener as a snapshot. `scored` stays until a new attempt is.
+    pub fn reset(&mut self, ends_at: u64) {
+        self.epoch += 1;
+        self.clear();
+        self.run.status = "running";
+        self.run.ends_at = ends_at;
+        self.run.pause_ends_at = None;
+        self.seq += 1;
+        self.epoch_seq = self.seq;
+        let snapshot = self.snapshot_event();
+        let _ = self.tx.send(snapshot);
+    }
+
+    /// The window was judged: shown once the board reaches its end.
+    pub fn scored(&mut self, answer: &Value, at_ms: f64) {
+        let checks = answer.get("verdicts").cloned().unwrap_or_else(|| json!([]));
+        let status = answer
+            .get("check_status")
+            .and_then(Value::as_str)
+            .unwrap_or(if answer.get("error").is_some() {
+                "error"
+            } else {
+                "unknown"
+            });
+        let scored = json!({"status": status, "checks": checks, "at_ms": at_ms, "answer": answer});
+        self.hear(at_ms, Heard::Scored(scored));
+    }
+
+    /// The run is over: everything heard is shown at once.
+    pub fn ended(&mut self, reason: &str, detail: &str) {
+        // The window's score can be past the last board time heard.
+        if let Some((t, _, _)) = self.heard.last() {
+            self.clock.latest = self.clock.latest.max(*t);
+        }
+        self.clock.end();
+        self.release_upto(f64::INFINITY);
+        self.roll_lines(self.clock.shown);
+        self.push_clock(true);
+        self.run.status = "ended";
+        self.run.reason = Some(reason.to_string());
+        self.run.detail = Some(detail.to_string());
+        self.run.pause_ends_at = None;
+        self.set_run();
+        self.flush();
+    }
+
+    /// Move the shown clock on to `now`, let what it passed into the
+    /// state, and send the diff.
+    pub fn tick(&mut self, now: f64) {
+        if self.run.status != "ended" {
+            self.clock.advance(now);
+            let shown = self.clock.shown;
+            self.release_upto(shown);
+            self.roll_lines(shown);
+            self.push_clock(false);
+        }
+        self.flush();
+    }
+
+    fn push_clock(&mut self, always: bool) {
+        let now = (self.clock.shown, self.clock.playout.round());
+        if always || now != self.sent_clock {
+            self.sent_clock = now;
+            self.ops.push(json!(["clock", round3(now.0), now.1]));
+        }
+    }
+
+    fn release_upto(&mut self, shown: f64) {
+        let due = self.heard.partition_point(|(t, _, _)| *t <= shown);
+        let items: Vec<_> = self.heard.drain(..due).collect();
+        for (t, _, what) in items {
+            match what {
+                Heard::Edge { line, level } => self.edge(&line, t, level),
+                Heard::Volts { line, volts } => {
+                    if let Some(l) = self.lines.get_mut(&line)
+                        && l.volts.is_none_or(|v| (v - volts).abs() > 1e-3)
+                    {
+                        l.volts = Some(volts);
+                        self.ops
+                            .push(json!(["volts", line, round3(t), round3(volts)]));
+                    }
+                }
+                Heard::Serial(text) => {
+                    self.serial.push_back((t, text.clone()));
+                    while self.serial.len() > SERIAL_KEPT {
+                        self.serial.pop_front();
+                    }
+                    self.ops.push(json!(["serial", round3(t), text]));
+                }
+                Heard::Part { part, data } => {
+                    self.parts.insert(part.clone(), (t, data.clone()));
+                    self.ops.push(json!(["part", part, round3(t), data]));
+                }
+                Heard::Input { id, value, cmd } => {
+                    if let Some(state) = self.inputs.get_mut(&id) {
+                        state.value = value.clone();
+                        if cmd.is_some() && state.pending == cmd {
+                            state.pending = None;
+                            state.asked = None;
+                        }
+                    }
+                    self.ops.push(json!(["input", id, round3(t), value, cmd]));
+                }
+                Heard::Scored(scored) => {
+                    self.scored = scored.clone();
+                    self.ops.push(json!(["scored", scored]));
+                }
+            }
+        }
+    }
+
+    /// A level on a line at `t`, in the order of board time.
+    fn edge(&mut self, name: &str, t: f64, level: u8) {
+        self.roll_line(name, t);
+        let Some(line) = self.lines.get_mut(name) else {
+            return;
+        };
+        if line.level == Some(level) {
+            return;
+        }
+        if line.level == Some(1) {
+            line.high_ms += t - line.since.max(line.bucket);
+        }
+        line.since = t;
+        line.level = Some(level);
+        line.count += 1;
+        if level == 1 {
+            line.rises += 1;
+        }
+        if !line.fast && line.count > FAST_EDGES {
+            line.fast = true;
+        }
+        if !line.fast {
+            line.sent = Some(level);
+            line.edges.push_back((t, level));
+            self.ops.push(json!(["edge", name, round3(t), level]));
+        }
+    }
+
+    fn roll_lines(&mut self, upto: f64) {
+        let names: Vec<String> = self.lines.keys().cloned().collect();
+        for name in names {
+            self.roll_line(&name, upto);
+        }
+        let from = upto - HISTORY_MS;
+        for line in self.lines.values_mut() {
+            while line.edges.front().is_some_and(|(t, _)| *t < from)
+                || line.edges.len() > EDGES_KEPT
+            {
+                line.edges.pop_front();
+            }
+        }
+    }
+
+    /// Close the line's buckets that end by `upto`: a fast line sends its
+    /// summary for each, and is slow again after a quiet one.
+    fn roll_line(&mut self, name: &str, upto: f64) {
+        let Some(line) = self.lines.get_mut(name) else {
+            return;
+        };
+        while upto >= line.bucket + BUCKET_MS {
+            let end = line.bucket + BUCKET_MS;
+            if line.fast {
+                if line.level == Some(1) {
+                    line.high_ms += end - line.since.max(line.bucket);
+                }
+                let duty = (line.high_ms / BUCKET_MS).clamp(0.0, 1.0);
+                let hz = line.rises as f64 * 1000.0 / BUCKET_MS;
+                let level = line.level.unwrap_or(0);
+                line.sent = Some(level);
+                line.summary = Some(json!({"from_ms": round3(line.bucket), "to_ms": round3(end),
+                                           "duty": round3(duty), "hz": hz}));
+                self.ops.push(json!([
+                    "summary",
+                    name,
+                    round3(line.bucket),
+                    round3(end),
+                    round3(duty),
+                    hz,
+                    level
+                ]));
+                if line.count < SLOW_EDGES {
+                    line.fast = false;
+                    line.summary = None;
+                    // Its edges start again from the level it is at.
+                    line.edges.clear();
+                    if let Some(level) = line.level {
+                        line.edges.push_back((end, level));
+                        self.ops.push(json!(["edge", name, round3(end), level]));
+                    }
+                }
+            }
+            line.count = 0;
+            line.rises = 0;
+            line.high_ms = 0.0;
+            // A quiet stretch is skipped whole.
+            line.bucket = if line.fast {
+                end
+            } else {
+                (upto / BUCKET_MS).floor() * BUCKET_MS
+            };
+        }
+    }
+
+    /// Send what changed since the last diff, if anything did.
+    pub fn flush(&mut self) {
+        if self.ops.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        let ops = std::mem::take(&mut self.ops);
+        let data = json!({"seq": self.seq, "epoch": self.epoch, "ops": ops}).to_string();
+        let event = ModelEvent {
+            id: self.seq,
+            name: "diff",
+            data: Arc::from(data),
+        };
+        self.ring.push_back(event.clone());
+        while self.ring.len() > RING {
+            self.ring.pop_front();
+        }
+        let _ = self.tx.send(event);
+    }
+
+    pub fn state(&self) -> Value {
+        let lines: serde_json::Map<String, Value> = self
+            .lines
+            .iter()
+            .map(|(name, l)| {
+                let edges: Vec<Value> = l
+                    .edges
+                    .iter()
+                    .map(|(t, v)| json!([round3(*t), v]))
+                    .collect();
+                (
+                    name.clone(),
+                    json!({"level": l.sent, "volts": l.volts, "edges": edges, "summary": l.summary}),
+                )
+            })
+            .collect();
+        let inputs: serde_json::Map<String, Value> = self
+            .inputs
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    json!({"value": s.value, "pending": s.pending, "asked": s.asked}),
+                )
+            })
+            .collect();
+        let parts: serde_json::Map<String, Value> = self
+            .parts
+            .iter()
+            .map(|(id, (t, data))| (id.clone(), json!({"t_ms": round3(*t), "data": data})))
+            .collect();
+        let serial: Vec<Value> = self
+            .serial
+            .iter()
+            .map(|(t, text)| json!([round3(*t), text]))
+            .collect();
+        json!({
+            "seq": self.seq, "epoch": self.epoch,
+            "run": self.run.json(),
+            "clock": {"shown_ms": round3(self.clock.shown), "playout_ms": self.clock.playout.round()},
+            "lines": lines, "inputs": inputs, "parts": parts, "serial": serial,
+            "scored": self.scored,
+        })
+    }
+
+    fn snapshot_event(&self) -> ModelEvent {
+        let data = json!({"manifest": self.manifest.json, "state": self.state()}).to_string();
+        ModelEvent {
+            id: self.seq,
+            name: "snapshot",
+            data: Arc::from(data),
+        }
+    }
+
+    /// What a page that last had seq `last` is sent first: the diffs
+    /// after it while they are all kept in this epoch, else a snapshot.
+    pub fn since(&mut self, last: Option<u64>) -> Vec<ModelEvent> {
+        self.flush();
+        if let Some(last) = last
+            && last >= self.epoch_seq
+            && last <= self.seq
+        {
+            if last == self.seq {
+                return Vec::new();
+            }
+            if self.ring.front().is_some_and(|e| e.id <= last + 1) {
+                return self.ring.iter().filter(|e| e.id > last).cloned().collect();
+            }
+        }
+        vec![self.snapshot_event()]
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests;
