@@ -5326,7 +5326,7 @@ const SIM86_CONTROLS_CATALOG: &str = r#"{
  "Btn": {"name": "Button", "description": "4-leg push button. Events: 'pressed', 'released'."},
  "Ldr": {"name": "Photoresistor (LDR)", "description": "R = 15 k (lux/10)^-0.7.", "inputs": [{"default": 100.0, "label": "Light", "max": 10000.0, "min": 0.1, "name": "lux", "step": 0.1, "unit": "lux"}]},
  "Potentiometer": {"name": "Potentiometer", "inputs": [{"default": 0.5, "label": "Position", "max": 1.0, "min": 0.0, "name": "position", "step": 0.01, "unit": ""}]},
- "HCSR04": {"name": "Ultrasonic ranger HC-SR04", "description": "Power VCC from 5 V, ground GND, drive TRIG from an MCU output and bring ECHO to an MCU input through a divider (ECHO is 5 V). Event: {\"distance_cm\": 2..400} sets the target, {\"distance_cm\": null} removes it (no echo)."},
+ "HCSR04": {"name": "Ultrasonic ranger HC-SR04", "description": "Power VCC from 5 V, ground GND, drive TRIG from an MCU output and bring ECHO to an MCU input through a divider (ECHO is 5 V). Input distance 2..400 cm (or event {\"distance_cm\": 2..400}) sets the target; config.distance_cm sets it at start, {\"distance_cm\": null} removes it (no echo).", "inputs": [{"default": 100.0, "label": "Distance", "max": 400.0, "min": 2.0, "name": "distance", "step": 1.0, "unit": "cm"}]},
  "Fan": {"name": "Fan", "description": "Event: {\"speed_rpm\": 0..5000} sets its speed."},
  "Keypad4x4": {"name": "Keypad 4x4", "description": "Event: {\"pressed\":\"<keys>\"} gives the complete set of held keys, e.g. \"1A\" or \"\" to release all."}
 }"#;
@@ -5763,14 +5763,16 @@ async fn a_recorded_sim86_run_starts_its_parts_inputs_and_refuses_a_wrong_one() 
     assert!(!m.sim86_bin().join("runs").exists());
 }
 
-/// An HC-SR04's distance, which sim86 takes as an event of JSON, is an
-/// input the page can set, to a number of centimeters or to null (no
-/// target): its start is sent at 0 as that event, each change too, and the
-/// stream says what was set. Any part whose event is one number in a range
-/// is offered the same way, once what it senses at the start is known.
+/// An HC-SR04's distance is the catalog's input `distance`, in cm, which
+/// the page sets to a number or to null (no target, sent as the event
+/// sim86's catalog names for it), and sets by its old name `distance_cm`
+/// too: the board file's start by the old name is the new one's, sent at
+/// 0, and the stream says each by the new name. A part whose event is one
+/// number in a range is still offered as an input, once what it senses at
+/// the start is known.
 #[cfg(unix)]
 #[tokio::test]
-async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
+async fn the_page_sets_an_hcsr04s_distance_by_its_new_name_and_its_old_one() {
     let server = site("0.1.0", run_answer()).await;
     let m = controls_machine(SIM86_RANGER_BOARD);
     let served = m.serve(&server.uri());
@@ -5783,8 +5785,9 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
     assert_eq!(name, "controls");
     let ranger = |cm: Value| {
         json!({"id": "us1", "label": "Ultrasonic ranger HC-SR04", "type": "HCSR04", "controls": [
-            {"kind": "input", "name": "distance_cm", "label": "Distance", "unit": "cm",
-             "min": 2, "max": 400, "step": 1, "nullable": true, "value": cm}]})
+            {"kind": "input", "name": "distance", "label": "Distance", "unit": "cm",
+             "min": 2.0, "max": 400.0, "step": 1.0, "nullable": true, "was": ["distance_cm"],
+             "value": cm}]})
     };
     assert_eq!(
         controls,
@@ -5798,11 +5801,11 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
                  "min": 0, "max": 5000, "step": 1, "value": 1200}]},
         ]})
     );
-    // The starts go as the parts' events at 0, and not in their config.
+    // The starts go at 0, and not in the parts' config.
     assert_eq!(
         sim86_events(&m),
         [
-            json!({"run": "fake-run-1", "part": "us1", "action": r#"{"distance_cm": 50}"#, "t_ns": 0}),
+            json!({"run": "fake-run-1", "part": "us1", "action": "input:distance=50", "t_ns": 0}),
             json!({"run": "fake-run-1", "part": "fan2", "action": r#"{"speed_rpm": 1200}"#, "t_ns": 0}),
         ]
     );
@@ -5811,44 +5814,56 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
     assert_eq!(configs["us1"], json!({}));
     events.until("pin").await;
 
-    for (value, sent) in [
-        (json!(120), r#"{"distance_cm": 120}"#),
-        (Value::Null, r#"{"distance_cm": null}"#),
+    for (asked, value, sent) in [
+        ("distance", json!(120), "input:distance=120"),
+        ("distance_cm", json!(80), "input:distance=80"),
+        ("distance", Value::Null, r#"{"distance_cm": null}"#),
+        ("distance_cm", Value::Null, r#"{"distance_cm": null}"#),
     ] {
         let (status, set) = served
             .live_post(
                 &id,
                 "input",
-                json!({"part": "us1", "name": "distance_cm", "value": value}),
+                json!({"part": "us1", "name": asked, "value": value}),
             )
             .await;
         assert_eq!(status, 200, "{set}");
         let accepted = set["accepted"].clone();
         assert_eq!(
             set,
-            json!({"ok": true, "accepted": accepted, "part": "us1", "name": "distance_cm", "value": value})
+            json!({"ok": true, "accepted": accepted, "part": "us1", "name": "distance", "value": value}),
+            "{asked}"
         );
         let (event, _) = events.until("input").await;
         let t_ms = event["t_ms"].as_f64().unwrap();
         assert_eq!(
             event,
-            json!({"id": accepted, "part": "us1", "name": "distance_cm", "value": value, "t_ms": t_ms})
+            json!({"id": accepted, "part": "us1", "name": "distance", "value": value, "t_ms": t_ms})
         );
         let last = sim86_events(&m).pop().unwrap();
         assert_eq!(
             (&last["part"], &last["action"]),
-            (&json!("us1"), &json!(sent))
+            (&json!("us1"), &json!(sent)),
+            "{asked} {value}"
         );
     }
 
     for (body, said) in [
         (
-            json!({"part": "us1", "name": "distance_cm", "value": 1}),
-            "distance_cm is from 2 to 400 cm.",
+            json!({"part": "us1", "name": "distance", "value": 1}),
+            "distance is from 2 to 400 cm.",
         ),
         (
-            json!({"part": "us1", "name": "distance_cm", "value": [50]}),
-            "distance_cm is one number.",
+            json!({"part": "us1", "name": "distance_cm", "value": 1}),
+            "distance is from 2 to 400 cm.",
+        ),
+        (
+            json!({"part": "us1", "name": "distance", "value": [50]}),
+            "distance is one number.",
+        ),
+        (
+            json!({"part": "us1", "name": "range", "value": 50}),
+            "us1 has no input \"range\"; it has distance.",
         ),
         (
             json!({"part": "fan2", "name": "speed_rpm", "value": null}),
@@ -5870,7 +5885,7 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
             "{v}"
         );
     }
-    assert_eq!(sim86_events(&m).len(), 4);
+    assert_eq!(sim86_events(&m).len(), 6);
 
     // A page that starts to listen now sees no target.
     let mut late = LiveStream::open(&served, &id).await;
@@ -5887,8 +5902,8 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
 }
 
 /// Without a start in the board file an HC-SR04 is sent nothing, and its
-/// control says what sim86 has it sense then; a start may be null, and
-/// one out of range does not run.
+/// control says what sim86 has it sense then; a start may be null, by
+/// the new name or the old one, and one out of range does not run.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_recorded_sim86_run_starts_an_hcsr04_from_the_board_file() {
@@ -5901,8 +5916,10 @@ async fn a_recorded_sim86_run_starts_an_hcsr04_from_the_board_file() {
     };
     for (inputs, sent) in [
         ("{}", None),
+        (r#"{"distance": null}"#, Some(r#"{"distance_cm": null}"#)),
         (r#"{"distance_cm": null}"#, Some(r#"{"distance_cm": null}"#)),
-        (r#"{"distance_cm": 400}"#, Some(r#"{"distance_cm": 400}"#)),
+        (r#"{"distance": 400}"#, Some("input:distance=400")),
+        (r#"{"distance_cm": 400}"#, Some("input:distance=400")),
     ] {
         let m = controls_machine(&board(inputs));
         let (ok, v) = m.json(&server.uri(), &["run", "--sim", "sim86"]);
@@ -5921,16 +5938,16 @@ async fn a_recorded_sim86_run_starts_an_hcsr04_from_the_board_file() {
 
     for (inputs, said) in [
         (
+            r#"{"distance": 1}"#,
+            "us1 config.inputs: distance is from 2.0 to 400.0",
+        ),
+        (
             r#"{"distance_cm": 1}"#,
-            "us1 config.inputs: distance_cm is from 2 to 400",
+            "us1 config.inputs: distance_cm is from 2.0 to 400.0",
         ),
         (
             r#"{"distance_cm": "far"}"#,
             "us1 config.inputs: distance_cm is a number",
-        ),
-        (
-            r#"{"distance_cm": [50]}"#,
-            "us1 config.inputs: distance_cm is one number",
         ),
     ] {
         let m = controls_machine(&board(inputs));
@@ -5947,7 +5964,72 @@ async fn a_recorded_sim86_run_starts_an_hcsr04_from_the_board_file() {
     let id = v["live"].as_str().unwrap().to_string();
     let mut events = LiveStream::open(&served, &id).await;
     let (_, controls) = events.next().await.unwrap();
-    assert_eq!(controls["parts"][1]["controls"][0]["value"], json!(100));
+    assert_eq!(controls["parts"][1]["controls"][0]["value"], json!(100.0));
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+}
+
+/// check.yaml's sets of an HC-SR04's distance by its old name, at 0 ms and
+/// later, set the input sim86 now names `distance`: the one at 0 is set
+/// before the board runs, the later one goes in the scenario by the new
+/// name, and the page is told of it by the new name too.
+#[cfg(unix)]
+#[tokio::test]
+async fn check_yaml_sets_an_hcsr04s_distance_by_its_old_name() {
+    let server = site("0.1.0", run_answer()).await;
+    let check = "timeout_ms: 3000\nsetup:\n  - set: target\n    value: 120\n    at_ms: 0\n  - set: target\n    value: 30\n    at_ms: 1000\nassert:\n  - id: boot\n    serial_contains: \"ESP-ROM:esp32c3\"\n    within_ms: 900\n";
+    let pins = r#"{"user_led": "mcu.D1", "target": {"part": "us1", "input": "distance_cm"}}"#;
+    let ready = || {
+        let m = controls_machine(SIM86_RANGER_BOARD);
+        std::fs::write(m.exercise().join("check.yaml"), check).unwrap();
+        std::fs::write(m.exercise().join("sim86/pins.json"), pins).unwrap();
+        m
+    };
+    let m = ready();
+    m.json(&server.uri(), &["run", "--sim", "sim86"]);
+    let to_us1: Vec<Value> = sim86_events(&m)
+        .into_iter()
+        .filter(|e| e["part"] == "us1")
+        .map(|e| e["action"].clone())
+        .collect();
+    // check.yaml's 120 at 0, in place of the board file's 50.
+    assert_eq!(to_us1, [json!("input:distance=120.0")]);
+    let scenario: Value =
+        serde_json::from_str(m.sim86_saw("scenarios").lines().next().unwrap()).unwrap();
+    assert_eq!(
+        scenario["events"],
+        json!([{"at": "1000ms", "env": {"part": "us1", "input": "distance", "value": 30.0}}])
+    );
+
+    // A value out of range by the old name is refused before any run.
+    let m = ready();
+    std::fs::write(
+        m.exercise().join("check.yaml"),
+        check.replace("value: 30", "value: 500"),
+    )
+    .unwrap();
+    let (_, v) = m.json(&server.uri(), &["run", "--sim", "sim86"]);
+    assert!(
+        v.to_string()
+            .contains("target: distance_cm is from 2.0 to 400.0"),
+        "{v}"
+    );
+    assert!(!m.sim86_bin().join("runs").exists());
+
+    // Live, the page hears of the later set by the new name.
+    let m = ready();
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    let (_, controls) = events.next().await.unwrap();
+    assert_eq!(controls["parts"][1]["controls"][0]["value"], json!(120.0));
+    let (event, _) = events.until("input").await;
+    assert_eq!(
+        event,
+        json!({"part": "us1", "name": "distance", "value": 30.0, "t_ms": 1000.0})
+    );
     served.live_post(&id, "stop", json!({})).await;
     events.until("ended").await;
 }

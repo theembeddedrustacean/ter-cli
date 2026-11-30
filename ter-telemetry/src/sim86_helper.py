@@ -55,9 +55,16 @@ inputs, set after the board file's own. The later ones are in the
 request's scenario.
 
 A part whose catalog says its event is a JSON object of one number in a
-range ('Event: {"distance_cm": 2..400} ...') takes that number as an
+range ('Event: {"speed_rpm": 0..5000} ...') takes that number as an
 input of the same name, set by sending the part that object; null is
-allowed when the catalog says {"distance_cm": null} does something.
+allowed when the catalog says {"speed_rpm": null} does something. An
+input the catalog lists may be set to null the same way when its
+description names such an event for it ('{"distance_cm": null} removes
+it'): null is then sent as that event.
+
+An input sim86 has renamed (RENAMED) is set by its old name too, in the
+board file, in check.yaml's sets and from the page: it is the new one.
+Its control lists the old name in "was".
 
 Written by `ter install sim86` next to the Python environment that holds
 the sim86 package, and rewritten by ter when it changes. Do not edit it.
@@ -70,7 +77,7 @@ import threading
 import time
 import warnings
 
-HELPER = 14
+HELPER = 15
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -119,7 +126,13 @@ CATALOG_S = 24 * 3600
 # known neither here nor from the board file is not offered to the page.
 EVENT_DEFAULTS = {"HCSR04": {"distance_cm": 100}}
 
-# The ends of an event input's name that are its unit ("distance_cm").
+# Inputs sim86 has renamed, by part type, {old: new}: an HC-SR04's
+# target was the event input "distance_cm" and is the catalog's input
+# "distance", in cm (sim86's catalog, 2026-11-30). The old name still
+# sets the new one wherever ter is given an input's name.
+RENAMED = {"HCSR04": {"distance_cm": "distance"}}
+
+# The ends of an event input's name that are its unit ("speed_rpm").
 UNITS = {"cm", "mm", "m", "in", "us", "ms", "s", "hz", "khz", "mv", "v", "ma", "lux", "deg", "pct", "rpm"}
 
 LOW, HIGH = 1, 2
@@ -404,7 +417,17 @@ def opened(request):
     if problems:
         text = "; ".join(str(p) for p in problems)
         raise Failed("image" if "not a format" in text or "firmware" in text.lower() else "board", text)
-    return board, client, starts, by_event(board, client)
+    inputs = by_part(board, client)
+    renamed(request.get("scenario"), inputs)
+    return board, client, starts, inputs
+
+
+def renamed(scenario, inputs):
+    """The scenario's sets of an input by its old name, set by its new one."""
+    for event in (scenario or {}).get("events") or []:
+        env = event.get("env") if isinstance(event, dict) else None
+        if isinstance(env, dict) and "input" in env:
+            env["input"] = named(inputs.get(env.get("part")) or {}, str(env["input"]))
 
 
 def catalog(client, kind):
@@ -479,39 +502,71 @@ def event_inputs(kind, text):
 
 
 def inputs_of(kind, entry):
-    """A part's inputs, by name: the catalog's, and the one its event sets."""
-    specs = {str(s["name"]): s for s in entry.get("inputs") or [] if isinstance(s, dict) and s.get("name")}
-    for spec in event_inputs(kind, entry.get("description")):
-        specs.setdefault(spec["name"], spec)
+    """A part's inputs, by name: the catalog's, and the one its event sets.
+    A catalog input whose old name (RENAMED) is the event's is that input,
+    listing the old name in "was"; it may be null when the description
+    says the event takes null, sent then as that event ("null_event")."""
+    text = (entry or {}).get("description") or ""
+    specs = {
+        str(s["name"]): dict(s) for s in (entry or {}).get("inputs") or [] if isinstance(s, dict) and s.get("name")
+    }
+    for old, new in RENAMED.get(kind, {}).items():
+        if new in specs and old not in specs:
+            specs[new].setdefault("was", []).append(old)
+    for name, spec in specs.items():
+        for event in [name] + spec.get("was", []):
+            if re.search(r'\{\s*"' + re.escape(event) + r'"\s*:\s*null\s*\}', text):
+                spec["nullable"], spec["null_event"] = True, event
+                break
+    for spec in event_inputs(kind, text):
+        if named(specs, spec["name"]) not in specs:
+            specs[spec["name"]] = spec
     return specs
 
 
-def by_event(board, client):
-    """The inputs of the board's parts that are set by an event, {(part, name)}."""
-    found = set()
+def named(specs, name):
+    """The name a part's input has in `specs`: `name`, or the input that
+    lists it as its old name."""
+    if name in specs:
+        return name
+    for real, spec in specs.items():
+        if name in spec.get("was", []):
+            return real
+    return name
+
+
+def by_part(board, client):
+    """The inputs of each of the board's parts, {part: {name: spec}}; a
+    part the catalog does not answer for has none."""
+    found = {}
     for part in board.parts:
         try:
             entry = catalog(client, part.type)
         except Exception:  # noqa: BLE001 - set as sim86 takes inputs then
             continue
-        for name, spec in inputs_of(part.type, entry).items():
-            if spec.get("event"):
-                found.add((part.id, name))
+        found[part.id] = inputs_of(part.type, entry)
     return found
 
 
-def set_input(run, events, part, name, value):
-    """Set a part's input: by its event when the part takes it so."""
-    if (part, name) in events:
+def set_input(run, inputs, part, name, value):
+    """Set a part's input (`inputs` as `by_part` gives them): by its event
+    when the part takes it so, null by the event the catalog names for it."""
+    specs = inputs.get(part) or {}
+    name = named(specs, name)
+    spec = specs.get(name) or {}
+    if spec.get("event"):
         run.event(part, json.dumps({name: value}))
+    elif value is None and spec.get("null_event"):
+        run.event(part, json.dumps({spec["null_event"]: None}))
     else:
         run[part].set_input(name, value)
 
 
 def wrong_input(specs, name, value):
     """What is wrong with setting input `name` to `value`, by the catalog's
-    inputs of the part (`specs`, by name); None when nothing is."""
-    spec = specs.get(name)
+    inputs of the part (`specs`, by name); None when nothing is. Said with
+    the name as it was written."""
+    spec = specs.get(named(specs, name))
     if spec is None:
         return f"there is no input {name!r}; it has {', '.join(sorted(specs)) or 'none'}"
     if value is None and spec.get("nullable"):
@@ -548,7 +603,7 @@ def starting(board, client):
             problem = wrong_input(specs, str(name), value) if entry is not None else None
             if problem:
                 raise Failed("board", f"{part.id} config.inputs: {problem}")
-            starts.setdefault(part.id, {})[str(name)] = value
+            starts.setdefault(part.id, {})[named(specs, str(name))] = value
     return starts
 
 
@@ -564,18 +619,19 @@ def setting(request, board, client, starts):
             entry = catalog(client, types[part])
         except Exception:  # noqa: BLE001 - unchecked then, as sim86 takes it
             entry = None
-        problem = wrong_input(inputs_of(types[part], entry), name, value) if entry is not None else None
+        specs = inputs_of(types[part], entry or {})
+        problem = wrong_input(specs, name, value) if entry is not None else None
         if problem:
             raise Failed("setup", f"{pin}: {problem}")
         if not item.get("at_ms"):
-            starts.setdefault(part, {})[name] = value
+            starts.setdefault(part, {})[named(specs, name)] = value
 
 
-def start_inputs(run, starts, events):
+def start_inputs(run, starts, inputs):
     """Set the inputs the parts start with, on a board paused at 0."""
-    for part, inputs in starts.items():
-        for name, value in inputs.items():
-            set_input(run, events, part, name, value)
+    for part, values in starts.items():
+        for name, value in values.items():
+            set_input(run, inputs, part, name, value)
 
 
 def part_controls(board, client, starts):
@@ -595,7 +651,7 @@ def part_controls(board, client, starts):
                 # What it senses until set is not known: never shown wrong.
                 continue
             control = {"kind": "input", "name": name}
-            for key in ("label", "unit", "min", "max", "step", "widget", "axes", "advanced", "nullable"):
+            for key in ("label", "unit", "min", "max", "step", "widget", "axes", "advanced", "nullable", "was"):
                 if spec.get(key) is not None:
                     control[key] = spec[key]
             control["value"] = start.get(name, spec.get("default"))
@@ -636,9 +692,9 @@ def record(request):
     told = Told() if stream else None
     if told is not None:
         told.start()
-    board, client, starts, events = opened(request)
+    board, client, starts, inputs = opened(request)
     if told is not None:
-        told.events = events
+        told.inputs = inputs
         if told.stop.is_set():
             raise Failed("stopped", "ter stopped the run before it started")
 
@@ -660,7 +716,7 @@ def record(request):
         if not halt.paused or halt.time_ns != 0:
             # Nothing before this moment was recorded: not a run to judge.
             return answer
-        start_inputs(run, starts, events)
+        start_inputs(run, starts, inputs)
         if watch:
             observe(run, watch)
         readers = {pin: Reader(run, pin, end_ns) for pin in watch}
@@ -751,8 +807,8 @@ class Told(threading.Thread):
         self.sim_run = None
         # The id of a reset ter asked for, until the main loop does it.
         self.reset = None
-        # The parts' inputs set by an event, {(part, name)}.
-        self.events = set()
+        # The board's parts' inputs, {part: {name: spec}}.
+        self.inputs = {}
         # Whether ter has paused the board.
         self.paused = False
         self.worker = Worker(self)
@@ -883,7 +939,7 @@ class Worker(threading.Thread):
             return {"ev": "resumed", "t_ns": t_ns}
         if what == "input":
             part, name, value = str(asked["part"]), str(asked["name"]), asked["value"]
-            return {"ev": "input", "t_ns": self.held(run, lambda: set_input(run, told.events, part, name, value))}
+            return {"ev": "input", "t_ns": self.held(run, lambda: set_input(run, told.inputs, part, name, value))}
         if what == "action":
             part, action = str(asked["part"]), str(asked["action"])
             return {"ev": "action", "t_ns": self.held(run, lambda: run.event(part, action))}
@@ -1233,8 +1289,8 @@ def live(request):
     # ter can say stop while the run is still being made.
     told = Told()
     told.start()
-    board, client, starts, events = opened(request)
-    told.events = events
+    board, client, starts, inputs = opened(request)
+    told.inputs = inputs
     # A board file may carry limits of its own, meant for sim86's command.
     # ter holds a live run's limit: no simulated-time limit at all.
     board.limits = {}
@@ -1264,7 +1320,7 @@ def live(request):
             halt = new.status()
             if not halt.paused or halt.time_ns != 0:
                 raise Failed("not_paused", f"the recording starts {halt.time_ns / 1e6:.3f} ms in")
-            start_inputs(new, starts, events)
+            start_inputs(new, starts, inputs)
             if watch:
                 observe(new, watch)
             if shown:

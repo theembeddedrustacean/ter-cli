@@ -23,8 +23,11 @@
 //! (a button's press) is sent to the page as `controls`, from sim86's
 //! catalog, with the value each input starts at: the board file's
 //! `config.inputs`, else the catalog's default. A part whose event carries
-//! one number in a range (an HC-SR04's `{"distance_cm": 50}`) has it as an
-//! input too, `nullable` when the part can be sent null (no target). The
+//! one number in a range (a fan's `{"speed_rpm": 1200}`) has it as an
+//! input too, `nullable` when the part can be sent null; an input may be
+//! `nullable` too (an HC-SR04's `distance`: no target). An input sim86 has
+//! renamed lists its old name in `was` (the HC-SR04's `distance_cm`), and
+//! the page may set it by either; ter tells of it by the new one. The
 //! page sets an input or
 //! sends an event while the board runs or is paused; ter checks it against
 //! the controls first and answers at once, `accepted` with the id it is
@@ -422,6 +425,7 @@ impl Live {
                 "The board is restarting; send it again once it has.",
             ));
         }
+        let control = named(&self.state().controls, control);
         if let Some(why) = refused(&self.state().controls, &control) {
             return Err(CliError::new("bad_request", why));
         }
@@ -617,7 +621,11 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     };
 
     let nets = page_names(&venue.plan, &shown, &chip, &pins_json, &signals);
-    let setup = sim86::setup_controls(&stimuli, &venue.plan.buttons);
+    let mut setup = sim86::setup_controls(&stimuli, &venue.plan.buttons);
+    for step in setup.iter_mut().filter(|s| s.event == "input") {
+        let text = |k: &str| step.data[k].as_str().unwrap_or_default().to_string();
+        step.data["name"] = json!(input_named(&controls, &text("part"), &text("name")));
+    }
 
     let started_at = unix_ms();
     let (events, _) = broadcast::channel(4096);
@@ -666,6 +674,43 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         .run(over_tx),
     );
     Ok(Started::Live(live, first))
+}
+
+/// The name `part`'s input `name` has among the controls: `name`, or the
+/// input that lists it in `was`, its name before sim86 renamed it.
+fn input_named(controls: &[Value], part: &str, name: &str) -> String {
+    let inputs = || {
+        controls
+            .iter()
+            .filter(|p| p["id"] == part)
+            .filter_map(|p| p["controls"].as_array())
+            .flatten()
+            .filter(|c| c["kind"] == "input")
+    };
+    if inputs().any(|c| c["name"] == name) {
+        return name.to_string();
+    }
+    inputs()
+        .find(|c| {
+            c["was"]
+                .as_array()
+                .is_some_and(|was| was.iter().any(|w| w == name))
+        })
+        .and_then(|c| c["name"].as_str())
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// `control` with an input set by its old name set by its new one.
+fn named(controls: &[Value], control: LiveControl) -> LiveControl {
+    match control {
+        LiveControl::Input { part, name, value } => LiveControl::Input {
+            name: input_named(controls, &part, &name),
+            part,
+            value,
+        },
+        other => other,
+    }
 }
 
 /// The value of `part`'s input `name` among the controls, as it is set.
@@ -1664,8 +1709,9 @@ mod tests {
             json!({"id": "btn1", "label": "Button", "type": "Btn", "controls": [
                 {"kind": "action", "name": "events", "actions": ["pressed", "released"]}]}),
             json!({"id": "us1", "label": "Ultrasonic ranger HC-SR04", "type": "HCSR04", "controls": [
-                {"kind": "input", "name": "distance_cm", "label": "Distance", "unit": "cm",
-                 "min": 2, "max": 400, "step": 1, "nullable": true, "value": 100}]}),
+                {"kind": "input", "name": "distance", "label": "Distance", "unit": "cm",
+                 "min": 2.0, "max": 400.0, "step": 1.0, "nullable": true, "was": ["distance_cm"],
+                 "value": 100.0}]}),
         ];
         let input = |part: &str, name: &str, value: Value| LiveControl::Input {
             part: part.into(),
@@ -1680,9 +1726,9 @@ mod tests {
             input("ldr1", "lux", json!(500)),
             input("ldr1", "lux", json!(0.1)),
             input("imu", "acceleration", json!([0, 9.8, 0])),
-            input("us1", "distance_cm", json!(2)),
-            input("us1", "distance_cm", json!(400)),
-            input("us1", "distance_cm", Value::Null),
+            input("us1", "distance", json!(2)),
+            input("us1", "distance", json!(400)),
+            input("us1", "distance", Value::Null),
             action("btn1", "released"),
             LiveControl::Pause,
         ] {
@@ -1708,12 +1754,12 @@ mod tests {
             (input("ldr1", "lux", json!([1])), "lux is one number."),
             (input("ldr1", "lux", Value::Null), "lux is one number."),
             (
-                input("us1", "distance_cm", json!(1)),
-                "distance_cm is from 2 to 400 cm.",
+                input("us1", "distance", json!(1)),
+                "distance is from 2 to 400 cm.",
             ),
             (
-                input("us1", "distance_cm", json!([50])),
-                "distance_cm is one number.",
+                input("us1", "distance", json!([50])),
+                "distance is one number.",
             ),
             (
                 input("imu", "acceleration", Value::Null),
@@ -1738,6 +1784,50 @@ mod tests {
             refused(&[], &action("btn1", "pressed")).as_deref(),
             Some("No part of this board takes events.")
         );
+    }
+
+    #[test]
+    fn an_input_set_by_its_old_name_is_set_by_its_new_one() {
+        let parts = vec![
+            json!({"id": "us1", "type": "HCSR04", "controls": [
+                {"kind": "input", "name": "distance", "unit": "cm", "min": 2.0, "max": 400.0,
+                 "nullable": true, "was": ["distance_cm"], "value": 100.0}]}),
+            json!({"id": "ldr1", "type": "Ldr", "controls": [
+                {"kind": "input", "name": "lux", "min": 0.1, "max": 10000.0, "value": 100.0}]}),
+        ];
+        let input = |part: &str, name: &str, value: Value| LiveControl::Input {
+            part: part.into(),
+            name: name.into(),
+            value,
+        };
+        let renamed =
+            |part: &str, name: &str, value: Value| match named(&parts, input(part, name, value)) {
+                LiveControl::Input { name, .. } => name,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(renamed("us1", "distance_cm", json!(50)), "distance");
+        assert_eq!(renamed("us1", "distance_cm", Value::Null), "distance");
+        assert_eq!(renamed("us1", "distance", json!(50)), "distance");
+        // Only the part that had it: another part's input, or a name no
+        // input had, stays as it is and is refused as before.
+        assert_eq!(renamed("ldr1", "distance_cm", json!(50)), "distance_cm");
+        assert_eq!(renamed("us1", "range", json!(50)), "range");
+        let old = named(&parts, input("us1", "distance_cm", json!(1)));
+        assert_eq!(
+            refused(&parts, &old).as_deref(),
+            Some("distance is from 2 to 400 cm.")
+        );
+        assert_eq!(
+            refused(
+                &parts,
+                &named(&parts, input("us1", "distance_cm", json!(120)))
+            ),
+            None
+        );
+        assert!(matches!(
+            named(&parts, LiveControl::Pause),
+            LiveControl::Pause
+        ));
     }
 
     #[test]

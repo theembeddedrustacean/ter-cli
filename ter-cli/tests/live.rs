@@ -3135,8 +3135,10 @@ fn live_sim86_analog_net_carries_volts_that_follow_the_potentiometer() {
 /// An HC-SR04's distance set while the board runs changes what the program
 /// reads: ter's helper in `live` mode runs the Nucleo four-pin HC-SR04
 /// solution (trigger on D7, echo on D8), the ranger starting with a target
-/// at 50 cm by the board file's `config.inputs`, moves the target to
-/// 150 cm, then takes it away (null), which sim86 accepts. Needs the
+/// at 50 cm by the board file's `config.inputs` under the input's old
+/// name, `distance_cm`, moves the target to 150 cm by its new one,
+/// `distance`, then takes it away (null) by the old one, which sim86
+/// accepts. Needs the
 /// solution built into the pilot's `elf/`; a few seconds of sim86 time.
 #[test]
 #[ignore = "live sim86"]
@@ -3250,8 +3252,9 @@ fn live_sim86_distance_changes_what_the_ranger_reads() {
         .expect("the HC-SR04 is a part the page can change");
     assert_eq!(
         ranger["controls"],
-        serde_json::json!([{"kind": "input", "name": "distance_cm", "label": "Distance",
-            "unit": "cm", "min": 2, "max": 400, "step": 1, "nullable": true, "value": 50}]),
+        serde_json::json!([{"kind": "input", "name": "distance", "label": "Distance",
+            "unit": "cm", "min": 2.0, "max": 400.0, "step": 1.0, "nullable": true,
+            "was": ["distance_cm"], "value": 50}]),
         "{ranger}"
     );
 
@@ -3277,16 +3280,16 @@ fn live_sim86_distance_changes_what_the_ranger_reads() {
         "a target at 50 cm from the start: {near:?}"
     );
 
-    let set = |id: u64, value: Value, ask: &mut std::process::ChildStdin| {
+    let set = |id: u64, name: &str, value: Value, ask: &mut std::process::ChildStdin| {
         writeln!(
             ask,
             "{}",
-            serde_json::json!({"id": id, "do": "input", "part": "us1", "name": "distance_cm", "value": value})
+            serde_json::json!({"id": id, "do": "input", "part": "us1", "name": name, "value": value})
         )
         .unwrap();
         ask.flush().unwrap();
     };
-    set(1, serde_json::json!(150), &mut ask);
+    set(1, "distance", serde_json::json!(150), &mut ask);
     let mut set_at = None;
     let mut after: Vec<(f64, u32)> = Vec::new();
     // Until the reading moves, or for 3 s of the board's time.
@@ -3313,7 +3316,7 @@ fn live_sim86_distance_changes_what_the_ranger_reads() {
     }
 
     // No target: sim86 takes it (the program then waits for an echo).
-    set(2, Value::Null, &mut ask);
+    set(2, "distance_cm", Value::Null, &mut ask);
     let gone = loop {
         match next() {
             LiveLine::Reply { id: 2, answer } => break answer,

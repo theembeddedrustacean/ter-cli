@@ -360,6 +360,7 @@ class Run:
         _runs[run_id] = run
         _note("runs", json.dumps({"id": run_id, "duration": duration, "realtime": realtime, "paused": paused}))
         _note("configs", json.dumps({p.id: p.config for p in getattr(board, "parts", [])}))
+        _note("scenarios", json.dumps(scenario))
         return run
 
     def _now(self):
