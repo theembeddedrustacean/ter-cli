@@ -53,6 +53,9 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
         What::PulseWidthMs { .. } => format!(
             "This is how long {pin} stays on before it turns off again. Which wait in your program sets that time?"
         ),
+        What::OffTimeMs { .. } => format!(
+            "This is how long {pin} stays off before it turns on again. Which wait in your program sets that time, and is it the same as the one before {pin} turns off?"
+        ),
         What::PeriodMs { rises, .. } if *rises > 1 => format!(
             "A new beat starts every {rises} times {pin} turns on, so this is the whole beat: every time on and off in it, and the pause. Which waits in your program add up to it on each pass of your loop?"
         ),

@@ -15,8 +15,8 @@
 //!
 //! Check kinds: `serial_contains` and `is` take one of `within_ms`,
 //! `after_ms`, `between_ms`; `toggles_per_s`, `edge_count`,
-//! `pulse_width_ms` and `duty_pct` take `{min, max}` (either or both) and
-//! `window_ms`; `period_ms` takes `{min, max}` (max always) and a
+//! `pulse_width_ms`, `off_time_ms` and `duty_pct` take `{min, max}`
+//! (either or both) and `window_ms`; `period_ms` takes `{min, max}` (max always) and a
 //! `window_ms` at least twice max long; `serial_number` takes a regex whose first group is the
 //! number, `min` and `max` (either or both) and `window_ms`.
 //!
@@ -73,6 +73,22 @@
 //!     pulse_width_ms: { min: 90, max: 200 }
 //!     window_ms: [250, 690]
 //!     hint: "Count to the largest of the three numbers first."
+//! ```
+//!
+//! `pulse_width_ms` times each whole time on in the window, turn-on to
+//! turn-off; `off_time_ms` each whole time off, turn-off to turn-on. The
+//! two together say "on about a second, off about as long":
+//!
+//! ```yaml
+//! assert:
+//!   - id: on-about-1-s
+//!     pin: user_led
+//!     pulse_width_ms: { min: 800, max: 1300 }
+//!     window_ms: [300, 5500]
+//!   - id: off-about-1-s
+//!     pin: user_led
+//!     off_time_ms: { min: 800, max: 1200 }
+//!     window_ms: [300, 5500]
 //! ```
 //!
 //! `live.inputs` names what the page may press or set while the board runs
@@ -164,6 +180,13 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// Every whole time the pin is low inside the window, from a
+    /// turn-off to the turn-on after it, in ms.
+    OffTimeMs {
+        pin: String,
+        bounds: Bounds,
+        window: Window,
+    },
     /// The time from one turn-on of the pin to the `rises`th after it
     /// (the next, for 1), in ms: every such period inside the window is
     /// inside `bounds`, and the window holds as many as it can at
@@ -224,6 +247,7 @@ impl Check {
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
             | What::PulseWidthMs { pin, .. }
+            | What::OffTimeMs { pin, .. }
             | What::PeriodMs { pin, .. }
             | What::DutyPct { pin, .. } => Some(pin),
         }
@@ -237,6 +261,7 @@ impl Check {
             What::TogglesPerS { .. } => "toggles_per_s",
             What::EdgeCount { .. } => "edge_count",
             What::PulseWidthMs { .. } => "pulse_width_ms",
+            What::OffTimeMs { .. } => "off_time_ms",
             What::PeriodMs { .. } => "period_ms",
             What::DutyPct { .. } => "duty_pct",
             What::SerialNumber { .. } => "serial_number",
@@ -261,6 +286,7 @@ impl Check {
             What::TogglesPerS { window, .. }
             | What::EdgeCount { window, .. }
             | What::PulseWidthMs { window, .. }
+            | What::OffTimeMs { window, .. }
             | What::PeriodMs { window, .. }
             | What::DutyPct { window, .. }
             | What::SerialNumber { window, .. } => Some(window.1),
@@ -448,6 +474,7 @@ struct RawCheck {
     toggles_per_s: Option<Bounds>,
     edge_count: Option<Bounds>,
     pulse_width_ms: Option<Bounds>,
+    off_time_ms: Option<Bounds>,
     period_ms: Option<Bounds>,
     rises: Option<usize>,
     from_first_rise: Option<bool>,
@@ -655,13 +682,14 @@ impl RawCheck {
             self.toggles_per_s.is_some(),
             self.edge_count.is_some(),
             self.pulse_width_ms.is_some(),
+            self.off_time_ms.is_some(),
             self.period_ms.is_some(),
             self.duty_pct.is_some(),
             self.serial_number.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, period_ms, duty_pct, serial_number"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number"
                     .into(),
             ));
         }
@@ -779,6 +807,12 @@ impl RawCheck {
                 bounds: b,
                 window,
                 rises: self.rises.unwrap_or(1),
+            }
+        } else if let Some(b) = self.off_time_ms {
+            What::OffTimeMs {
+                pin: pin()?,
+                bounds: bounds(b)?,
+                window: window()?,
             }
         } else if let Some(b) = self.duty_pct {
             let b = bounds(b)?;

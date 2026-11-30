@@ -105,6 +105,7 @@ fn span_us(file: &CheckFile, check: &Check, rec: &Recording) -> (u64, u64) {
         What::TogglesPerS { window: w, .. }
         | What::EdgeCount { window: w, .. }
         | What::PulseWidthMs { window: w, .. }
+        | What::OffTimeMs { window: w, .. }
         | What::PeriodMs { window: w, .. }
         | What::DutyPct { window: w, .. }
         | What::SerialNumber { window: w, .. } => window(*w),
@@ -279,6 +280,14 @@ fn decisive(
                 .any(|(_, w)| !bounds.contains(*w as f64 / 1000.0));
             if out { normal(CheckStatus::Fail) } else { None }
         }
+        What::OffTimeMs { pin, bounds, .. } if lost.is_empty() => {
+            let pin = Pin::of(rec, pin);
+            let out = pin
+                .low_pulses_in(Window(a / MS, b.min(end) / MS))
+                .iter()
+                .any(|(_, w)| !bounds.contains(*w as f64 / 1000.0));
+            if out { normal(CheckStatus::Fail) } else { None }
+        }
         What::PeriodMs {
             pin, bounds, rises, ..
         } if lost.is_empty() => {
@@ -375,6 +384,7 @@ fn check_span(file: &CheckFile, check: &Check) -> String {
         What::TogglesPerS { window, .. }
         | What::EdgeCount { window, .. }
         | What::PulseWidthMs { window, .. }
+        | What::OffTimeMs { window, .. }
         | What::PeriodMs { window, .. }
         | What::DutyPct { window, .. }
         | What::SerialNumber { window, .. } => words::span(file, *window, false),
@@ -404,7 +414,7 @@ fn not_read(file: &CheckFile, check: &Check, rec: &Recording, lost: &[&Lost]) ->
     let label = file.label(check.pin().unwrap_or_default());
     let what = match &check.what {
         What::EdgeCount { .. } | What::TogglesPerS { .. } => "exact count of changes",
-        What::PulseWidthMs { .. } | What::PeriodMs { .. } => "timing",
+        What::PulseWidthMs { .. } | What::OffTimeMs { .. } | What::PeriodMs { .. } => "timing",
         What::DutyPct { .. } => "time on",
         _ => "level",
     };

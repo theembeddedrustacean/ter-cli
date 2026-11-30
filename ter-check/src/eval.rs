@@ -179,6 +179,11 @@ pub fn expected(check: &Check) -> String {
             bounds_text(bounds),
             window_text(*window)
         ),
+        What::OffTimeMs { bounds, window, .. } => format!(
+            "every low stretch {} ms long {}",
+            bounds_text(bounds),
+            window_text(*window)
+        ),
         What::PeriodMs {
             bounds,
             window,
@@ -359,6 +364,40 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             (
                 true,
                 format!("{n} {}, {widths}", if n == 1 { "pulse" } else { "pulses" }),
+            )
+        }
+        What::OffTimeMs {
+            pin,
+            bounds,
+            window,
+        } => {
+            let gaps = Pin::of(rec, pin).low_pulses_in(*window);
+            if gaps.is_empty() {
+                return (false, "no complete low stretch in the window".into());
+            }
+            if let Some((t, w)) = gaps
+                .iter()
+                .find(|(_, w)| !bounds.contains(*w as f64 / 1000.0))
+            {
+                return (
+                    false,
+                    format!("a {} ms low stretch at {} ms", ms(*w), ms(*t)),
+                );
+            }
+            let lo = gaps.iter().map(|p| p.1).min().expect("not empty");
+            let hi = gaps.iter().map(|p| p.1).max().expect("not empty");
+            let lengths = if lo == hi {
+                format!("{} ms", ms(lo))
+            } else {
+                format!("{} to {} ms", ms(lo), ms(hi))
+            };
+            let n = gaps.len();
+            (
+                true,
+                format!(
+                    "{n} low {}, {lengths}",
+                    if n == 1 { "stretch" } else { "stretches" }
+                ),
             )
         }
         What::PeriodMs {
@@ -625,12 +664,22 @@ impl Pin {
     }
 
     /// `(rise, width)` in µs of each high pulse inside the window.
-    pub(crate) fn high_pulses_in(&self, Window(a, b): Window) -> Vec<(u64, u64)> {
+    pub(crate) fn high_pulses_in(&self, window: Window) -> Vec<(u64, u64)> {
+        self.pulses_in(window, Level::High)
+    }
+
+    /// `(fall, length)` in µs of each time low inside the window, from a
+    /// turn-off to the turn-on after it.
+    pub(crate) fn low_pulses_in(&self, window: Window) -> Vec<(u64, u64)> {
+        self.pulses_in(window, Level::Low)
+    }
+
+    fn pulses_in(&self, Window(a, b): Window, level: Level) -> Vec<(u64, u64)> {
         let changes = self.changes(a * MS, b * MS);
         changes
             .windows(2)
             .filter_map(|w| match (w[0], w[1]) {
-                ((rise, Level::High), (fall, Level::Low)) => Some((rise, fall - rise)),
+                ((from, l), (to, next)) if l == level && next != level => Some((from, to - from)),
                 _ => None,
             })
             .collect()

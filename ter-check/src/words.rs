@@ -195,6 +195,68 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
+        What::OffTimeMs { bounds, window, .. } => {
+            let secs = Bounds {
+                min: bounds.min.map(|v| v / 1000.0),
+                max: bounds.max.map(|v| v / 1000.0),
+            };
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let gaps = pin.low_pulses_in(*window);
+                (pin, gaps)
+            });
+            let values = seen.as_ref().map(|s| widths(&s.1)).unwrap_or_default();
+            let shown = Shown::pick(Scale::Seconds, Some(&secs), &values);
+            let expected = format!(
+                "off for {} each time, {}",
+                range(&secs, &shown, " s"),
+                span(file, *window, true)
+            );
+            let observed = seen.map(|(pin, gaps)| {
+                let edges = pin.edges_in(*window);
+                if edges.is_empty() {
+                    return never(label, pin.level_from(window.0 * MS, window.1 * MS));
+                }
+                if gaps.is_empty() {
+                    return format!(
+                        "{label} was never off and then on again in that time: it {}",
+                        changes(&edges, *window)
+                    );
+                }
+                let lengths = widths(&gaps);
+                if let [(fall, _)] = gaps[..] {
+                    return format!(
+                        "{label} was off once, for {} s from {} s",
+                        shown.s(lengths[0]),
+                        moment(fall, *window)
+                    );
+                }
+                let lo = lengths.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = lengths.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let uniform = shown.s(lo) == shown.s(hi);
+                let mut out = if uniform {
+                    format!("{label} stayed off {} s between flashes", shown.s(lo))
+                } else {
+                    format!(
+                        "{label} stayed off {} to {} s between flashes",
+                        shown.s(lo),
+                        shown.s(hi)
+                    )
+                };
+                if !uniform
+                    && let Some((fall, w)) =
+                        gaps.iter().find(|(_, w)| !secs.contains(*w as f64 / 1e6))
+                {
+                    out.push_str(&format!(
+                        "; the one from {} s was {} s",
+                        moment(*fall, *window),
+                        shown.s(*w as f64 / 1e6)
+                    ));
+                }
+                out
+            });
+            (expected, observed)
+        }
         What::PeriodMs {
             bounds,
             window,
@@ -486,7 +548,7 @@ fn range(b: &Bounds, shown: &Shown, unit: &str) -> String {
     }
 }
 
-/// The widths of high pulses, in seconds.
+/// The widths of high (or low) pulses, in seconds.
 fn widths(pulses: &[(u64, u64)]) -> Vec<f64> {
     pulses.iter().map(|(_, w)| *w as f64 / 1e6).collect()
 }
@@ -1557,6 +1619,152 @@ mod tests {
         assert_eq!(
             expected(&some, &some.checks[0]),
             "turns on or off at least 2 times, in the first 1 s"
+        );
+    }
+
+    /// Two Rates' slow and fast windows, each timed on and off.
+    const TWO_RATES: &str = "timeout_ms: 14800\nlabels:\n  user_led: LD2\nassert:
+  - id: r1-on-about-1-s
+    pin: user_led
+    pulse_width_ms: { min: 800, max: 1300 }
+    window_ms: [300, 5500]
+  - id: r1-off-as-long-as-on
+    pin: user_led
+    off_time_ms: { min: 800, max: 1200 }
+    window_ms: [300, 5500]
+    hint: \"LD2 should be off about as long as it is on.\"
+  - id: r2-on-about-0-2-s
+    pin: user_led
+    pulse_width_ms: { min: 160, max: 260 }
+    window_ms: [6600, 8800]
+  - id: r2-off-as-long-as-on
+    pin: user_led
+    off_time_ms: { min: 160, max: 240 }
+    window_ms: [6600, 8800]
+";
+
+    /// LD2 on `slow_on` and off `slow_off` ms to 5.5 s, then on `fast_on`
+    /// and off `fast_off`.
+    fn two_rates(slow_on: f64, slow_off: f64, fast_on: f64, fast_off: f64) -> Recording {
+        let mut times = Vec::new();
+        let mut t = 0.0;
+        while t < 5500.0 {
+            times.extend([t, t + slow_on]);
+            t += slow_on + slow_off;
+        }
+        let mut t = 6500.0;
+        while t < 9000.0 {
+            times.extend([t, t + fast_on]);
+            t += fast_on + fast_off;
+        }
+        times.retain(|&t| t > 0.0);
+        let mut events = led(&[]);
+        events.push(Event::pin(0, "user_led", Level::High));
+        let mut level = Level::High;
+        for t in times {
+            level = if level == Level::Low {
+                Level::High
+            } else {
+                Level::Low
+            };
+            events.push(Event::pin((t * MS_US) as u64, "user_led", level));
+        }
+        rec(events, 14800)
+    }
+
+    #[test]
+    fn an_off_time_catches_a_blink_off_longer_or_shorter_than_on() {
+        use crate::CheckStatus::{Fail, Pass};
+        let f = CheckFile::parse(TWO_RATES).unwrap();
+        let status = |r: &Recording| -> Vec<(String, crate::CheckStatus)> {
+            crate::evaluate(&f, r)
+                .into_iter()
+                .map(|v| (v.id, v.status))
+                .collect()
+        };
+        let all = |s: crate::CheckStatus| -> Vec<(String, crate::CheckStatus)> {
+            f.checks.iter().map(|c| (c.id.clone(), s)).collect()
+        };
+        // On as long as off passes, and so does a little either way.
+        assert_eq!(status(&two_rates(1000.0, 1000.0, 200.0, 200.0)), all(Pass));
+        assert_eq!(status(&two_rates(900.0, 1150.0, 180.0, 230.0)), all(Pass));
+        // 75/25: on 1.5 s, off 0.5 s; fast on 0.3 s, off 0.1 s.
+        let duty_75 = status(&two_rates(1500.0, 500.0, 300.0, 100.0));
+        assert_eq!(duty_75, all(Fail));
+        // Off 1.3 times as long as on: the on times pass, the off times fail.
+        let off_long = status(&two_rates(1000.0, 1300.0, 200.0, 260.0));
+        assert_eq!(
+            off_long,
+            [
+                ("r1-on-about-1-s".to_string(), Pass),
+                ("r1-off-as-long-as-on".to_string(), Fail),
+                ("r2-on-about-0-2-s".to_string(), Pass),
+                ("r2-off-as-long-as-on".to_string(), Fail),
+            ]
+        );
+        // A run whose duty_pct was 38 to 62% passes that, and fails this.
+        let v = crate::evaluate(&f, &two_rates(1000.0, 1300.0, 200.0, 260.0));
+        let off = &v[1];
+        assert_eq!(
+            off.expected_raw,
+            "every low stretch 800 to 1200 ms long between 300 and 5500 ms"
+        );
+        assert_eq!(off.observed_raw, "a 1300 ms low stretch at 1000 ms");
+        assert_eq!(
+            off.expected,
+            "off for 0.8 to 1.2 s each time, in the first 5.5 s"
+        );
+        assert_eq!(off.observed, "LD2 stayed off 1.3 s between flashes");
+        assert_eq!(
+            off.hint.as_deref(),
+            Some("LD2 should be off about as long as it is on.")
+        );
+        let v = crate::evaluate(&f, &two_rates(1500.0, 500.0, 300.0, 100.0));
+        assert_eq!(v[1].observed, "LD2 stayed off 0.5 s between flashes");
+        assert_eq!(v[3].observed, "LD2 stayed off 0.1 s between flashes");
+        let v = crate::evaluate(&f, &two_rates(1000.0, 1000.0, 200.0, 200.0));
+        assert_eq!(v[1].observed_raw, "2 low stretches, 1000 ms");
+        assert_eq!(v[1].observed, "LD2 stayed off 1 s between flashes");
+    }
+
+    #[test]
+    fn an_off_time_says_how_long_the_pin_was_off() {
+        let f = file(
+            "",
+            "  - id: o\n    pin: user_led\n    off_time_ms: { min: 100, max: 200 }\n    window_ms: [250, 2500]\n",
+        );
+        assert_eq!(
+            expected(&f, &f.checks[0]),
+            "off for 0.1 to 0.2 s each time, in the first 2.5 s"
+        );
+        // Off once, between two flashes.
+        assert_eq!(
+            first(&f, &rec(led(&[300.0, 400.0, 550.0, 650.0]), 3000)),
+            (
+                crate::CheckStatus::Pass,
+                "1 low stretch, 150 ms".into(),
+                "LD2 was off once, for 0.15 s from 0.4 s".into()
+            )
+        );
+        // On, then off to the end: never off and then on again.
+        assert_eq!(
+            words(&f, &rec(led(&[300.0, 400.0]), 3000)).1,
+            "LD2 was never off and then on again in that time: it changed 2 times: on at 0.3 s, off at 0.4 s"
+        );
+        assert_eq!(
+            words(&f, &rec(led(&[]), 3000)).1,
+            "LD2 never changed: it stayed off"
+        );
+        // Lengths that differ name the one out of bounds.
+        let mixed = rec(led(&[300.0, 400.0, 550.0, 650.0, 1600.0, 1700.0]), 3000);
+        assert_eq!(
+            first(&f, &mixed),
+            (
+                crate::CheckStatus::Fail,
+                "a 950 ms low stretch at 650 ms".into(),
+                "LD2 stayed off 0.15 to 0.95 s between flashes; the one from 0.65 s was 0.95 s"
+                    .into()
+            )
         );
     }
 
