@@ -34,11 +34,12 @@ the run and answers with a line holding the same "id": "paused" or
 "resumed" with the board's simulated time ("t_ns"), or "refused" with
 sim86's "message". "input" sets a part's input ("part", "name", "value")
 and "action" sends a part an event ("part", "action"); each answers
-with its own name and the board time it takes hold at. Each is sent to
-the board paused there, which sim86 applies at exactly the time it is
-paused at (sent to a running board it would take hold some 200 ms after
-any time the helper can read first): a running board is paused for it and
-runs on after, a board ter paused stays paused. "reset" stops the run and starts a new one from the
+with its own name and the board time it takes hold at. A board that runs
+runs on: each is a plan of sim86's for a board time a little past the
+time last seen (a press soon after another as much later as it was asked
+for), answered once sim86 says it did it, with that time. A board ter
+paused stays paused, and takes it at the time it holds. "reset" stops
+the run and starts a new one from the
 same request, paused at 0 and then running, as at the start: the answer
 is "reset" with the new run's id ("run"), and every line after it is the
 new run's. A reset that cannot start the new run answers "refused" and
@@ -77,7 +78,7 @@ import threading
 import time
 import warnings
 
-HELPER = 15
+HELPER = 16
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -548,18 +549,24 @@ def by_part(board, client):
     return found
 
 
-def set_input(run, inputs, part, name, value):
-    """Set a part's input (`inputs` as `by_part` gives them): by its event
-    when the part takes it so, null by the event the catalog names for it."""
+def action_of(inputs, part, name, value):
+    """The event that sets a part's input (`inputs` as `by_part` gives
+    them): its own event when the part takes it so, null by the event the
+    catalog names for it, else sim86's `input:name=value`."""
     specs = inputs.get(part) or {}
     name = named(specs, name)
     spec = specs.get(name) or {}
     if spec.get("event"):
-        run.event(part, json.dumps({name: value}))
-    elif value is None and spec.get("null_event"):
-        run.event(part, json.dumps({spec["null_event"]: None}))
-    else:
-        run[part].set_input(name, value)
+        return json.dumps({name: value})
+    if value is None and spec.get("null_event"):
+        return json.dumps({spec["null_event"]: None})
+    values = value if isinstance(value, list) else [value]
+    return f"input:{name}=" + ",".join(str(v) for v in values)
+
+
+def set_input(run, inputs, part, name, value):
+    """Set a part's input, at once."""
+    run.event(part, action_of(inputs, part, name, value))
 
 
 def wrong_input(specs, name, value):
@@ -811,6 +818,8 @@ class Told(threading.Thread):
         self.inputs = {}
         # Whether ter has paused the board.
         self.paused = False
+        # The board time last seen: (run, t_ns, time.monotonic() then).
+        self.seen = None
         self.worker = Worker(self)
         self.worker.start()
 
@@ -829,6 +838,20 @@ class Told(threading.Thread):
                 sim_run.client.stop_run(sim_run.id)
             except Exception:
                 pass
+
+    def saw(self, run, t_ns):
+        """`run` was at `t_ns` just now."""
+        self.seen = (run, int(t_ns), time.monotonic())
+
+    def board_ns(self, run):
+        """Where `run` is now, as far as ter can tell without asking: the
+        time last seen, on by the wall clock since (a board never runs
+        faster than that); asked of sim86 before it was seen."""
+        seen = self.seen
+        if seen is None or seen[0] is not run:
+            self.saw(run, run.status().time_ns)
+            seen = self.seen
+        return seen[1] + int((time.monotonic() - seen[2]) * 1e9)
 
     def detach(self):
         """The run is being replaced: nothing to stop from here meanwhile."""
@@ -877,34 +900,50 @@ class Told(threading.Thread):
         self.worker.put(sim_run, asked)
 
 
-# The longest wait between two presses the worker holds the board paused
-# across, running it on by that wait instead of resuming it: a tap the page
-# sends as a press and its let go keeps its length on the board.
-CHAIN_NS = 1_000_000_000
+# A press sent to a running board is done this far past the board time
+# ter last saw, so sim86 has it before the board gets there: sim86 runs
+# some 200 ms ahead of the time it says, and a press sent closer than that
+# is done late. Measured on sim86 0.2.2 from the last look: on time from
+# 230 ms on, now and then late from 250 ms when the network is slow.
+LEAD_NS = 300_000_000
+# The longest wait between two presses that keeps its length on the board:
+# a press asked for this soon after the last is done as much later on the
+# board, so a tap the page sends as a press and its let go keeps its length.
+CHAIN_S = 1.0
 
 
 class Worker(threading.Thread):
     """Does what ter asks of a running board, in the order it asked, on the
     run it was asked of (a reset does not move what was asked of the old
-    board onto the new one)."""
+    board onto the new one).
+
+    An input or an event for a board that runs is never a pause: it is
+    sent to the running board as a plan of sim86's, done at a board time
+    LEAD_NS past the time last seen (or as long after the last press as
+    the page asked for it after that one), and answered with the time
+    sim86 says it did it at. One sim86 does not take as a plan is sent to
+    the board paused for it, as before. A board ter paused stays paused:
+    sent there, it takes hold at the time the board holds."""
 
     def __init__(self, told):
         super().__init__(daemon=True)
         self.told = told
         self.cond = threading.Condition()
         self.jobs = []
-        # The run this thread paused to send to, and the time it holds it at.
-        self.holding = None
-        self.held_ns = 0
+        # The last press scheduled: (run, when it was asked, board time).
+        self.chain = None
+        self.lock = threading.Lock()
+        # Answers waiting for sim86 to do their plan, {(run, plan): answer},
+        # and the times of plans done before their answer was waiting.
+        self.waiting = {}
+        self.early = {}
+        # The plans of presses, {(run, plan)}: not the check's.
+        self.mine = set()
 
     def put(self, sim_run, asked):
         with self.cond:
             self.jobs.append((time.monotonic(), sim_run, asked))
             self.cond.notify()
-
-    def peek(self):
-        with self.cond:
-            return self.jobs[0] if self.jobs else None
 
     def run(self):
         while True:
@@ -913,88 +952,98 @@ class Worker(threading.Thread):
                     self.cond.wait()
                 arrived, sim_run, asked = self.jobs.pop(0)
             try:
-                answer = self.do(sim_run, asked)
+                answer = self.do(sim_run, asked, arrived)
             except Exception as e:  # noqa: BLE001 - a refusal is an answer, never the end
                 answer = {"ev": "refused", "message": str(e) or type(e).__name__}
-            answer["id"] = asked.get("id")
-            say(answer)
-            self.then(sim_run, arrived)
+            if answer is not None:
+                answer["id"] = asked.get("id")
+                say(answer)
 
-    def do(self, run, asked):
-        """One thing ter asks of a running board, done."""
+    def do(self, run, asked, arrived):
+        """One thing ter asks of a running board, done; None when its answer
+        comes later."""
         told = self.told
         what = asked.get("do")
-        if what == "pause":
-            if self.holding is run:
-                # Held for a press already: it stays where it is.
-                self.holding = None
-                told.paused = True
-                return {"ev": "paused", "t_ns": self.held_ns}
-            t_ns = run.pause().time_ns
-            told.paused = True
-            return {"ev": "paused", "t_ns": t_ns}
-        if what == "resume":
-            t_ns = run.resume().time_ns
-            told.paused = False
-            return {"ev": "resumed", "t_ns": t_ns}
+        if what in ("pause", "resume"):
+            halt = run.pause() if what == "pause" else run.resume()
+            told.paused = what == "pause"
+            told.saw(run, halt.time_ns)
+            self.chain = None
+            return {"ev": what + "d", "t_ns": halt.time_ns}
         if what == "input":
-            part, name, value = str(asked["part"]), str(asked["name"]), asked["value"]
-            return {"ev": "input", "t_ns": self.held(run, lambda: set_input(run, told.inputs, part, name, value))}
-        if what == "action":
+            part = str(asked["part"])
+            action = action_of(told.inputs, part, str(asked["name"]), asked["value"])
+        elif what == "action":
             part, action = str(asked["part"]), str(asked["action"])
-            return {"ev": "action", "t_ns": self.held(run, lambda: run.event(part, action))}
-        raise Failed("internal", f"the helper cannot {what!r}")
-
-    def held(self, run, send):
-        """Send an input or an event to the board while it is paused, and the
-        board time it takes hold at. sim86 runs a little ahead of the time it
-        says, so something sent to a running board takes hold some 200 ms
-        after any time read before it; sent to a paused board, it takes hold
-        at the time the board is paused at. A board that ter has paused stays
-        paused; one that runs is paused for it, and runs on once nothing more
-        is waiting (`then`)."""
-        if self.told.paused:
+        else:
+            raise Failed("internal", f"the helper cannot {what!r}")
+        if told.paused:
             t_ns = run.status().time_ns
-            send()
-            return t_ns
-        if self.holding is not run:
-            self.holding = None
-            self.held_ns = run.pause().time_ns
-            self.holding = run
-        send()
-        return self.held_ns
+            run.event(part, action)
+            return {"ev": what, "t_ns": t_ns}
+        last = self.chain
+        if last is not None and last[0] is run and arrived - last[1] <= CHAIN_S:
+            t_ns = last[2] + int((arrived - last[1]) * 1e9)
+        else:
+            t_ns = told.board_ns(run) + LEAD_NS
+        # Whole ms, as the page shows them.
+        t_ns = -(-t_ns // 1_000_000) * 1_000_000
+        self.chain = (run, arrived, t_ns)
+        answer = {"ev": what, "id": asked.get("id")}
+        threading.Thread(target=self.send, args=(run, part, action, t_ns, answer), daemon=True).start()
+        return None
 
-    def then(self, run, arrived):
-        """After a press sent to a board paused for it: a press asked for
-        soon after it is sent as many ms on, the board run on to there and
-        held; a pause keeps the board where it is; else it runs on."""
-        if self.holding is not run:
-            return
-        nxt = self.peek()
-        if nxt is not None and nxt[1] is run and not self.told.paused:
-            what = nxt[2].get("do")
-            if what == "pause":
-                return
-            wait_ns = int((nxt[0] - arrived) * 1e9)
-            if what in ("input", "action") and 0 <= wait_ns <= CHAIN_NS:
-                try:
-                    self.held_ns = run_to(run, self.held_ns + wait_ns)
-                    return
-                except Exception:  # noqa: BLE001 - it runs on instead
-                    pass
-        self.holding = None
+    def send(self, run, part, action, t_ns, answer):
+        """Have sim86 do `action` at `t_ns`, and answer once it says it did."""
         try:
-            run.resume()
-        except Exception:  # noqa: BLE001 - an ended run is the main loop's
-            pass
+            reply = run._request(
+                {"type": "schedule", "op": "add", "plan": {
+                    "env": {"component": part, "steps": [[0, action]]},
+                    "start": {"timeNs": t_ns}, "everyNs": None, "pause": False}},
+                "schedule", timeout=30)
+            plan = (run, int(reply["plan"]))
+        except Exception:  # noqa: BLE001 - sent to the board paused instead
+            try:
+                answer["t_ns"] = self.held(run, part, action)
+            except Exception as e:  # noqa: BLE001 - a refusal is an answer
+                answer = {"ev": "refused", "message": str(e) or type(e).__name__, "id": answer["id"]}
+            say(answer)
+            return
+        with self.lock:
+            self.mine.add((run.id, plan[1]))
+            at_ns = self.early.pop(plan, None)
+            if at_ns is None:
+                self.waiting[plan] = answer
+                return
+        answer["t_ns"] = at_ns
+        say(answer)
 
+    def heard(self, run, frame):
+        """A frame of `run`, as sim86 sends it: a plan done answers its press."""
+        if frame.get("type") != "fault_event" or frame.get("event") != "acted":
+            return
+        try:
+            plan, at_ns = (run, int(frame["plan"])), int(frame["atNs"])
+        except (KeyError, TypeError, ValueError):
+            return
+        with self.lock:
+            answer = self.waiting.pop(plan, None)
+            if answer is None:
+                self.early[plan] = at_ns
+                return
+        answer["t_ns"] = at_ns
+        say(answer)
 
-def run_to(run, t_ns):
-    """Run the board on to `t_ns` and hold it there; the time it holds at.
-    sim86's own request, not `Run.until`: that also reads the run's
-    serial history back into its lines, which the live loop says by count."""
-    reply = run._request({"type": "until", "timeNs": int(t_ns)}, "until", timeout=60)
-    return int(reply.get("haltedAtNs") or t_ns)
+    def held(self, run, part, action):
+        """Send to the board paused, where it takes hold at exactly the time
+        the board is paused at, and the board runs on unless ter paused it."""
+        t_ns = run.pause().time_ns
+        try:
+            run.event(part, action)
+        finally:
+            if not self.told.paused:
+                run.resume()
+        return t_ns
 
 
 class Lines:
@@ -1243,9 +1292,10 @@ class Volts:
         self.said_ns = t
 
 
-def recording(run, watch, end_ns, pins, ev="recording"):
+def recording(run, watch, end_ns, pins, ev="recording", mine=()):
     """The recording from 0 to end_ns: the whole of it, or ("part") as
-    far as it is read yet."""
+    far as it is read yet. The plans `mine`, {(run id, plan)}, are the
+    page's presses, not the check's, and are left out."""
     return {
         "ev": ev,
         "run": run.id,
@@ -1258,7 +1308,7 @@ def recording(run, watch, end_ns, pins, ev="recording"):
             for line in run.serial.lines
             if float(line.t) * 1e6 <= end_ns
         ],
-        "applied": [applied(frame) for frame in run.plan_events],
+        "applied": [applied(frame) for frame in run.plan_events if (run.id, frame.get("plan")) not in mine],
     }
 
 
@@ -1316,6 +1366,8 @@ def live(request):
                 paused=True,
             )
         told.attach(new)
+        # sim86 says there when it does a press's plan.
+        new._frame_listener = lambda frame: told.worker.heard(new, frame)
         try:
             halt = new.status()
             if not halt.paused or halt.time_ns != 0:
@@ -1399,6 +1451,7 @@ def live(request):
                         snapshot = run._observe(min(MAX_WINDOW_NS, reach))
                         if isinstance(snapshot.get("simulationTimeNs"), int):
                             board_ns = snapshot["simulationTimeNs"]
+                            told.saw(run, board_ns)
                         wires = snapshot.get("wires", [])
                         for wire in wires:
                             tail = tails.get(wire.get("id"))
@@ -1437,9 +1490,9 @@ def live(request):
                     if read_to < end_ns:
                         # So ter can judge what is in, and end the run
                         # once its checks are decided.
-                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part"))
+                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part", told.worker.mine))
                 if not recorded and run.ended is None and read_to >= end_ns:
-                    say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}))
+                    say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}, mine=told.worker.mine))
                     recorded = True
             except Exception:
                 # A run that ended, or was stopped, under a request is an

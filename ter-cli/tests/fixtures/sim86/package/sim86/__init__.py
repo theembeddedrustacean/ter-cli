@@ -27,6 +27,7 @@ change what it does:
                   hold at the time it is paused at
     slow-pause    how many seconds a pause takes to answer, as a busy
                   board's does
+    no-schedule   a plan (`schedule`) is refused
     no-push       on_line takes a callback and never calls it
     late-line     a run stopped prints one more line ("late") this many
                   seconds after, from a thread the process waits for
@@ -35,6 +36,12 @@ and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
 per event sent to a part, with the board's time it takes hold at) and
 `configs` (each run's parts' configs, as they would be sent).
+
+A plan of one step for a part (sim86's `schedule` request with an `env`)
+is done at its time, or `lag` ms past the board's time as it is sent when
+that is later, as sim86 does one sent too close; once the board is there
+its event is written to `events` with that time, and the run's frame
+listener is sent the `acted` fault_event sim86 sends.
 
 As sim86's package does, a run calls its `on_line` callbacks from a
 thread of its own, a line at a time, as the board prints them.
@@ -348,6 +355,8 @@ class Run:
         self.speed = float(_setting("speed") or 1)
         self._listeners = []
         self._late = []
+        self._frame_listener = None
+        self._plans = 0
 
     @classmethod
     def start(cls, board, client=None, *, duration=None, realtime=None, scenario=None, seed=None, paused=False):
@@ -455,12 +464,38 @@ class Run:
 
     def _request(self, frame, ok, timeout=300):
         self._alive()
+        if frame.get("type") == "schedule" and ok == "schedule":
+            return self._schedule(frame["plan"])
         if frame.get("type") != "until" or ok != "until":
             raise ApiError(f"the stand-in cannot {frame.get('type')!r}")
         at_ns = max(self._now(), int(frame["timeNs"]))
         with _lock:
             self._base_ns, self._paused = at_ns, True
         return {"type": "until", "haltedAtNs": at_ns}
+
+    def _schedule(self, plan):
+        if _setting("no-schedule") is not None:
+            raise ApiError("the stand-in takes no plans")
+        part = plan["env"]["component"]
+        (step_ns, action), = plan["env"]["steps"]
+        soonest = self._now() + (0 if self._paused else int(float(_setting("lag") or 0) * 1e6))
+        at_ns = max(int(plan["start"]["timeNs"]) + int(step_ns), soonest)
+        with _lock:
+            self._plans += 1
+            number = self._plans
+
+        def done():
+            while self._ended is None and self._now() < at_ns:
+                time.sleep(0.002)
+            if self._ended is not None:
+                return
+            _note("events", json.dumps({"run": self.id, "part": part, "action": action, "t_ns": at_ns}))
+            listener = self._frame_listener
+            if listener is not None:
+                listener({"type": "fault_event", "event": "acted", "plan": number, "action": action,
+                          "atNs": at_ns, "done": False, "paused": False, "edgeAtNs": None})
+        threading.Thread(target=done, daemon=True).start()
+        return {"type": "schedule", "plan": number}
 
     def observe(self, *pins):
         self._alive()

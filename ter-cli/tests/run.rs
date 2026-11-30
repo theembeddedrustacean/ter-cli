@@ -5613,9 +5613,10 @@ async fn the_page_sets_a_parts_input_and_sends_it_events_as_the_catalog_says() {
 }
 
 /// sim86 runs ahead of the time it says, so an input sent to a running
-/// board would take hold well after any time read first: the helper sends
-/// each to the board paused, and the time the page is told is the one the
-/// board takes it at. A board the page paused stays paused for it.
+/// board would take hold well after any time read first: the helper has
+/// sim86 do each at a board time far enough on, and the time the page is
+/// told is the one the board takes it at. A board the page paused stays
+/// paused for it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
@@ -5690,11 +5691,10 @@ async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
     assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
 }
 
-/// A busy board is slow to pause, and the helper pauses it for each
-/// press: the page is answered at once all the same, and told the board
-/// time on the stream. A release asked for soon after the press is sent
-/// as much later on the board, which runs on to it, so a tap keeps its
-/// length however long sim86 takes.
+/// A press never stops the board: on a busy board, slow to pause, the
+/// page is answered at once and told the board time on the stream as soon
+/// as the board is there. A release asked for soon after the press is
+/// done as much later on the board, so a tap keeps its length.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_page_press_is_answered_at_once_and_a_tap_keeps_its_length() {
@@ -5731,6 +5731,12 @@ async fn a_page_press_is_answered_at_once_and_a_tap_keeps_its_length() {
 
     let (down, _) = events.until("action").await;
     let (up, _) = events.until("action").await;
+    // Not paused for: a pause alone takes a second here.
+    assert!(
+        asked.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        asked.elapsed()
+    );
     assert_eq!(
         (&down["id"], &down["action"]),
         (&pressed["accepted"], &json!("pressed"))
@@ -5756,6 +5762,53 @@ async fn a_page_press_is_answered_at_once_and_a_tap_keeps_its_length() {
     );
     // The board runs on after the tap.
     let after = up["t_ms"].as_f64().unwrap();
+    while events.until("time").await.0["t_ms"].as_f64().unwrap() <= after {}
+
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
+/// A press sim86 does later than asked is told at the time it took hold,
+/// and with a sim86 that will not plan one the press is still done, on
+/// the board paused for it, and the board runs on after.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_late_or_unplanned_press_is_told_at_the_time_it_took_hold() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = controls_machine(SIM86_CONTROLS_BOARD);
+    std::fs::write(m.sim86_bin().join("lag"), "600").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+
+    let took = |at: &Value| (at["t_ms"].as_f64().unwrap() * 1e6).round() as i64;
+    served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
+        .await;
+    let (late, _) = events.until("action").await;
+    let sent = sim86_events(&m);
+    assert_eq!(sent[1]["t_ns"].as_i64().unwrap(), took(&late), "{sent:?}");
+
+    std::fs::write(m.sim86_bin().join("no-schedule"), "").unwrap();
+    std::fs::write(m.sim86_bin().join("lag"), "0").unwrap();
+    served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "released"}))
+        .await;
+    let (unplanned, _) = events.until("action").await;
+    assert_eq!(unplanned["action"], "released");
+    let sent = sim86_events(&m);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(
+        sent[2]["t_ns"].as_i64().unwrap(),
+        took(&unplanned),
+        "{sent:?}"
+    );
+    let after = unplanned["t_ms"].as_f64().unwrap();
     while events.until("time").await.0["t_ms"].as_f64().unwrap() <= after {}
 
     served.live_post(&id, "stop", json!({})).await;
