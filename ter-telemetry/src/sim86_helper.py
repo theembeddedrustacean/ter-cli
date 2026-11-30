@@ -78,7 +78,7 @@ import threading
 import time
 import warnings
 
-HELPER = 16
+HELPER = 17
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -116,6 +116,9 @@ PART_EVERY_S = 2.0
 # the board runs before its window is read (as `run` does).
 POLL_S = 0.1
 OVERLAP_NS = 300_000_000
+# A look takes longer than POLL_S to come back (about 0.15 s on sim86
+# 0.2): this many are out at once, so one still leaves every POLL_S.
+LOOKS = 2
 TAIL_NS = 300_000_000
 
 # How long what sim86's catalog says of a part is kept beside the helper.
@@ -839,9 +842,9 @@ class Told(threading.Thread):
             except Exception:
                 pass
 
-    def saw(self, run, t_ns):
-        """`run` was at `t_ns` just now."""
-        self.seen = (run, int(t_ns), time.monotonic())
+    def saw(self, run, t_ns, at=None):
+        """`run` was at `t_ns` just now, or at `at` on the monotonic clock."""
+        self.seen = (run, int(t_ns), time.monotonic() if at is None else at)
 
     def board_ns(self, run):
         """Where `run` is now, as far as ter can tell without asking: the
@@ -1140,6 +1143,64 @@ def analog_nets(board, client, pins):
     return found
 
 
+class Looks:
+    """The looks at a run's nets: one leaves every POLL_S, up to LOOKS out
+    at once, and they are taken in the order they left, each with the time
+    it came back."""
+
+    def __init__(self, run):
+        self.run = run
+        self.out = []
+        self.lock = threading.Lock()
+        self.back = threading.Event()
+        self.left = time.monotonic()
+
+    def send(self):
+        """Another look, if fewer than LOOKS are out; reaching back over
+        the time since the one before."""
+        with self.lock:
+            now = time.monotonic()
+            if len(self.out) >= LOOKS or now - self.left < POLL_S - 0.002:
+                return
+            reach = int((now - self.left) * 1.5e9) + OVERLAP_NS + 500_000_000
+            self.left = now
+            look = {"done": False}
+            self.out.append(look)
+
+        def go():
+            try:
+                look["snapshot"] = self.run._observe(min(MAX_WINDOW_NS, reach))
+            except Exception as e:  # noqa: BLE001 - raised where it is taken
+                look["error"] = e
+            look["at"] = time.monotonic()
+            with self.lock:
+                look["done"] = True
+            self.back.set()
+
+        threading.Thread(target=go, daemon=True).start()
+
+    def wait(self, stop):
+        """Until a look is back or the next is due; whether `stop` is set."""
+        with self.lock:
+            full = len(self.out) >= LOOKS
+        due = POLL_S if full else self.left + POLL_S - time.monotonic()
+        if due > 0:
+            self.back.wait(due)
+        self.back.clear()
+        return stop.is_set()
+
+    def taken(self):
+        """The looks back, in the order they left: (snapshot, when)."""
+        with self.lock:
+            done = []
+            while self.out and self.out[0]["done"]:
+                done.append(self.out.pop(0))
+        for look in done:
+            if "error" in look:
+                raise look["error"]
+            yield look["snapshot"], look["at"]
+
+
 class Tail:
     """One net of a running board: each look says what changed since the
     last one. A stretch too busy to come back edge by edge is not shown;
@@ -1402,6 +1463,7 @@ def live(request):
             return tails, volts, {pin: Reader(run, pin, end_ns) for pin in watch}
 
         tails, volts, readers = fresh()
+        looks = Looks(run)
         read_to = 0
         read_at = time.monotonic()
         recorded = False
@@ -1410,7 +1472,10 @@ def live(request):
         looked = time.monotonic()
         while True:
             # A look every POLL_S, whatever the last one took.
-            if told.stop.wait(max(0.0, POLL_S - (time.monotonic() - looked))):
+            if observed:
+                if looks.wait(told.stop):
+                    break
+            elif told.stop.wait(max(0.0, POLL_S - (time.monotonic() - looked))):
                 break
             reset = told.take_reset()
             if reset is not None:
@@ -1435,6 +1500,8 @@ def live(request):
                 lines.follow(run)
                 run.resume()
                 tails, volts, readers = fresh()
+                # The old run's looks still out are left to it.
+                looks = Looks(run)
                 read_to = 0
                 read_at = time.monotonic()
                 recorded = False
@@ -1447,28 +1514,30 @@ def live(request):
                     wall = time.monotonic()
                     board_ns = None
                     if observed:
-                        reach = int((wall - looked) * 1.5e9) + OVERLAP_NS + 500_000_000
-                        snapshot = run._observe(min(MAX_WINDOW_NS, reach))
-                        if isinstance(snapshot.get("simulationTimeNs"), int):
-                            board_ns = snapshot["simulationTimeNs"]
-                            told.saw(run, board_ns)
-                        wires = snapshot.get("wires", [])
-                        for wire in wires:
-                            tail = tails.get(wire.get("id"))
-                            trace = wire.get("wireTrace")
-                            if tail is not None and isinstance(trace, dict) and "mode" in trace:
-                                tail.take(trace)
-                        # After every level of the look is in.
-                        for wire in wires:
-                            net = volts.get(wire.get("id"))
-                            if net is not None and isinstance(wire.get("analog"), dict):
-                                net.take(wire["analog"])
+                        looks.send()
+                        for snapshot, back in looks.taken():
+                            if isinstance(snapshot.get("simulationTimeNs"), int):
+                                board_ns = snapshot["simulationTimeNs"]
+                                told.saw(run, board_ns, back)
+                            wires = snapshot.get("wires", [])
+                            for wire in wires:
+                                tail = tails.get(wire.get("id"))
+                                trace = wire.get("wireTrace")
+                                if tail is not None and isinstance(trace, dict) and "mode" in trace:
+                                    tail.take(trace)
+                            # After every level of the look is in.
+                            for wire in wires:
+                                net = volts.get(wire.get("id"))
+                                if net is not None and isinstance(wire.get("analog"), dict):
+                                    net.take(wire["analog"])
                     # How far the board is: the watched nets' looks, so a
                     # shown net that never comes back holds nothing up.
                     if watch:
                         now_ns = min(tails[pin].to_ns for pin in watch)
-                    elif observed and board_ns is not None:
-                        now_ns = board_ns
+                    elif observed:
+                        # Where the last look back said; none back yet keeps it.
+                        if board_ns is not None:
+                            now_ns = board_ns
                     else:
                         now_ns = run.status().time_ns
                     looked = wall

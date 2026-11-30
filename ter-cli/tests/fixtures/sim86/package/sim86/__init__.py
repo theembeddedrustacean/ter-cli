@@ -11,6 +11,8 @@ change what it does:
 
     speed         how fast a running board goes against the wall clock (1)
     hang-observe  a look at a running board never answers
+    slow-look     how many ms a look at a running board takes to answer,
+                  each on its own, as sim86 answers two at once
     slow-start    how many seconds a run takes to be made
     catalog       the pins of every part type, as the catalog gives them
     parts         catalog entries by part type, {"Ldr": {...}}
@@ -35,7 +37,8 @@ change what it does:
 and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
 per event sent to a part, with the board's time it takes hold at) and
-`configs` (each run's parts' configs, as they would be sent).
+`configs` (each run's parts' configs, as they would be sent) and `looks`
+(the wall clock, in ms, of each look asked of a running board).
 
 A plan of one step for a part (sim86's `schedule` request with an `env`)
 is done at its time, or `lag` ms past the board's time as it is sent when
@@ -552,6 +555,11 @@ class Run:
                 "initialState": initial,
                 "edges": edges,
             }, "analog": _analog(steps or [[0, 0.0]], start, to)})
+        slow = _setting("slow-look")
+        if not self._paused:
+            _note("looks", str(int(time.time() * 1000)))
+        if slow is not None and not self._paused:
+            time.sleep(float(slow) / 1000)
         return {"simulationTimeNs": now, "wires": wires}
 
     def stop(self):

@@ -5816,6 +5816,38 @@ async fn a_late_or_unplanned_press_is_told_at_the_time_it_took_hold() {
     assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
 }
 
+/// A look at the board takes longer than the time between two (about
+/// 150 ms on sim86 against 100 ms): the helper has two out at once, so
+/// one still leaves every 100 ms.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_look_leaves_every_tenth_of_a_second_however_long_one_takes() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = controls_machine(SIM86_CONTROLS_BOARD);
+    std::fs::write(m.sim86_bin().join("slow-look"), "170").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let looks: Vec<i64> = std::fs::read_to_string(m.sim86_bin().join("looks"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    let mut gaps: Vec<_> = looks.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort();
+    assert!(gaps.len() >= 15, "{gaps:?}");
+    assert!((90..130).contains(&gaps[gaps.len() / 2]), "{gaps:?}");
+
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
 /// A reset near the limit: the limit waits while the board starts again
 /// and moves on by as long, so the new board is not ended as it starts.
 #[cfg(unix)]
