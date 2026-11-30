@@ -8,10 +8,13 @@ result and records it on your account.
 ## Install
 
 ```
-cargo install ter-cli
+cargo +stable install ter-cli --locked --force
 ```
 
 ter needs Rust 1.98 or newer, so run `rustup update` first.
+
+To update ter later, run `ter self-update`: it runs that same command,
+then updates the tools ter installed (`ter install --update`).
 
 ## Quick start
 
@@ -55,12 +58,13 @@ ter status                       your exercises and their last runs
 ter hint [--llm]                 a hint from the course, or from your own model
 ter llm setup                    choose that model and store your key
 ter install <tool>               the toolchain, flashing tools and the simulators
+ter install --update             the tools already installed, to their newest
 ter new --board <board>          a new project for a board
 ter serve                        lets the lesson page's Run button use this machine
 ter serve --share | ter connect  share an ESP32-C3 as a bench, or use one
 ter venues                       the boards and tools ter can see
 ter doctor                       what is missing or wrong here, and the fix
-ter self-update                  how to update ter
+ter self-update                  update ter, then the tools it installed
 ```
 
 `ter <command> --help` shows the options for each command. Every command

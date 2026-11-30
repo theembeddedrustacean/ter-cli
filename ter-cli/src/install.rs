@@ -17,6 +17,10 @@
 //! on their own Wokwi account, and ter keeps it like the TER token (the
 //! keychain, else a file only they can read). Running any of it twice is
 //! safe: what is already there is left alone.
+//!
+//! `ter install --update` brings what is already there up to date, and
+//! installs nothing that is not: the cargo tools cargo says it installed,
+//! the `wokwi-cli` in Wokwi's folder, and ter's sim86 environment.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -189,7 +193,7 @@ fn apply(item: Item, dir: &Path, json: bool) -> Result<Done, CliError> {
 
 /// Run one install command in the project folder. With `--json` its
 /// output goes to stderr, so stdout stays one JSON document.
-fn execute(cmd: &Cmd, dir: &Path, json: bool) -> Result<(), CliError> {
+pub fn execute(cmd: &Cmd, dir: &Path, json: bool) -> Result<(), CliError> {
     let fail = |m: String| CliError::new("install_failed", m);
     let program = plan::find_program(&cmd.program).ok_or_else(|| {
         fail(format!(
@@ -421,6 +425,192 @@ fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
         plan: balance.as_ref().map(|b| b.plan.clone()),
         credits: balance.as_ref().map(|b| b.credits),
     })
+}
+
+/// What `ter install --update` did with one tool.
+#[derive(Serialize)]
+struct Updated {
+    tool: String,
+    /// `updated`, `current` (already the newest) or `failed`.
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl Updated {
+    fn new(tool: &str, old: Option<String>, new: Result<Option<String>, CliError>) -> Self {
+        let (state, new, message) = match new {
+            Err(e) => ("failed", None, Some(e.message)),
+            Ok(new) if new.is_some() && new != old => ("updated", new, None),
+            Ok(new) => ("current", new.or(old.clone()), None),
+        };
+        Self {
+            tool: tool.to_string(),
+            state,
+            old,
+            new,
+            message,
+        }
+    }
+
+    fn say(&self) {
+        let old = self.old.as_deref().unwrap_or("(version unknown)");
+        match self.state {
+            "updated" => println!(
+                "{} {old} -> {}",
+                self.tool,
+                self.new.as_deref().unwrap_or_default()
+            ),
+            "current" => println!("{} {old}: already current", self.tool),
+            _ => println!(
+                "{} {old}: not updated. {}",
+                self.tool,
+                self.message.as_deref().unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Whether rustup has a stable toolchain: `None` with no rustup at all.
+pub fn rustup_stable() -> Option<bool> {
+    let rustup = plan::find_program("rustup")?;
+    let list = Command::new(rustup)
+        .args(["toolchain", "list"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    Some(plan::has_toolchain(
+        &String::from_utf8_lossy(&list.stdout),
+        "stable",
+    ))
+}
+
+/// `cargo install <args>` as ter runs it: on rustup's stable toolchain
+/// when rustup has one, so no folder's toolchain file has a say.
+pub fn cargo_install(stable: bool, args: &[&str]) -> Cmd {
+    let mut words = Vec::new();
+    if stable {
+        words.push("+stable".to_string());
+    }
+    words.push("install".to_string());
+    words.extend(args.iter().map(|a| a.to_string()));
+    Cmd {
+        program: "cargo".into(),
+        args: words,
+    }
+}
+
+/// `ter install --update`: every tool ter installs that is on this
+/// machine, or those of `tools` that are, brought to its newest version.
+pub async fn update(tools: &[String], json: bool) -> Result<(), CliError> {
+    let wanted = |name: &str| tools.is_empty() || tools.iter().any(|t| t == name);
+    // Out of any project, whose toolchain file could pick the toolchain.
+    let dir = std::env::temp_dir();
+    let stable = rustup_stable() == Some(true);
+    let mut done = Vec::new();
+    for (program, krate) in plan::CARGO_TOOLS {
+        if !wanted(program) {
+            continue;
+        }
+        let Some(old) = plan::installed_version(&plan::System, krate) else {
+            continue;
+        };
+        let cmd = cargo_install(stable, &[krate, "--locked"]);
+        if !json {
+            println!("Updating {program} {old}: `{cmd}`");
+        }
+        let new = execute(&cmd, &dir, json).map(|()| plan::installed_version(&plan::System, krate));
+        done.push(Updated::new(program, Some(old), new));
+        if !json {
+            done.last().map(Updated::say);
+        }
+    }
+    if wanted(WOKWI_CLI)
+        && let Some(path) = sim::home_bin()
+            .map(|d| d.join(format!("{WOKWI_CLI}{}", std::env::consts::EXE_SUFFIX)))
+            .filter(|p| p.is_file())
+    {
+        let version = |path: &Path| {
+            Command::new(path)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .and_then(|o| plan::version(&String::from_utf8_lossy(&o.stdout)))
+        };
+        let old = version(&path);
+        if !json {
+            println!("Updating {WOKWI_CLI}: downloading the latest release.");
+        }
+        let new = download().await.map(|p| version(&p));
+        done.push(Updated::new(WOKWI_CLI, old, new));
+        if !json {
+            done.last().map(Updated::say);
+        }
+    }
+    if wanted("sim86") {
+        let home = crate::sim86::home()?;
+        let python = crate::sim86::python_in(&home);
+        if python.is_file() {
+            let helper = sim86lib::Helper {
+                python: python.clone(),
+                script: home.join(sim86lib::HELPER_FILE),
+                key: None,
+            };
+            let fail = |m: String| CliError::new("install_failed", m);
+            let write_helper = || {
+                crate::sim86::write_helper(&helper)
+                    .map_err(|e| fail(format!("Could not write {}: {e}", helper.script.display())))
+            };
+            let old = write_helper()
+                .ok()
+                .and_then(|()| helper.version().ok())
+                .and_then(|v| v.sim86);
+            if !json {
+                println!("Updating sim86 in {}.", home.display());
+            }
+            let new = step(
+                Command::new(&python)
+                    .args(["-m", "pip", "install", "--upgrade", "--quiet"])
+                    .arg(sim86lib::PACKAGE)
+                    .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+                "update the sim86 package with pip",
+                " It is downloaded from PyPI: check the network, then run `ter install --update` again.",
+                json,
+            )
+            .and_then(|()| write_helper())
+            .and_then(|()| helper.version().map_err(|e| fail(e.explain())))
+            .map(|v| v.sim86);
+            done.push(Updated::new("sim86", old, new));
+            if !json {
+                done.last().map(Updated::say);
+            }
+        }
+    }
+    let failed: Vec<_> = done
+        .iter()
+        .filter(|u| u.state == "failed")
+        .map(|u| format!("{}: {}", u.tool, u.message.as_deref().unwrap_or_default()))
+        .collect();
+    if json {
+        print_json(&serde_json::json!({ "updated": done }));
+    }
+    if !failed.is_empty() {
+        let mut err = CliError::new(
+            "install_failed",
+            format!("Not every tool was updated. {}", failed.join(" ")),
+        );
+        err.in_json_answer = json;
+        return Err(err);
+    }
+    if !json && done.is_empty() {
+        println!("None of the tools ter installs is on this machine: nothing to update.");
+    }
+    Ok(())
 }
 
 const RELEASES: &str = "https://github.com/wokwi/wokwi-cli/releases/latest/download";

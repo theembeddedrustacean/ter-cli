@@ -10,21 +10,49 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 /// A machine with a fake cargo and rustup. `cargo install <crate>` writes
-/// a program that prints its version; rustup keeps its installed targets,
-/// components and toolchains in files. Every call is logged.
+/// a program that prints its version (9.1.0, or what `newest-<crate>`
+/// says) and records it for `cargo install --list`, unless that version
+/// is there and there is no `--force`; `ter-cli` is a new ter in cargo's
+/// bin folder, which logs what it is asked. rustup keeps its installed
+/// targets, components and toolchains in files. Every call is logged.
 struct Machine {
     root: tempfile::TempDir,
 }
 
 const CARGO: &str = r#"#!/bin/sh
 echo "cargo $*" >> "$FAKE/log"
+[ "$1" = +stable ] && shift
+if [ "$1" = --version ]; then
+  echo "${FAKE_CARGO_VERSION:-cargo 1.91.0 (ea2d97820 2025-10-10)}"
+  exit 0
+fi
 [ "$1" = install ] || exit 1
+if [ "$2" = --list ]; then
+  cat "$FAKE/installed" 2>/dev/null
+  exit 0
+fi
 case "$2" in
   probe-rs-tools) bin=probe-rs ;;
+  ter-cli) bin=ter ;;
   *) bin="$2" ;;
 esac
-printf '#!/bin/sh\necho "%s 9.1.0"\n' "$bin" > "$FAKE/bin/$bin"
-chmod +x "$FAKE/bin/$bin"
+v="$(cat "$FAKE/newest-$2" 2>/dev/null || echo 9.1.0)"
+case " $* " in *" --force "*) force=1 ;; *) force= ;; esac
+if [ -z "$force" ] && grep -qx "$2 v$v:" "$FAKE/installed" 2>/dev/null; then
+  echo "     Ignored package \`$2 v$v\` is already installed" >&2
+  exit 0
+fi
+grep -v "^$2 v" "$FAKE/installed" > "$FAKE/installed.new" 2>/dev/null
+echo "$2 v$v:" >> "$FAKE/installed.new"
+mv "$FAKE/installed.new" "$FAKE/installed"
+if [ "$bin" = ter ]; then
+  printf '#!/bin/sh\necho "new ter $*" >> "$FAKE/log"\n[ "$1" = --version ] && echo "ter %s"\n[ "$1" = --json ] && echo "{\\"updated\\": []}"\nexit 0\n' "$v" > "$CARGO_HOME/bin/ter.new"
+  chmod +x "$CARGO_HOME/bin/ter.new"
+  mv "$CARGO_HOME/bin/ter.new" "$CARGO_HOME/bin/ter"
+else
+  printf '#!/bin/sh\necho "%s %s"\n' "$bin" "$v" > "$FAKE/bin/$bin"
+  chmod +x "$FAKE/bin/$bin"
+fi
 "#;
 
 const RUSTUP: &str = r#"#!/bin/sh
@@ -75,8 +103,25 @@ impl Machine {
     }
 
     fn ter_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_ter"))
-            .args(["install"])
+        self.run(
+            Path::new(env!("CARGO_BIN_EXE_ter")),
+            dir,
+            &["install"],
+            args,
+            env,
+        )
+    }
+
+    fn run(
+        &self,
+        ter: &Path,
+        dir: &Path,
+        command: &[&str],
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Output {
+        Command::new(ter)
+            .args(command)
             .args(args)
             .current_dir(dir)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin().display()))
@@ -90,6 +135,38 @@ impl Machine {
             .envs(env.iter().copied())
             .output()
             .unwrap()
+    }
+
+    /// cargo's bin folder, where `cargo install` puts what it installs.
+    fn cargo_bin(&self) -> PathBuf {
+        self.root.path().join("cargo-home").join("bin")
+    }
+
+    /// A tool cargo installed at `version`, as `cargo install` leaves it.
+    fn cargo_installed(&self, krate: &str, program: &str, version: &str) {
+        let list = self.root.path().join("installed");
+        let mut had = std::fs::read_to_string(&list).unwrap_or_default();
+        had.push_str(&format!("{krate} v{version}:\n    {program}\n"));
+        std::fs::write(&list, had).unwrap();
+        self.program(
+            program,
+            &format!("#!/bin/sh\necho \"{program} {version}\"\n"),
+        );
+    }
+
+    /// `ter self-update` of a ter that cargo installed: this ter, copied
+    /// into cargo's bin folder and recorded as cargo records it.
+    fn self_update(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        std::fs::create_dir_all(self.cargo_bin()).unwrap();
+        let ter = self.cargo_bin().join("ter");
+        std::fs::copy(env!("CARGO_BIN_EXE_ter"), &ter).unwrap();
+        std::fs::write(
+            self.root.path().join("cargo-home/.crates2.json"),
+            r#"{"installs": {"ter-cli 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)": {"bins": ["ter"]}}}"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        self.run(&ter, dir.path(), &["self-update"], args, env)
     }
 
     /// ter's own tools folder on this machine.
@@ -109,7 +186,7 @@ case "$1" in
   -m)
     case "$2" in
       venv) mkdir -p "$3/bin" && cp "$0" "$3/bin/python" ;;
-      pip) echo 0.2.0 > "$FAKE/sim86-package" ;;
+      pip) echo "${FAKE_SIM86_NEWEST:-0.2.0}" > "$FAKE/sim86-package" ;;
     esac
     exit 0 ;;
 esac
@@ -398,4 +475,138 @@ fn sim86_needs_a_python_from_3_9() {
         "{err}"
     );
     assert!(!m.tools().join("sim86/venv").exists());
+}
+
+#[test]
+fn update_brings_what_cargo_installed_up_to_date_and_installs_nothing_new() {
+    let m = Machine::new();
+    m.cargo_installed("espflash", "espflash", "9.0.0");
+    m.cargo_installed("probe-rs-tools", "probe-rs", "9.1.0");
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.ter(dir.path(), &["--update"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        installs(&m.log())
+            .into_iter()
+            .filter(|l| !l.ends_with("--list"))
+            .collect::<Vec<_>>(),
+        [
+            "cargo +stable install espflash --locked",
+            "cargo +stable install probe-rs-tools --locked",
+        ]
+    );
+    let said = text(&out.stdout);
+    assert!(said.contains("espflash 9.0.0 -> 9.1.0"), "{said}");
+    assert!(said.contains("probe-rs 9.1.0: already current"), "{said}");
+    assert!(!said.contains("uf2"), "{said}");
+
+    let out = m.ter(dir.path(), &["--update", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["updated"],
+        serde_json::json!([
+            {"tool": "espflash", "state": "current", "old": "9.1.0", "new": "9.1.0"},
+            {"tool": "probe-rs", "state": "current", "old": "9.1.0", "new": "9.1.0"},
+        ])
+    );
+}
+
+#[test]
+fn update_with_nothing_installed_does_nothing() {
+    let m = Machine::new();
+    let dir = tempfile::tempdir().unwrap();
+    let out = m.ter(dir.path(), &["--update"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("nothing to update"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(installs(&m.log()).iter().all(|l| l.ends_with("--list")));
+}
+
+#[test]
+fn update_upgrades_ters_sim86_package() {
+    let m = Machine::new();
+    m.program("python3", PYTHON);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(m.ter(dir.path(), &["sim86"]).status.success());
+
+    let out = m.ter_with(dir.path(), &["--update"], &[("FAKE_SIM86_NEWEST", "0.2.2")]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.contains("sim86 0.2.0 -> 0.2.2"), "{said}");
+}
+
+#[test]
+fn self_update_reinstalls_ter_on_stable_then_updates_the_tools() {
+    let m = Machine::new();
+    // rustup with no stable toolchain: it is installed first.
+    std::fs::write(m.root.path().join("toolchains"), "esp\n").unwrap();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
+
+    let out = m.self_update(&[], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    let ran: Vec<_> = log
+        .lines()
+        .filter(|l| !l.contains("toolchain list") && !l.ends_with("--version"))
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "rustup toolchain install stable --profile minimal",
+            "cargo +stable install ter-cli --locked --force",
+            "new ter install --update",
+        ],
+        "{log}"
+    );
+    let said = text(&out.stdout);
+    assert!(said.contains("rustup has no stable toolchain"), "{said}");
+    assert!(
+        said.contains(&format!("ter {} -> 9.9.9", env!("CARGO_PKG_VERSION"))),
+        "{said}"
+    );
+}
+
+#[test]
+fn self_update_with_no_rustup_uses_the_cargo_there_and_never_a_nightly_one() {
+    let m = Machine::new();
+    std::fs::remove_file(m.bin().join("rustup")).unwrap();
+
+    let out = m.self_update(&["--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        m.log().contains("cargo install ter-cli --locked --force\n"),
+        "{}",
+        m.log()
+    );
+    assert!(
+        text(&out.stderr).contains("rustup is not installed"),
+        "{}",
+        text(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "cargo");
+    assert_eq!(v["new"], "9.1.0");
+    assert_eq!(v["tools"]["updated"], serde_json::json!([]));
+
+    let m = Machine::new();
+    std::fs::remove_file(m.bin().join("rustup")).unwrap();
+    let out = m.self_update(
+        &[],
+        &[(
+            "FAKE_CARGO_VERSION",
+            "cargo 1.93.0-nightly (abc 2025-11-20)",
+        )],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("nightly"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
 }

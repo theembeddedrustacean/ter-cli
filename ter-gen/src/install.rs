@@ -83,6 +83,18 @@ const ESPUP: CargoTool = CargoTool {
     min_version: None,
 };
 
+/// Every tool ter installs with `cargo install`, as (program, crate), in
+/// the order `ter install --update` updates them.
+pub const CARGO_TOOLS: [(&str, &str); 7] = [
+    (ESPFLASH.program, ESPFLASH.krate),
+    (PROBE_RS.program, PROBE_RS.krate),
+    (ELF2UF2_RS.program, ELF2UF2_RS.krate),
+    (UF2DEPLOY.program, UF2DEPLOY.krate),
+    (XIAO_GENERATE.program, XIAO_GENERATE.krate),
+    (LDPROXY.program, LDPROXY.krate),
+    (ESPUP.program, ESPUP.krate),
+];
+
 /// Why a tool that is not there at all is installed: [`State::Install`]'s
 /// `why`. Any other `why` is about the one that is there (too old).
 pub const NOT_INSTALLED: &str = "not installed";
@@ -300,7 +312,7 @@ fn cargo_tool(probe: &impl Probe, tool: &CargoTool) -> Item {
 }
 
 /// The version a `--version` line names (`espflash 4.6.0`).
-fn version(out: &str) -> Option<String> {
+pub fn version(out: &str) -> Option<String> {
     let word = out
         .split_whitespace()
         .map(|w| w.trim_start_matches('v'))
@@ -358,9 +370,10 @@ pub fn installed(probe: &impl Probe, tool: Tool) -> Option<String> {
 }
 
 /// The version cargo recorded when it installed `krate`, for tools with no
-/// working `--version` (ldproxy 0.3.5 panics on it). `cargo install --list`
-/// names each crate on a line of its own: `ldproxy v0.3.5:`.
-fn installed_version(probe: &impl Probe, krate: &str) -> Option<String> {
+/// working `--version` (ldproxy 0.3.5 panics on it), and whether cargo
+/// installed it at all. `cargo install --list` names each crate on a line
+/// of its own: `ldproxy v0.3.5:`.
+pub fn installed_version(probe: &impl Probe, krate: &str) -> Option<String> {
     let cargo = probe.find("cargo")?;
     let list = probe.output(&cargo, &["install", "--list"])?;
     list.lines()
@@ -535,7 +548,7 @@ fn targets(probe: &impl Probe, project: &ProjectTarget) -> Vec<Item> {
 
 /// `rustup toolchain list` names toolchains with the host appended
 /// (`stable-x86_64-unknown-linux-gnu (default)`); `esp` stands alone.
-fn has_toolchain(list: &str, channel: &str) -> bool {
+pub fn has_toolchain(list: &str, channel: &str) -> bool {
     list.lines()
         .filter_map(|l| l.split_whitespace().next())
         .any(|name| name == channel || name.starts_with(&format!("{channel}-")))

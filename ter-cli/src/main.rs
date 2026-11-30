@@ -261,7 +261,7 @@ enum Command {
         /// `elf2uf2-rs`, `uf2deploy` (UF2 boards' `cargo run`),
         /// `wokwi-cli` (with your Wokwi token), `sim86` (the sim86
         /// simulator, for `ter run --sim sim86`; needs Python).
-        #[arg(required = true, value_parser = install::TOOLS)]
+        #[arg(required_unless_present = "update", value_parser = install::TOOLS)]
         tools: Vec<String>,
         /// The project `targets` reads, instead of the current folder.
         #[arg(long)]
@@ -269,8 +269,13 @@ enum Command {
         /// Read the Wokwi token from standard input instead of asking.
         #[arg(long)]
         token_stdin: bool,
+        /// Update the tools that are already installed (all of them, or
+        /// the ones named) to their newest versions; installs nothing new.
+        #[arg(long, conflicts_with_all = ["dir", "token_stdin"])]
+        update: bool,
     },
-    /// Update ter to the latest version.
+    /// Update ter to the newest release (`cargo +stable install ter-cli
+    /// --locked --force`), then the tools ter installed.
     SelfUpdate,
 }
 
@@ -597,10 +602,12 @@ async fn run(command: Command, json: bool) -> Result<(), CliError> {
                 json,
             )
         }
+        Command::Install { tools, update, .. } if update => install::update(&tools, json).await,
         Command::Install {
             tools,
             dir,
             token_stdin,
+            ..
         } => install::run(&tools, dir, token_stdin, json).await,
         Command::Whoami => {
             let session = Session::open()?;

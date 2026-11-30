@@ -178,8 +178,10 @@ fn bad_config_file_is_config_error() {
     assert_eq!(v["error"]["code"], "config_error");
 }
 
+/// A ter cargo did not install (this one, from the build folder) cannot
+/// update itself: it says what to run.
 #[test]
-fn self_update_prints_a_reinstall_command() {
+fn self_update_of_a_ter_cargo_did_not_install_says_what_to_run() {
     let cargo_home = tempfile::tempdir().unwrap();
     std::fs::write(
         cargo_home.path().join(".crates2.json"),
@@ -194,9 +196,10 @@ fn self_update_prints_a_reinstall_command() {
         .unwrap();
     assert!(o.status.success());
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["source"], "other");
     assert_eq!(
         v["command"],
-        "cargo install --git https://example.com/ter-cli.git ter-cli --force"
+        "cargo +stable install ter-cli --locked --force"
     );
 }
 
