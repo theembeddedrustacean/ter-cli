@@ -44,6 +44,21 @@ pub enum Recovery {
     Failed,
 }
 
+/// What the checks make of a recording read so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// A check is still open: run on.
+    Open,
+    /// A check failed, and the others may still be judged by running on.
+    Failed,
+    /// Every check is decided, or one failed and running on judges the
+    /// others no better: the run can end here.
+    Done,
+}
+
+/// Judges a recording read so far, for a venue that can end a run early.
+pub type Decide = std::sync::Arc<dyn Fn(&crate::Recording) -> Decision + Send + Sync>;
+
 pub trait Venue {
     /// `wokwi`, `local`, ...: the run record's `venue`.
     fn name(&self) -> &'static str;

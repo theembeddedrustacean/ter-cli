@@ -70,16 +70,27 @@ import threading
 import time
 import warnings
 
-HELPER = 12
+HELPER = 13
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
 # about this many, well under the limit seen (about 1000).
 EDGES_PER_SLICE = 600
-# No slice is cut finer than this; a net busier than that is not read.
+# No slice is cut finer than this; a net busier than that is kept as lost.
 MIN_SLICE_NS = 1_000
-# How many reads one net may take before ter gives up on it.
+# How many reads one net may take; what is left past them is lost.
 MAX_READS = 4_000
+# A bucket of a summary with at least this many changes, more than this
+# many a ms, is a stretch too busy to read edge by edge (a pin toggled in
+# a loop with no delay): it is kept as lost, with sim86's count of its
+# changes. Its first and last bucket, when wider than EDGE_NS, are read
+# finer, so the stretch starts and ends where the net does.
+DENSE_MIN = 100
+DENSE_PER_MS = 100
+EDGE_NS = 100_000
+# Lost pieces next to each other are joined up to this long, so a check's
+# window still holds whole pieces and a count of the changes in it.
+LOST_JOIN_NS = 20_000_000
 
 # sim86 answers for at most this long a window at once, and holds a net's
 # recording for the last this long only.
@@ -87,8 +98,11 @@ MAX_WINDOW_NS = 10_000_000_000
 # So a recording is read a piece of this long at a time, each piece while
 # sim86 still holds all of it.
 CHUNK_NS = 5_000_000_000
-# A live run reads its recording as it goes, once this much more is there.
+# A run reads its recording as it goes, once this much more is there, or
+# once this long has gone by on the wall clock (a slow board), and says
+# what it read so far, so ter can end the run once its checks are decided.
 READ_AHEAD_NS = 2_000_000_000
+PART_EVERY_S = 2.0
 # A live run: how long to wait between two looks at the nets, how far each
 # look reaches back over the one before, and how long past the check's end
 # the board runs before its window is read (as `run` does).
@@ -172,13 +186,16 @@ def level_of(state):
 
 
 class Reader:
-    """Every edge on one net from 0 to end_ns, or Failed("incomplete"),
-    read a piece at a time while sim86 still holds it."""
+    """Every edge on one net from 0 to end_ns, read a piece at a time
+    while sim86 still holds it. A stretch that changes too often to read
+    edge by edge, or that sim86 no longer holds, is kept as lost: its
+    span and how many changes sim86 counted in it, when it says."""
 
     def __init__(self, run, pin, end_ns):
         self.run, self.pin, self.end_ns = run, pin, end_ns
         self.reads = 0
-        self.leaves = []
+        # In time order: ("edges", a, b, trace) or ("lost", a, b, changes).
+        self.pieces = []
         # Read in full up to here.
         self.read_to = 0
 
@@ -192,10 +209,8 @@ class Reader:
         return trace
 
     def window(self, a, b):
-        """The net's trace over a..b, read back from the paused run."""
+        """The net's trace over a..b, read back from the run."""
         self.reads += 1
-        if self.reads > MAX_READS:
-            raise self.incomplete(f"more than {MAX_READS} reads needed, the signal is too dense to record")
         observe = getattr(self.run, "_observe", None)
         if observe is None:
             raise self.incomplete("this sim86 package cannot read a recording in slices")
@@ -213,19 +228,36 @@ class Reader:
             and int(trace.get("availableFromNs") or 0) <= a
         )
 
-    def cuts(self, trace, a, b):
-        """Where to cut a..b so each piece holds few enough edges."""
-        points = []
-        held = 0
+    def lose(self, a, b, changes):
+        if b > a:
+            self.pieces.append(("lost", a, b, changes))
+
+    def buckets(self, trace, a, b):
+        """The trace's buckets inside a..b: (start, stop, changes, dense),
+        each clipped to a..b with its count cut to the share inside; None
+        when a bucket does not say."""
+        out = []
         for bucket in trace.get("buckets") or []:
             changes = bucket.get("changes")
             start, stop = bucket.get("fromNs"), bucket.get("toNs")
             if not isinstance(changes, int) or start is None or stop is None:
-                points = None
-                break
-            start, stop = max(a, int(start)), min(b, int(stop))
-            if stop <= start:
+                return None
+            start, stop = int(start), int(stop)
+            width = stop - start
+            lo, hi = max(a, start), min(b, stop)
+            if hi <= lo or width <= 0:
                 continue
+            dense = changes >= DENSE_MIN and changes * 1_000_000 > DENSE_PER_MS * width
+            if hi - lo < width:
+                changes = changes * (hi - lo) // width
+            out.append((lo, hi, changes, dense))
+        return out or None
+
+    def cuts(self, buckets, a, b):
+        """Where to cut a..b so each piece holds few enough edges."""
+        points = []
+        held = 0
+        for start, stop, changes, _ in buckets or []:
             if changes > EDGES_PER_SLICE:
                 # One busy bucket: close what is held, then cut it evenly.
                 if held and start > a:
@@ -240,27 +272,59 @@ class Reader:
                 held = changes
             else:
                 held += changes
+        points = sorted({p for p in points if a < p < b})
         if not points:
             step = max(1, (b - a) // 8)
             points = list(range(a + step, b, step))
-        points = sorted({p for p in points if a < p < b})
         return [a] + points + [b]
 
     def read(self, a, b):
-        trace = self.window(a, b)
-        if int(trace.get("availableFromNs") or 0) > a:
-            raise self.incomplete(f"sim86 no longer holds the recording from {a} ns (it keeps the last 10 s)")
-        if self.exact(trace, a, b):
-            self.leaves.append((a, b, trace))
+        if b <= a:
             return
+        if self.reads >= MAX_READS:
+            self.lose(a, b, None)
+            return
+        trace = self.window(a, b)
+        held_from = int(trace.get("availableFromNs") or 0)
+        if held_from > a:
+            # Gone: sim86 keeps the last 10 s of a net.
+            self.lose(a, min(b, held_from), None)
+            self.read(min(b, held_from), b)
+            return
+        if self.exact(trace, a, b):
+            self.pieces.append(("edges", a, b, trace))
+            return
+        buckets = self.buckets(trace, a, b)
         if b - a <= MIN_SLICE_NS:
-            raise self.incomplete(
-                f"the recording between {a} and {b} ns is a summary, not every edge")
-        bounds = self.cuts(trace, a, b)
-        if len(bounds) < 3:
-            raise self.incomplete(f"the recording between {a} and {b} ns cannot be cut finer")
-        for start, stop in zip(bounds, bounds[1:]):
-            self.read(start, stop)
+            self.lose(a, b, sum(c for _, _, c, _ in buckets) if buckets else None)
+            return
+        if buckets is None or any(stop - start >= b - a for start, stop, _, _ in buckets):
+            # Nothing to cut by: even pieces.
+            bounds = self.cuts(None, a, b)
+            for lo, hi in zip(bounds, bounds[1:]):
+                self.read(lo, hi)
+            return
+        # Runs of quiet buckets, read edge by edge, and of busy ones, kept
+        # as lost but for the first and the last, read finer so the
+        # stretch starts and ends where the net does.
+        runs = []
+        for bucket in buckets:
+            if runs and runs[-1][0] == bucket[3]:
+                runs[-1][1].append(bucket)
+            else:
+                runs.append((bucket[3], [bucket]))
+        for dense, run in runs:
+            start, stop = run[0][0], run[-1][1]
+            if not dense:
+                bounds = self.cuts(run, start, stop)
+                for lo, hi in zip(bounds, bounds[1:]):
+                    self.read(lo, hi)
+                continue
+            for i, (lo, hi, changes, _) in enumerate(run):
+                if (i == 0 or i == len(run) - 1) and hi - lo > EDGE_NS:
+                    self.read(lo, hi)
+                else:
+                    self.lose(lo, hi, changes)
 
     def upto(self, b):
         """Read on from where the last read stopped, to b."""
@@ -271,17 +335,36 @@ class Reader:
             self.read_to = stop
 
     def joined(self):
-        if not self.leaves:
-            return {"initial": None, "edges": [], "reads": self.reads}
-        initial = level_of(self.leaves[0][2].get("initialState"))
-        level = initial
+        initial = None
+        level = None
         seen = set()
         out = []
-        for a, b, trace in self.leaves:
+        lost = []
+        after_lost = None
+        for kind, a, b, data in self.pieces:
+            if kind == "lost":
+                if lost and lost[-1][1] == a and b - lost[-1][0] <= LOST_JOIN_NS:
+                    last = lost[-1]
+                    known = [c for c in (last[2], data) if c is not None]
+                    lost[-1] = [last[0], b, sum(known) if known else None]
+                else:
+                    lost.append([a, b, data])
+                after_lost = b
+                continue
+            trace = data
             start = level_of(trace.get("initialState"))
-            # A lost or doubled edge where two slices meet shows here: the
-            # level a slice starts at is the one the last slice ended at.
-            if start is not None and level is not None and start != level:
+            if not out and level is None and after_lost is None:
+                initial = start
+            if after_lost is not None:
+                # What the net did in a lost stretch is not known, but the
+                # level it came out of it at is.
+                if start is not None and start != level:
+                    out.append([after_lost, start])
+                    level = start
+                after_lost = None
+            elif start is not None and level is not None and start != level:
+                # A lost or doubled edge where two slices meet shows here:
+                # the level a slice starts at is the one the last ended at.
                 raise self.incomplete(f"the slices of the recording do not join at {a} ns")
             if level is None:
                 level = start
@@ -298,7 +381,10 @@ class Reader:
                     level = new
         if any(x[0] > y[0] for x, y in zip(out, out[1:])):
             raise self.incomplete("the edges did not come back in time order")
-        return {"initial": initial, "edges": out, "reads": self.reads}
+        answer = {"initial": initial, "edges": out, "reads": self.reads}
+        if lost:
+            answer["lost"] = lost
+        return answer
 
 
 def opened(request):
@@ -532,23 +618,42 @@ def observe(run, pins):
 
 
 def record(request):
+    """A run of the board from 0 to the check's timeout, read as it goes.
+
+    The board runs free (sim86's `until` runs a busy board far slower
+    than it runs on its own) and is paused once it is past the timeout;
+    sim86's time limit stays the outer bound. With "stream" in the
+    request, each piece read is said as a "part" line, and ter can say
+    "stop" once its checks are decided: the answer is then the recording
+    as far as it was read, with "cut": "checked". A run sim86 ended
+    before the timeout is answered the same way, with "cut": "limit"."""
     from sim86 import Run
 
     timeout_ms = int(request["timeout_ms"])
     end_ns = timeout_ms * 1_000_000
     watch = list(request.get("watch") or [])
+    stream = bool(request.get("stream"))
+    told = Told() if stream else None
+    if told is not None:
+        told.start()
     board, client, starts, events = opened(request)
+    if told is not None:
+        told.events = events
+        if told.stop.is_set():
+            raise Failed("stopped", "ter stopped the run before it started")
 
     started = time.monotonic()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         run = Run.start(
             board, client,
-            duration=float(request.get("duration_ms") or timeout_ms + 300),
+            duration=None,
             realtime=float(request.get("realtime_ms") or 120_000),
             scenario=request.get("scenario") or None,
             paused=True,
         )
+    if told is not None:
+        told.attach(run)
     try:
         halt = run.status()
         answer = {"run": run.id, "started_ns": halt.time_ns, "paused_at_start": bool(halt.paused)}
@@ -559,22 +664,63 @@ def record(request):
         if watch:
             observe(run, watch)
         readers = {pin: Reader(run, pin, end_ns) for pin in watch}
-        # The board runs a piece at a time and waits while that piece is
-        # read: sim86 holds only the last 10 s of a net.
-        at_ns = 0
-        while at_ns < end_ns:
-            at_ns = min(end_ns, at_ns + CHUNK_NS)
-            halt = run.until(at=at_ns / 1e6)
-            if halt.time_ns < at_ns:
-                raise Failed("ended", f"the run stopped at {halt.time_ns / 1e6:.3f} ms, before {timeout_ms} ms")
-            for reader in readers.values():
-                reader.upto(at_ns)
-        answer["end_ns"] = end_ns
-        answer["pins"] = {pin: reader.joined() for pin, reader in readers.items()}
-        answer["serial"] = [
-            [float(line.t), str(line.source), str(line.line)] for line in run.serial.lines
-        ]
-        answer["applied"] = [applied(frame) for frame in run.plan_events]
+        read_to = 0
+        part = None
+        cut = None
+        paused = False
+        said_at = time.monotonic()
+        run.resume()
+        while read_to < end_ns:
+            if told is not None:
+                if told.stop.wait(POLL_S):
+                    cut = "checked"
+                    break
+            else:
+                time.sleep(POLL_S)
+            try:
+                if not paused:
+                    now_ns = run.status().time_ns
+                    if now_ns >= end_ns:
+                        run.pause()
+                        paused = True
+                # Read a little behind a running board, while sim86 still
+                # holds every piece.
+                ready = end_ns if paused else min(end_ns, now_ns - TAIL_NS)
+                wall = time.monotonic()
+                if ready > read_to and (paused or ready - read_to >= READ_AHEAD_NS or wall - said_at >= PART_EVERY_S):
+                    for reader in readers.values():
+                        reader.upto(ready)
+                    read_to = ready
+                    said_at = wall
+                    if read_to < end_ns:
+                        part = recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part")
+                        if stream:
+                            say(part)
+            except Failed:
+                raise
+            except Exception:
+                # A run stopped, or ended by sim86's limit, under a request.
+                if told is not None and told.stop.is_set():
+                    cut = "checked"
+                    break
+                if run.ended is not None:
+                    cut = "limit"
+                    break
+                raise
+            if read_to < end_ns and run.ended is not None:
+                cut = "checked" if told is not None and told.stop.is_set() else "limit"
+                break
+        if cut is not None:
+            if part is None:
+                if cut == "checked":
+                    raise Failed("stopped", "ter stopped the run before any of it was read")
+                raise Failed("ended", f"the run ended ({run.ended}) before any of it was read")
+            answer.update({k: v for k, v in part.items() if k != "ev"})
+            answer["cut"] = cut
+        else:
+            answer.update({k: v for k, v in recording(
+                run, watch, end_ns, {pin: r.joined() for pin, r in readers.items()}, "recording"
+            ).items() if k != "ev"})
         answer["wall_s"] = round(time.monotonic() - started, 1)
         return answer
     finally:
@@ -915,15 +1061,21 @@ class Volts:
         self.said_ns = t
 
 
-def recording(run, watch, end_ns, pins):
+def recording(run, watch, end_ns, pins, ev="recording"):
+    """The recording from 0 to end_ns: the whole of it, or ("part") as
+    far as it is read yet."""
     return {
-        "ev": "recording",
+        "ev": ev,
         "run": run.id,
         "started_ns": 0,
         "paused_at_start": True,
         "end_ns": end_ns,
         "pins": pins,
-        "serial": [[float(line.t), str(line.source), str(line.line)] for line in run.serial.lines],
+        "serial": [
+            [float(line.t), str(line.source), str(line.line)]
+            for line in run.serial.lines
+            if float(line.t) * 1e6 <= end_ns
+        ],
         "applied": [applied(frame) for frame in run.plan_events],
     }
 
@@ -1015,6 +1167,7 @@ def live(request):
 
         tails, volts, readers = fresh()
         read_to = 0
+        read_at = time.monotonic()
         lines_said = 0
         recorded = False
         now_ns = 0
@@ -1044,6 +1197,7 @@ def live(request):
                 run.resume()
                 tails, volts, readers = fresh()
                 read_to = 0
+                read_at = time.monotonic()
                 lines_said = 0
                 recorded = False
                 now_ns = 0
@@ -1084,10 +1238,18 @@ def live(request):
                 # The recording is read as the board makes it, while sim86
                 # still holds every piece, and a little behind the board.
                 ready = min(end_ns, now_ns - TAIL_NS)
-                if not recorded and run.ended is None and (ready >= end_ns or ready - read_to >= READ_AHEAD_NS):
+                wall = time.monotonic()
+                if not recorded and run.ended is None and ready > read_to and (
+                    ready >= end_ns or ready - read_to >= READ_AHEAD_NS or wall - read_at >= PART_EVERY_S
+                ):
                     for reader in readers.values():
                         reader.upto(ready)
                     read_to = ready
+                    read_at = wall
+                    if read_to < end_ns:
+                        # So ter can judge what is in, and end the run
+                        # once its checks are decided.
+                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part"))
                 if not recorded and run.ended is None and read_to >= end_ns:
                     say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}))
                     recorded = True

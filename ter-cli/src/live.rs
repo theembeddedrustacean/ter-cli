@@ -63,12 +63,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use ter_remote::serve::{LIVE_CAP_S, LiveControl, LiveEvent, LiveEvents};
-use ter_telemetry::Venue;
 use ter_telemetry::event::Stimulus;
 use ter_telemetry::sim86::{
     self, Answer, ERROR_LOG, FIRMWARE, Failure, FailureKind, LiveLine, OUTPUT_LOG, PINS_FILE, Plan,
     ProgramLines, REQUEST_FILE, SetupControl, Sim86,
 };
+use ter_telemetry::{Decision, Venue};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -461,6 +461,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     };
     let (text, elf, recording) = (text.to_string(), elf.to_path_buf(), recording.to_path_buf());
     let stimuli = file.stimuli();
+    let file = file.clone();
     let chip = ter.pins.clone();
     // The board's other wired pins, shown beside the checks' so the page's
     // logic analyzer has every pin the program drives.
@@ -621,6 +622,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             control_rx,
             asked: BTreeMap::new(),
             text,
+            file,
             stimuli,
             setup,
             setup_told: 0,
@@ -668,8 +670,9 @@ struct Drive {
     /// What the helper was asked and has not answered yet, by the id it
     /// was asked under.
     asked: BTreeMap<u64, Asked>,
-    /// check.yaml.
+    /// check.yaml, and as read.
     text: String,
+    file: ter_check::CheckFile,
     stimuli: Vec<Stimulus>,
     /// check.yaml's own presses, releases and sets, which sim86 does from
     /// the scenario, and how many of them the page has been told of.
@@ -768,13 +771,23 @@ impl Drive {
                             self.said.push('\n');
                             match other {
                                 Some(LiveLine::Recording(answer)) => {
-                                    if let Some(mut built) = self.built.take() {
-                                        self.spare = built
-                                            .again()
-                                            .inspect_err(|e| eprintln!("A reset of live run {} will not be posted: {}", self.live.id, e.message))
-                                            .ok();
-                                        built.ran(began.elapsed(), "on sim86");
-                                        posting = Some(self.checks(built, &answer, post_patience));
+                                    if let Some(p) = self.post(&answer, began.elapsed(), post_patience) {
+                                        posting = Some(p);
+                                    }
+                                }
+                                // What the board did so far: posted at once
+                                // when it already decides the checks, as a
+                                // pin too fast to read may keep the rest of
+                                // the run from ever being read back.
+                                Some(LiveLine::Part(mut answer)) => {
+                                    answer.cut = Some(sim86::CUT_CHECKED.into());
+                                    let done = self.built.is_some()
+                                        && self
+                                            .venue
+                                            .recording(&answer, &self.stimuli, self.started_text.clone())
+                                            .is_ok_and(|rec| ter_check::decided(&self.file, &rec) == Decision::Done);
+                                    if done && let Some(p) = self.post(&answer, began.elapsed(), post_patience) {
+                                        posting = Some(p);
                                     }
                                 }
                                 Some(LiveLine::Ended { reason }) => sim_reason = Some(reason),
@@ -1024,6 +1037,27 @@ impl Drive {
                 self.live.id, e.message
             ),
         }
+    }
+
+    /// Post the run, once: the first recording that decides it.
+    fn post(
+        &mut self,
+        answer: &Answer,
+        ran: Duration,
+        patience: Duration,
+    ) -> Option<tokio::task::JoinHandle<Value>> {
+        let mut built = self.built.take()?;
+        self.spare = built
+            .again()
+            .inspect_err(|e| {
+                eprintln!(
+                    "A reset of live run {} will not be posted: {}",
+                    self.live.id, e.message
+                )
+            })
+            .ok();
+        built.ran(ran, "on sim86");
+        Some(self.checks(built, answer, patience))
     }
 
     /// Judge the run from the recording the helper read back, and post

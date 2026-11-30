@@ -2498,6 +2498,7 @@ fn live_sim86_records_from_the_first_edge_and_judges_the_pilot_boards() {
             timeout_ms,
             capture: Capture::default(),
             program: None,
+            decide: None,
         }
     };
     let record = |venue: &mut Sim86, elf: &std::path::Path, check: &str| {
@@ -2767,6 +2768,7 @@ fn live_sim86_input_changes_what_the_light_sensor_reads() {
         timeout_ms: 60_000,
         capture: ter_telemetry::Capture::default(),
         program: None,
+        decide: None,
     };
     std::fs::create_dir_all(&venue.run_dir).unwrap();
     venue.prepare(&elf).unwrap();
@@ -3002,6 +3004,7 @@ fn live_sim86_analog_net_carries_volts_that_follow_the_potentiometer() {
         timeout_ms: 60_000,
         capture: ter_telemetry::Capture::default(),
         program: None,
+        decide: None,
     };
     std::fs::create_dir_all(&venue.run_dir).unwrap();
     venue.prepare(&elf).unwrap();
@@ -3196,6 +3199,7 @@ fn live_sim86_distance_changes_what_the_ranger_reads() {
         timeout_ms: 60_000,
         capture: ter_telemetry::Capture::default(),
         program: None,
+        decide: None,
     };
     std::fs::create_dir_all(&venue.run_dir).unwrap();
     venue.prepare(&elf).unwrap();

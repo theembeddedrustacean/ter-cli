@@ -41,6 +41,27 @@ pub struct Capture {
     /// RFC 3339 UTC.
     pub started_at: String,
     pub ended_at: String,
+    /// Stretches of a pin that changed too often to record each change,
+    /// or that the venue no longer held: the changes in them are not in
+    /// the events, only how many there were, when the venue said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<Lost>,
+    /// Why the capture ends before `end_us` is the check's timeout:
+    /// `checked` (ter ended the run once its checks were decided) or
+    /// `limit` (the venue ended it, at its time limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
+}
+
+/// A stretch of a pin whose changes were not recorded one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    pub pin: String,
+    pub from_us: u64,
+    pub to_us: u64,
+    /// How many times the pin changed in it, when the venue said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

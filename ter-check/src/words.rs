@@ -398,7 +398,7 @@ fn moment(t_us: u64, Window(a, b): Window) -> String {
     trimmed(t_us as f64 / 1e6, decimals)
 }
 
-fn trimmed(v: f64, decimals: usize) -> String {
+pub(crate) fn trimmed(v: f64, decimals: usize) -> String {
     let s = format!("{v:.decimals$}");
     let s = if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.')
@@ -677,7 +677,7 @@ const CLOSE_MS: u64 = 50;
 /// the board may answer to). `loose`: a window that
 /// opens in the first 0.3 s after reset, with nothing before it, is said
 /// as the first part of the run (a rate or a width, not a single moment).
-fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
+pub(crate) fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
     if let Some(l) = held(file, a, Some(b)) {
         return format!("while {l} is held down");
     }
@@ -719,7 +719,7 @@ fn span(file: &CheckFile, Window(a, b): Window, loose: bool) -> String {
 
 /// A window counted from the pin's first turn-on: "in the 0.3 s from
 /// when LD2 first turns on", "from 0.2 to 0.79 s after LD2 first turns on".
-fn from_turn_on(label: &str, Window(a, b): Window) -> String {
+pub(crate) fn from_turn_on(label: &str, Window(a, b): Window) -> String {
     if a == 0 {
         format!("in the {} s from when {label} first turns on", secs(b))
     } else {
@@ -755,7 +755,7 @@ fn after(file: &CheckFile, a: u64) -> String {
     }
 }
 
-fn when_span(file: &CheckFile, when: When) -> String {
+pub(crate) fn when_span(file: &CheckFile, when: When) -> String {
     match when {
         When::Within(w) => span(file, Window(0, w), false),
         When::After(a) => after(file, a),

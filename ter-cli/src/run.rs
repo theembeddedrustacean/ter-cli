@@ -391,6 +391,8 @@ impl Built {
                     &self.elf_sha256,
                 ),
                 program: None,
+                // The live run judges each part itself.
+                decide: None,
             },
             elf,
             recording: &self.recording,
@@ -506,6 +508,12 @@ impl Built {
                     timeout_ms: file.timeout_ms,
                     capture: capture(ter, client.cli_version(), elf_sha256),
                     program: None,
+                    decide: Some({
+                        let file = file.clone();
+                        std::sync::Arc::new(move |rec: &ter_telemetry::Recording| {
+                            ter_check::decided(&file, rec)
+                        })
+                    }),
                 };
                 let budget = Sim86::budget(file.timeout_ms);
                 let outcome = record_and_judge(&mut venue, file, text, elf, budget, recording)?;

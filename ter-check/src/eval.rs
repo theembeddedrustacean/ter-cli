@@ -25,10 +25,16 @@
 use ter_telemetry::{EventKind, Kind, Level, Recording};
 
 use crate::spec::{Bounds, Check, CheckFile, What, When, Window};
-use crate::{CheckStatus, CheckVerdict, words};
+use crate::{CheckStatus, CheckVerdict, partial, words};
 
 /// One verdict per check, in `check.yaml` order.
 pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
+    verdicts(file, rec).into_iter().map(|(v, _)| v).collect()
+}
+
+/// One verdict per check, each with whether it is still to be judged:
+/// not judged in a recording cut short, before the check's time was over.
+pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, bool)> {
     let stimuli_differ = rec.capture.stimuli != file.stimuli();
     file.checks
         .iter()
@@ -42,37 +48,61 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
             // Only a check the setup acts on is judged under it.
             let differ = stimuli_differ && file.needs(check).contains(&Kind::Stimulus);
             if let Some(why) = unseen(file, check, rec, differ) {
-                return CheckVerdict {
+                return (
+                    CheckVerdict {
+                        id: check.id.clone(),
+                        title: words::title(file, &check.id),
+                        req,
+                        requirement,
+                        status: CheckStatus::NotObservable,
+                        expected: words::expected(file, check),
+                        observed: why.clone(),
+                        expected_raw,
+                        observed_raw: why,
+                        hint: None,
+                    },
+                    false,
+                );
+            }
+            if let Some(s) = partial::special(file, check, rec) {
+                let failed = s.status == CheckStatus::Fail;
+                return (
+                    CheckVerdict {
+                        id: check.id.clone(),
+                        title: words::title(file, &check.id),
+                        req,
+                        requirement,
+                        status: s.status,
+                        expected: s.expected.unwrap_or_else(|| words::expected(file, check)),
+                        observed: s.observed,
+                        expected_raw,
+                        observed_raw: s.observed_raw,
+                        hint: if failed { check.hint.clone() } else { None },
+                    },
+                    s.pending,
+                );
+            }
+            let (pass, observed_raw) = judge(check, rec);
+            let (expected, observed) = words::said(file, check, rec);
+            (
+                CheckVerdict {
                     id: check.id.clone(),
                     title: words::title(file, &check.id),
                     req,
                     requirement,
-                    status: CheckStatus::NotObservable,
-                    expected: words::expected(file, check),
-                    observed: why.clone(),
+                    status: if pass {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    expected,
+                    observed,
                     expected_raw,
-                    observed_raw: why,
-                    hint: None,
-                };
-            }
-            let (pass, observed_raw) = judge(check, rec);
-            let (expected, observed) = words::said(file, check, rec);
-            CheckVerdict {
-                id: check.id.clone(),
-                title: words::title(file, &check.id),
-                req,
-                requirement,
-                status: if pass {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
+                    observed_raw,
+                    hint: if pass { None } else { check.hint.clone() },
                 },
-                expected,
-                observed,
-                expected_raw,
-                observed_raw,
-                hint: if pass { None } else { check.hint.clone() },
-            }
+                false,
+            )
         })
         .collect()
 }
@@ -258,7 +288,7 @@ fn ms(t_us: u64) -> String {
 
 pub(crate) const MS: u64 = 1_000;
 
-fn judge(check: &Check, rec: &Recording) -> (bool, String) {
+pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
     let end_us = rec.capture.end_us;
     match &check.what {
         What::SerialContains { text, when } => serial(rec, text, *when),

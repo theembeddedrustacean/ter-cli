@@ -17,8 +17,8 @@ pub mod venue;
 pub mod wokwi;
 
 pub use event::{Event, EventKind, EventKinds, Kind, Level, Stimulus, StimulusKind};
-pub use recording::{Capture, Recording};
-pub use venue::{Recovery, Venue, VenueError, VenueFailure};
+pub use recording::{Capture, Lost, Recording};
+pub use venue::{Decide, Decision, Recovery, Venue, VenueError, VenueFailure};
 
 /// `t` as RFC 3339 in UTC, to the second: `2026-09-27T12:00:00Z`.
 pub fn rfc3339_utc(t: std::time::SystemTime) -> String {

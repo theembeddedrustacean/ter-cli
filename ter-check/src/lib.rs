@@ -13,11 +13,13 @@ use ter_telemetry::Recording;
 
 pub mod eval;
 pub mod hints;
+mod partial;
 pub mod report;
 pub mod spec;
 pub mod words;
 
 pub use eval::evaluate;
+pub use partial::decided;
 pub use report::{REPORT_FILE, Report};
 pub use spec::CheckFile;
 

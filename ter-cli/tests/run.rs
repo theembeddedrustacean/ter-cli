@@ -4200,7 +4200,10 @@ async fn a_sim86_run_is_recorded_judged_and_posted() {
     let program = request["firmware"]["mcu"].as_str().unwrap();
     assert!(Path::new(program).is_file(), "{program}");
     assert_eq!(request["timeout_ms"], 5500);
-    assert_eq!(request["duration_ms"], 5800);
+    // The run is not given sim86's own duration: ter reads it in parts
+    // and ends it once the checks are decided.
+    assert_eq!(request["duration_ms"], Value::Null);
+    assert_eq!(request["stream"], true);
     assert_eq!(request["scenario"], Value::Null);
     assert_eq!(m.sim86_saw("got-telemetry").trim(), "0");
     // The helper beside the package is the one this ter ships.
@@ -4741,6 +4744,113 @@ async fn a_long_live_run_is_read_as_it_goes_and_stopped_on_sim86() {
         "{before:?}"
     );
     assert!(before.contains(&"serial".to_string()), "{before:?}");
+
+    assert_eq!(
+        served.live_post(&id, "stop", json!({})).await,
+        (200, json!({"ok": true}))
+    );
+    let (ended, _) = events.until("ended").await;
+    assert_eq!(ended, json!({"reason": "user-stop", "detail": ""}));
+    assert!(m.sim86_saw("stopped").contains("fake-run-1"));
+}
+
+/// The heartbeat check, with a window that allows only a few changes
+/// where the LED is made to change every 4 us, and a rate check after it.
+const SIM86_FLOOD_CHECK: &str = "\
+timeout_ms: 5500
+assert:
+  - id: calm
+    pin: user_led
+    edge_count: { max: 20 }
+    window_ms: [1000, 2000]
+  - id: heartbeat-rate
+    pin: user_led
+    toggles_per_s: { min: 3.6, max: 4.4 }
+    window_ms: [3000, 5000]
+";
+
+/// The heartbeat exercise with [`SIM86_FLOOD_CHECK`], its LED changing
+/// every 4 us from 1 s on, on the stand-in sim86 package.
+#[cfg(unix)]
+fn flood_sim86_machine() -> Machine {
+    let m = live_machine(GOOD, "").with_sim86_package();
+    std::fs::write(m.exercise().join("check.yaml"), SIM86_FLOOD_CHECK).unwrap();
+    std::fs::write(m.sim86_bin().join("flood"), "[1000000000, 6000000000]").unwrap();
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    m
+}
+
+/// A pin that changes too fast to read change by change fails a check
+/// that allows few changes there, said as at least how many; once nothing
+/// left can be judged better by running on, the run ends there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pin_too_fast_to_read_fails_its_checks_and_ends_the_run_early() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = flood_sim86_machine();
+
+    let (_, v) = m.json(&server.uri(), &["run", "--sim", "sim86"]);
+
+    let p = &posted(&server, "run").await[0]["payload"];
+    assert_eq!(p["check_status"], "failed", "{v}");
+    let said: Vec<(&str, &str)> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["status"].as_str().unwrap(),
+                c["observed"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // The rate check allows at most 4.4 changes a second: the thousands
+    // already seen decide it before its window is over.
+    assert_eq!(
+        said,
+        [
+            (
+                "fail",
+                "user_led changed thousands of times from 1 to 2 s after reset, from 1 s on"
+            ),
+            (
+                "fail",
+                "user_led changed thousands of times from 3 to 5 s after reset, from 1 s on"
+            ),
+        ],
+        "{v}"
+    );
+    assert!(
+        v["events_end_us"].as_u64().is_some_and(|t| t < 5_500_000),
+        "{}",
+        v["events_end_us"]
+    );
+    assert!(m.sim86_saw("stopped").contains("fake-run-1"));
+}
+
+/// The same in a live run: the checks are posted as soon as they are
+/// decided, and the board runs on until it is stopped.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_run_too_fast_to_read_is_judged_as_soon_as_it_is_decided() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = flood_sim86_machine();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    let (checks, _) = events.until("checks").await;
+    assert_eq!(checks["check_status"], "failed", "{checks}");
+    assert!(
+        checks["events_end_us"]
+            .as_u64()
+            .is_some_and(|t| t < 5_500_000),
+        "{checks}"
+    );
+    let p = &posted(&server, "run").await[0]["payload"];
+    assert_eq!(p["check_status"], "failed");
 
     assert_eq!(
         served.live_post(&id, "stop", json!({})).await,

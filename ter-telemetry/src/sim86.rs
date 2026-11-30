@@ -33,8 +33,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::event::{Event, EventKind, EventKinds, Kind, Level, Stimulus, StimulusKind};
-use crate::recording::{Capture, Recording};
-use crate::venue::{Recovery, Venue, VenueError};
+use crate::recording::{Capture, Lost, Recording};
+use crate::venue::{Decide, Decision, Recovery, Venue, VenueError};
 use crate::wokwi::{Ended, run_with_budget};
 
 /// The board, in an exercise folder.
@@ -45,7 +45,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 12;
+pub const HELPER_VERSION: u64 = 13;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -86,8 +86,14 @@ pub const ERROR_LOG: &str = "sim86.err";
 /// The merged flash image of an ESP program, for the length of the run.
 pub const FIRMWARE: &str = "firmware.bin";
 
+/// A recording ter cut short once its checks were decided.
+pub const CUT_CHECKED: &str = "checked";
+/// A recording sim86 cut short at its time limit.
+pub const CUT_LIMIT: &str = "limit";
+
 /// How much simulated time a run is given past the check's timeout.
 const TAIL_MS: u64 = 300;
+const TAIL_NS: u64 = TAIL_MS * 1_000_000;
 /// Serial lines are stamped in whole simulated milliseconds.
 const SERIAL_SPAN_US: u64 = 1_000;
 
@@ -650,6 +656,12 @@ pub struct Net {
     pub initial: Option<u8>,
     /// `[time in ns, new level]`, in time order.
     pub edges: Vec<(u64, u8)>,
+    /// `[from ns, to ns, changes]`: stretches too busy to read change by
+    /// change, or no longer held by sim86, with how many times the net
+    /// changed in each when sim86 said. Not in `edges`, but for the level
+    /// it came out of each at.
+    #[serde(default)]
+    pub lost: Vec<(u64, u64, Option<u64>)>,
 }
 
 /// A scenario event sim86 reported.
@@ -696,6 +708,11 @@ pub struct Answer {
     pub paused_at_start: Option<bool>,
     #[serde(default)]
     pub end_ns: Option<u64>,
+    /// Why the recording ends before the timeout: `checked` (ter said
+    /// stop once its checks were decided) or `limit` (sim86 ended the
+    /// run at its time limit).
+    #[serde(default)]
+    pub cut: Option<String>,
     #[serde(default)]
     pub pins: BTreeMap<String, Net>,
     /// `[simulated ms, source, line]`.
@@ -758,13 +775,19 @@ pub fn events(
             },
         );
     }
-    let end_ns = timeout_ms * 1_000_000;
-    if answer.end_ns != Some(end_ns) {
-        return fail(
-            FailureKind::Ended,
-            format!("the recording does not reach {timeout_ms} ms"),
-        );
-    }
+    let timeout_ns = timeout_ms * 1_000_000;
+    // A recording cut short reaches where it was cut, and is judged as
+    // far as it goes.
+    let end_ns = match (answer.end_ns, &answer.cut) {
+        (Some(ns), None) if ns == timeout_ns => ns,
+        (Some(ns), Some(_)) if ns <= timeout_ns => ns,
+        _ => {
+            return fail(
+                FailureKind::Ended,
+                format!("the recording does not reach {timeout_ms} ms"),
+            );
+        }
+    };
     // What the scenario holds; a set at 0 ms the helper made before the
     // board ran, or it would have refused the run.
     let pressed = |s: &Stimulus| match &s.kind {
@@ -772,7 +795,11 @@ pub fn events(
         StimulusKind::Set { name, .. } if s.at_ms > 0 => Some(name.clone()),
         StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => None,
     };
-    for s in stimuli.iter().filter(|s| s.at_ms < timeout_ms) {
+    // In a recording cut short, the stimuli that had time to take hold.
+    let due = |s: &&Stimulus| {
+        s.at_ms < timeout_ms && (answer.cut.is_none() || s.at_ms * 1_000_000 + TAIL_NS <= end_ns)
+    };
+    for s in stimuli.iter().filter(due) {
         let Some(name) = pressed(s) else { continue };
         let wanted = stimuli
             .iter()
@@ -840,6 +867,33 @@ pub fn events(
     Ok(out)
 }
 
+/// The stretches of the watched nets the helper could not read change by
+/// change, by pin and in µs, up to `end_ns`.
+pub fn lost(answer: &Answer, plan: &Plan) -> Vec<Lost> {
+    let end_ns = answer.end_ns.unwrap_or(u64::MAX);
+    let mut out = Vec::new();
+    for watch in &plan.watch {
+        let Some(net) = answer.pins.get(&watch.net) else {
+            continue;
+        };
+        for &(from_ns, to_ns, edges) in &net.lost {
+            if from_ns >= end_ns || to_ns <= from_ns {
+                continue;
+            }
+            out.push(Lost {
+                pin: watch.pin.clone(),
+                from_us: from_ns / 1_000,
+                to_us: to_ns.min(end_ns).div_ceil(1_000),
+                edges,
+            });
+        }
+    }
+    // A pin watched under two names is one net, said once.
+    out.sort_by(|a, b| (a.from_us, &a.pin).cmp(&(b.from_us, &b.pin)));
+    out.dedup();
+    out
+}
+
 /// One line the helper's `live` mode prints while a run goes on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveLine {
@@ -874,6 +928,9 @@ pub enum LiveLine {
     /// The check's window, once its time is up: the shape a `run`
     /// answers with.
     Recording(Box<Answer>),
+    /// The recording as far as it is read yet (its `end_ns`), said as
+    /// it is read, so ter can judge it before the window is over.
+    Part(Box<Answer>),
     /// The run is over: sim86's reason, or `stopped` when ter asked.
     Ended { reason: String },
     /// The answer to what ter asked under `id`: the helper's line (its
@@ -933,6 +990,9 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
         Some("recording") => serde_json::from_value(v)
             .ok()
             .map(|answer| LiveLine::Recording(Box::new(answer))),
+        Some("part") => serde_json::from_value(v)
+            .ok()
+            .map(|answer| LiveLine::Part(Box::new(answer))),
         Some("ended") => Some(LiveLine::Ended {
             reason: text("reason").unwrap_or_default(),
         }),
@@ -1019,24 +1079,91 @@ impl Helper {
             let _ = std::fs::write(dir.join(OUTPUT_LOG), &output.stdout);
             let _ = std::fs::write(dir.join(ERROR_LOG), &output.stderr);
         }
-        if matches!(output.status, Ended::Killed) {
-            return Err(Failure::new(
-                FailureKind::Helper,
-                format!(
-                    "it did not finish within {} s and was stopped",
-                    budget.as_secs()
-                ),
-            ));
-        }
-        parse(&String::from_utf8_lossy(&output.stdout)).map_err(|mut failure| {
-            if failure.kind == FailureKind::Helper {
-                let said = String::from_utf8_lossy(&output.stderr);
-                if let Some(line) = said.lines().rev().find(|l| !l.trim().is_empty()) {
-                    failure.message = format!("{}: {}", failure.message, line.trim());
-                }
+        answered(
+            &output.stdout,
+            &output.stderr,
+            matches!(output.status, Ended::Killed),
+            budget,
+        )
+    }
+
+    /// Run the helper with its stdin open, and hand `on_line` each line
+    /// it prints as it prints it; once `on_line` says so, tell the helper
+    /// `stop`. The answer is its last line, as [`Self::call`] reads it.
+    pub fn call_streaming(
+        &self,
+        args: &[OsString],
+        budget: Duration,
+        log: Option<&Path>,
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Answer, Failure> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Stdio;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Instant;
+
+        let mut cmd = self.command(args, log);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Failure::new(
+                    FailureKind::Missing,
+                    format!("could not run {}: {e}", self.python.display()),
+                )
+            })?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped");
+        let mut stderr = child.stderr.take().expect("piped");
+        let (tx, rx) = channel::<String>();
+        let out = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                all.extend_from_slice(&line);
+                let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+                line.clear();
             }
-            failure
-        })
+            all
+        });
+        let err = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let started = Instant::now();
+        let mut killed = false;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    if on_line(&line)
+                        && let Some(mut pipe) = stdin.take()
+                    {
+                        let _ = pipe.write_all(b"stop\n");
+                        let _ = pipe.flush();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if started.elapsed() > budget {
+                let _ = child.kill();
+                killed = true;
+                break;
+            }
+        }
+        drop(stdin);
+        let _ = child.wait();
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        if let Some(dir) = log {
+            let _ = std::fs::write(dir.join(OUTPUT_LOG), &stdout);
+            let _ = std::fs::write(dir.join(ERROR_LOG), &stderr);
+        }
+        answered(&stdout, &stderr, killed, budget)
     }
 
     /// The helper with `args`, run in `dir` when given; not started.
@@ -1083,6 +1210,33 @@ impl Helper {
     }
 }
 
+/// The helper's answer from what it printed, or why there is none.
+fn answered(
+    stdout: &[u8],
+    stderr: &[u8],
+    killed: bool,
+    budget: Duration,
+) -> Result<Answer, Failure> {
+    if killed {
+        return Err(Failure::new(
+            FailureKind::Helper,
+            format!(
+                "it did not finish within {} s and was stopped",
+                budget.as_secs()
+            ),
+        ));
+    }
+    parse(&String::from_utf8_lossy(stdout)).map_err(|mut failure| {
+        if failure.kind == FailureKind::Helper {
+            let said = String::from_utf8_lossy(stderr);
+            if let Some(line) = said.lines().rev().find(|l| !l.trim().is_empty()) {
+                failure.message = format!("{}: {}", failure.message, line.trim());
+            }
+        }
+        failure
+    })
+}
+
 /// `path` from the root: the helper runs in the run folder, so a path
 /// relative to where ter runs would name the wrong file there.
 pub fn absolute(path: &Path) -> PathBuf {
@@ -1111,6 +1265,10 @@ pub struct Sim86 {
     pub capture: Capture,
     /// The program in the form sim86 takes, once prepared.
     pub program: Option<PathBuf>,
+    /// Judges the recording as it is read: once it says
+    /// [`Decision::Done`], the run ends there. None: the run goes to the
+    /// timeout.
+    pub decide: Option<Decide>,
 }
 
 impl Sim86 {
@@ -1139,7 +1297,6 @@ impl Sim86 {
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
             "timeout_ms": self.timeout_ms,
-            "duration_ms": self.timeout_ms + TAIL_MS,
             "realtime_ms": Self::realtime_ms(self.timeout_ms),
         })
     }
@@ -1157,7 +1314,6 @@ impl Sim86 {
     ) -> Value {
         let mut request = self.request(stimuli, program);
         if let Some(fields) = request.as_object_mut() {
-            fields.remove("duration_ms");
             fields.insert("realtime_ms".into(), json!(realtime_ms));
             fields.insert("show".into(), json!(show));
         }
@@ -1177,7 +1333,12 @@ impl Sim86 {
         capture.provides = self.provides();
         capture.pins = self.plan.watch.iter().map(|w| w.pin.clone()).collect();
         capture.stimuli = stimuli.to_vec();
-        capture.end_us = self.timeout_ms * 1_000;
+        capture.cut = answer.cut.clone();
+        capture.end_us = match &answer.cut {
+            Some(_) => answer.end_ns.unwrap_or(0) / 1_000,
+            None => self.timeout_ms * 1_000,
+        };
+        capture.lost = lost(answer, &self.plan);
         capture.started_at = started_at;
         capture.ended_at = crate::rfc3339_now();
         Ok(Recording { capture, events })
@@ -1251,20 +1412,65 @@ impl Venue for Sim86 {
             VenueError::unavailable("The program was not prepared for sim86", String::new())
         })?;
         let request = absolute(&self.run_dir.join(REQUEST_FILE));
-        let text = serde_json::to_string_pretty(&self.request(stimuli, &program))
-            .expect("the request serialises");
+        let mut asked = self.request(stimuli, &program);
+        if self.decide.is_some() {
+            asked["stream"] = json!(true);
+        }
+        let text = serde_json::to_string_pretty(&asked).expect("the request serialises");
         std::fs::write(&request, text).map_err(|e| {
             VenueError::unavailable(format!("Could not write {}: {e}", request.display()), "")
         })?;
         let started_at = crate::rfc3339_now();
-        let answered =
-            self.helper
-                .call(&["run".into(), request.into()], budget, Some(&self.run_dir));
+        let args: [OsString; 2] = ["run".into(), request.into()];
+        let answered = match self.decide.clone() {
+            None => self.helper.call(&args, budget, Some(&self.run_dir)),
+            Some(decide) => {
+                // Each piece read is judged; once the checks are decided,
+                // the run ends there.
+                let mut stopping = false;
+                let mut on_line = |line: &str| {
+                    if stopping {
+                        return false;
+                    }
+                    let Some(LiveLine::Part(mut part)) = live_line(line) else {
+                        return false;
+                    };
+                    part.cut = Some(CUT_CHECKED.into());
+                    stopping = self
+                        .recording(&part, stimuli, started_at.clone())
+                        .is_ok_and(|rec| decide(&rec) == Decision::Done);
+                    stopping
+                };
+                self.helper
+                    .call_streaming(&args, budget, Some(&self.run_dir), &mut on_line)
+            }
+        };
         // The image is made from the program in the build cache; a copy
         // per run would only fill the disk.
         let _ = std::fs::remove_file(self.run_dir.join(FIRMWARE));
         answered
-            .and_then(|answer| self.recording(&answer, stimuli, started_at))
+            .and_then(|answer| {
+                let recording = self.recording(&answer, stimuli, started_at)?;
+                // A run sim86 ended short of the timeout is judged as far
+                // as it went only when that decides something.
+                let judged = match (&answer.cut, &self.decide) {
+                    (None, _) => true,
+                    (Some(cut), _) if cut == CUT_CHECKED => true,
+                    (Some(_), Some(decide)) => decide(&recording) != Decision::Open,
+                    (Some(_), None) => false,
+                };
+                if !judged {
+                    return Err(Failure::new(
+                        FailureKind::Ended,
+                        format!(
+                            "sim86 ended the run at {:.3} s, before the checks' {:.3} s",
+                            answer.end_ns.unwrap_or(0) as f64 / 1e9,
+                            self.timeout_ms as f64 / 1e3
+                        ),
+                    ));
+                }
+                Ok(recording)
+            })
             .map_err(|failure| self.failure(&failure))
     }
 
@@ -1768,6 +1974,7 @@ mod tests {
             timeout_ms: 3000,
             capture: Capture::default(),
             program: None,
+            decide: None,
         };
         let request = venue.request(&[press(1000, "user_button")], Path::new("t/exercise"));
         assert_eq!(
@@ -1780,7 +1987,6 @@ mod tests {
                     {"at": "1000ms", "env": {"part": "mcu", "input": "button", "value": 1.0}}]},
                 "set": [],
                 "timeout_ms": 3000,
-                "duration_ms": 3300,
                 "realtime_ms": 150_000,
             })
         );
@@ -1870,6 +2076,7 @@ mod tests {
             timeout_ms: 3000,
             capture: Capture::default(),
             program: None,
+            decide: None,
         };
         let request =
             venue.live_request(&[], Path::new("t/exercise"), 720_000, &names(&["mcu.D12"]));

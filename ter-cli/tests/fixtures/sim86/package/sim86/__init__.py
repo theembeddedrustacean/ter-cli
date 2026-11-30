@@ -17,6 +17,10 @@ change what it does:
     analog        an analog net's volts as steps, {"mcu.A0": [[t_ns, volts], ...]};
                   its level follows them (high from 2.31 V, low to 0.99 V),
                   and every other net reads 0 V
+    flood         [from_ns, to_ns]: mcu.D1 changes every 4 us in that
+                  stretch, as a pin toggled in a loop with no delay does;
+                  a window of more than 1000 changes comes back as a
+                  summary of buckets, as sim86's does
     lag           how many ms after the board's time as it is sent an event
                   sent to a running board takes hold, as sim86 runs ahead
                   of the time it says (0); one sent to a paused board takes
@@ -237,6 +241,82 @@ def _edges(a, b):
     return out
 
 
+FLOOD_EVERY_NS = 4_000
+EXACT_MAX = 1_000
+
+
+def _flood():
+    flood = _setting("flood")
+    return json.loads(flood) if flood else None
+
+
+def _beat_level(t, flood):
+    """The LED's level just after time t, with the flood."""
+    if flood and flood[0] <= t < flood[1]:
+        k = (t - flood[0]) // FLOOD_EVERY_NS
+        return _level(flood[0]) ^ (k % 2)
+    return _level(t)
+
+
+def _beat_edges(a, b, flood, limit=None):
+    """The LED's edges in (a, b], with the flood, as (t, level); None
+    once there are more than `limit`."""
+    if not flood:
+        return [(e["timeNs"], 1 if e["state"] == HIGH else 0) for e in _edges(a, b)]
+    f0, f1 = flood
+    out = [(e["timeNs"], 1 if e["state"] == HIGH else 0) for e in _edges(a, b) if not f0 <= e["timeNs"] <= f1]
+    k = max(1, (a - f0) // FLOOD_EVERY_NS)
+    while True:
+        t = f0 + k * FLOOD_EVERY_NS
+        if t >= f1 or t > b:
+            break
+        if t > a:
+            out.append((t, _beat_level(t, flood)))
+            if limit is not None and len(out) > limit:
+                return None
+        k += 1
+    if a < f1 <= b and _beat_level(f1 - 1, flood) != _level(f1):
+        out.append((f1, _level(f1)))
+    out.sort()
+    return out
+
+
+def _beat_count(a, b, flood):
+    """How many times the LED changes in (a, b]."""
+    if not flood:
+        return len(_edges(a, b))
+    f0, f1 = flood
+    count = sum(1 for e in _edges(a, b) if not f0 <= e["timeNs"] <= f1)
+    # The flood's changes are at f0 + k * 4 us, k from 1, before f1.
+    k_min = max(1, (a - f0) // FLOOD_EVERY_NS + 1)
+    k_max = min((b - f0) // FLOOD_EVERY_NS, (f1 - 1 - f0) // FLOOD_EVERY_NS)
+    count += max(0, k_max - k_min + 1)
+    if a < f1 <= b and _beat_level(f1 - 1, flood) != _level(f1):
+        count += 1
+    return count
+
+
+def _beat_trace(start, to, held, flood):
+    """The LED's trace over [start, to]: exact while it has few enough
+    edges, else a summary of power-of-two buckets."""
+    initial = HIGH if _beat_level(start, flood) else LOW
+    edges = _beat_edges(start, to, flood, EXACT_MAX)
+    if edges is not None:
+        return {"mode": "exact", "fromNs": start, "toNs": to, "exactFromNs": held, "availableFromNs": held,
+                "initialState": initial,
+                "edges": [{"timeNs": t, "state": HIGH if level else LOW} for t, level in edges]}
+    width = 1
+    while width * 1024 < to - start:
+        width *= 2
+    buckets = []
+    at = start - start % width
+    while at < to:
+        buckets.append({"fromNs": at, "toNs": at + width, "changes": _beat_count(at, at + width, flood)})
+        at += width
+    return {"mode": "aggregate", "fromNs": start, "toNs": to, "exactFromNs": to, "availableFromNs": held,
+            "initialState": initial, "edges": [], "buckets": buckets}
+
+
 class PartHandle:
     def __init__(self, run, part_id):
         self._run, self.id = run, part_id
@@ -372,9 +452,13 @@ class Run:
                     if start < at <= to and new != level:
                         edges.append({"timeNs": at, "state": new})
                         level = new
+            elif beat:
+                wires.append({"id": pin, "wireTrace": _beat_trace(start, to, held, _flood()),
+                              "analog": _analog([[0, 0.0]], start, to)})
+                continue
             else:
-                initial = HIGH if beat and _level(start) else LOW
-                edges = _edges(start, to) if beat else []
+                initial = LOW
+                edges = []
             wires.append({"id": pin, "wireTrace": {
                 "mode": "exact",
                 "fromNs": start,
