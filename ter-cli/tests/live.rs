@@ -2200,6 +2200,7 @@ fn live_serve_shows_a_run_on_sim86_as_it_happens_and_stops_it() {
     wires.push(serde_json::json!(["pull.1", "mcu.D3"]));
     wires.push(serde_json::json!(["pull.2", "mcu.3V3"]));
     std::fs::write(&board_json, board.to_string()).unwrap();
+    keep_files(&dir);
     let tools = tempfile::tempdir().unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_ter"))
         .args(["install", "sim86", "--json"])
@@ -2207,18 +2208,24 @@ fn live_serve_shows_a_run_on_sim86_as_it_happens_and_stops_it() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ter"))
-        .args(["serve", "--port", "0", "--dev"])
-        .env("TER_CONFIG_DIR", m.config.path())
-        .env("TER_TOKEN", &m.token)
-        .env("TER_KEYCHAIN", "off")
-        .env("TER_TOOLS_DIR", tools.path())
-        .live_site()
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut runs = OwnRuns {
+        python: tools.path().join("sim86/venv/bin/python"),
+        ids: Vec::new(),
+    };
+    let mut child = Serving(
+        Command::new(env!("CARGO_BIN_EXE_ter"))
+            .args(["serve", "--port", "0", "--dev"])
+            .env("TER_CONFIG_DIR", m.config.path())
+            .env("TER_TOKEN", &m.token)
+            .env("TER_KEYCHAIN", "off")
+            .env("TER_TOOLS_DIR", tools.path())
+            .live_site()
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut line = String::new();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
     stdout.read_line(&mut line).unwrap();
     let url = line
         .strip_prefix("ter serve on ")
@@ -2237,6 +2244,7 @@ fn live_serve_shows_a_run_on_sim86_as_it_happens_and_stops_it() {
     type Seen = Vec<(u64, String, Value)>;
     let (health, live, seen, extended, stopped): (Value, Value, Seen, Value, Value) = {
         let _turn = take_turn();
+        let runs = &mut runs;
         block_on(async {
             let page = reqwest::Client::new();
             let health = page
@@ -2261,6 +2269,8 @@ fn live_serve_shows_a_run_on_sim86_as_it_happens_and_stops_it() {
             assert_eq!(r.status(), 200);
             let live: Value = r.json().await.unwrap();
             let id = live["live"].as_str().unwrap_or_else(|| panic!("{live}"));
+            runs.ids
+                .push(live["sim86_run"].as_str().unwrap().to_string());
             let started_at = live["started_at"].as_u64().unwrap();
 
             let mut stream = page
@@ -2343,8 +2353,12 @@ fn live_serve_shows_a_run_on_sim86_as_it_happens_and_stops_it() {
             (health, live, seen, extended, stopped)
         })
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
+    let statuses = runs.none_left();
+    assert!(
+        statuses.iter().all(|(_, s)| !s.starts_with("live")),
+        "{statuses:?}"
+    );
 
     let key = std::env::var("SIM86_API_KEY").unwrap();
     let all = format!("{health}{live}{seen:?}");
@@ -2697,6 +2711,25 @@ impl Drop for OwnRuns {
             .arg(ids)
             .output();
     }
+}
+
+/// `ter serve`, killed when the test ends, a failed one too.
+struct Serving(std::process::Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Mark the exercise folder `dir` as fetched with `--dev`: a run keeps
+/// the board and pins the test laid in `sim86/` instead of refreshing
+/// them from the site.
+fn keep_files(dir: &std::path::Path) {
+    let toml = dir.join("ter.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("dev = true\n{text}")).unwrap();
 }
 
 /// A part's input set while the board runs changes what the program reads:
@@ -3394,6 +3427,7 @@ fn live_serve_pauses_presses_and_resets_a_run_on_sim86() {
     ] {
         std::fs::copy(pilot.join("boards").join(from), dir.join(to)).unwrap();
     }
+    keep_files(&dir);
     let tools = tempfile::tempdir().unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_ter"))
         .args(["install", "sim86", "--json"])
@@ -3405,18 +3439,20 @@ fn live_serve_pauses_presses_and_resets_a_run_on_sim86() {
         python: tools.path().join("sim86/venv/bin/python"),
         ids: Vec::new(),
     };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ter"))
-        .args(["serve", "--port", "0", "--dev"])
-        .env("TER_CONFIG_DIR", m.config.path())
-        .env("TER_TOKEN", &m.token)
-        .env("TER_KEYCHAIN", "off")
-        .env("TER_TOOLS_DIR", tools.path())
-        .live_site()
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = Serving(
+        Command::new(env!("CARGO_BIN_EXE_ter"))
+            .args(["serve", "--port", "0", "--dev"])
+            .env("TER_CONFIG_DIR", m.config.path())
+            .env("TER_TOKEN", &m.token)
+            .env("TER_KEYCHAIN", "off")
+            .env("TER_TOOLS_DIR", tools.path())
+            .live_site()
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut line = String::new();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
     stdout.read_line(&mut line).unwrap();
     let url = line
         .strip_prefix("ter serve on ")
@@ -3499,6 +3535,24 @@ fn live_serve_pauses_presses_and_resets_a_run_on_sim86() {
                     );
                 }
             };
+            // The stream's word on what the page asked for under `id`.
+            let done = |name: &'static str, id: Value| {
+                let seen = seen.clone();
+                async move {
+                    for _ in 0..100 {
+                        if let Some(found) = seen
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(n, d)| n == name && d["id"] == id)
+                        {
+                            return found.1.clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    panic!("no {name} {id} within 10 s: {:?}", seen.lock().unwrap());
+                }
+            };
             let post = |what: &'static str, body: Value| {
                 let request = page
                     .post(format!("{url}/live/{id}/{what}"))
@@ -3553,6 +3607,7 @@ fn live_serve_pauses_presses_and_resets_a_run_on_sim86() {
                 .await;
                 assert_eq!(status, 200, "{up}");
                 tokio::time::sleep(Duration::from_millis(600)).await;
+                let down = done("action", down["accepted"].clone()).await;
                 pressed.push(down["t_ms"].as_f64().unwrap());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3586,8 +3641,7 @@ fn live_serve_pauses_presses_and_resets_a_run_on_sim86() {
             })
         })
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let statuses = runs.none_left();
     let v = result;
     let key = std::env::var("SIM86_API_KEY").unwrap();
