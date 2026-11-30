@@ -755,6 +755,8 @@ class Told(threading.Thread):
         self.events = set()
         # Whether ter has paused the board.
         self.paused = False
+        self.worker = Worker(self)
+        self.worker.start()
 
     def attach(self, sim_run):
         """The run to stop, once it exists: at once if ter said so already."""
@@ -798,7 +800,9 @@ class Told(threading.Thread):
             self.end()
 
     def command(self, text):
-        """Do what ter asked to the run, and answer under the same id."""
+        """Hand what ter asked to the worker, which does it in the order
+        asked and answers under the same id; this thread reads on, so a
+        stop is never held up behind a press."""
         try:
             asked = json.loads(text)
         except ValueError:
@@ -811,53 +815,130 @@ class Told(threading.Thread):
             if asked.get("do") == "reset" and sim_run is not None and self.reset is None:
                 self.reset = asked.get("id")
                 return
+        if sim_run is None:
+            say({"ev": "refused", "message": "the run has not started", "id": asked.get("id")})
+            return
+        self.worker.put(sim_run, asked)
+
+
+# The longest wait between two presses the worker holds the board paused
+# across, running it on by that wait instead of resuming it: a tap the page
+# sends as a press and its let go keeps its length on the board.
+CHAIN_NS = 1_000_000_000
+
+
+class Worker(threading.Thread):
+    """Does what ter asks of a running board, in the order it asked, on the
+    run it was asked of (a reset does not move what was asked of the old
+    board onto the new one)."""
+
+    def __init__(self, told):
+        super().__init__(daemon=True)
+        self.told = told
+        self.cond = threading.Condition()
+        self.jobs = []
+        # The run this thread paused to send to, and the time it holds it at.
+        self.holding = None
+        self.held_ns = 0
+
+    def put(self, sim_run, asked):
+        with self.cond:
+            self.jobs.append((time.monotonic(), sim_run, asked))
+            self.cond.notify()
+
+    def peek(self):
+        with self.cond:
+            return self.jobs[0] if self.jobs else None
+
+    def run(self):
+        while True:
+            with self.cond:
+                while not self.jobs:
+                    self.cond.wait()
+                arrived, sim_run, asked = self.jobs.pop(0)
+            try:
+                answer = self.do(sim_run, asked)
+            except Exception as e:  # noqa: BLE001 - a refusal is an answer, never the end
+                answer = {"ev": "refused", "message": str(e) or type(e).__name__}
+            answer["id"] = asked.get("id")
+            say(answer)
+            self.then(sim_run, arrived)
+
+    def do(self, run, asked):
+        """One thing ter asks of a running board, done."""
+        told = self.told
+        what = asked.get("do")
+        if what == "pause":
+            if self.holding is run:
+                # Held for a press already: it stays where it is.
+                self.holding = None
+                told.paused = True
+                return {"ev": "paused", "t_ns": self.held_ns}
+            t_ns = run.pause().time_ns
+            told.paused = True
+            return {"ev": "paused", "t_ns": t_ns}
+        if what == "resume":
+            t_ns = run.resume().time_ns
+            told.paused = False
+            return {"ev": "resumed", "t_ns": t_ns}
+        if what == "input":
+            part, name, value = str(asked["part"]), str(asked["name"]), asked["value"]
+            return {"ev": "input", "t_ns": self.held(run, lambda: set_input(run, told.events, part, name, value))}
+        if what == "action":
+            part, action = str(asked["part"]), str(asked["action"])
+            return {"ev": "action", "t_ns": self.held(run, lambda: run.event(part, action))}
+        raise Failed("internal", f"the helper cannot {what!r}")
+
+    def held(self, run, send):
+        """Send an input or an event to the board while it is paused, and the
+        board time it takes hold at. sim86 runs a little ahead of the time it
+        says, so something sent to a running board takes hold some 200 ms
+        after any time read before it; sent to a paused board, it takes hold
+        at the time the board is paused at. A board that ter has paused stays
+        paused; one that runs is paused for it, and runs on once nothing more
+        is waiting (`then`)."""
+        if self.told.paused:
+            t_ns = run.status().time_ns
+            send()
+            return t_ns
+        if self.holding is not run:
+            self.holding = None
+            self.held_ns = run.pause().time_ns
+            self.holding = run
+        send()
+        return self.held_ns
+
+    def then(self, run, arrived):
+        """After a press sent to a board paused for it: a press asked for
+        soon after it is sent as many ms on, the board run on to there and
+        held; a pause keeps the board where it is; else it runs on."""
+        if self.holding is not run:
+            return
+        nxt = self.peek()
+        if nxt is not None and nxt[1] is run and not self.told.paused:
+            what = nxt[2].get("do")
+            if what == "pause":
+                return
+            wait_ns = int((nxt[0] - arrived) * 1e9)
+            if what in ("input", "action") and 0 <= wait_ns <= CHAIN_NS:
+                try:
+                    self.held_ns = run_to(run, self.held_ns + wait_ns)
+                    return
+                except Exception:  # noqa: BLE001 - it runs on instead
+                    pass
+        self.holding = None
         try:
-            if sim_run is None:
-                raise Failed("not_started", "the run has not started")
-            answer = do(sim_run, asked, self)
-        except Exception as e:  # noqa: BLE001 - a refusal is an answer, never the end
-            answer = {"ev": "refused", "message": str(e) or type(e).__name__}
-        answer["id"] = asked.get("id")
-        say(answer)
+            run.resume()
+        except Exception:  # noqa: BLE001 - an ended run is the main loop's
+            pass
 
 
-def do(run, asked, told):
-    """One thing ter asks of a running board, done."""
-    what = asked.get("do")
-    if what == "pause":
-        t_ns = run.pause().time_ns
-        told.paused = True
-        return {"ev": "paused", "t_ns": t_ns}
-    if what == "resume":
-        t_ns = run.resume().time_ns
-        told.paused = False
-        return {"ev": "resumed", "t_ns": t_ns}
-    if what == "input":
-        part, name, value = str(asked["part"]), str(asked["name"]), asked["value"]
-        return {"ev": "input", "t_ns": held(run, told, lambda: set_input(run, told.events, part, name, value))}
-    if what == "action":
-        part, action = str(asked["part"]), str(asked["action"])
-        return {"ev": "action", "t_ns": held(run, told, lambda: run.event(part, action))}
-    raise Failed("internal", f"the helper cannot {what!r}")
-
-
-def held(run, told, send):
-    """Send an input or an event to the board while it is paused, and the
-    board time it takes hold at. sim86 runs a little ahead of the time it
-    says, so something sent to a running board takes hold some 200 ms
-    after any time read before it; sent to a paused board, it takes hold
-    at the time the board is paused at. A board that ter has paused stays
-    paused; one that runs is paused for it and runs on after."""
-    if told.paused:
-        t_ns = run.status().time_ns
-        send()
-        return t_ns
-    t_ns = run.pause().time_ns
-    try:
-        send()
-    finally:
-        run.resume()
-    return t_ns
+def run_to(run, t_ns):
+    """Run the board on to `t_ns` and hold it there; the time it holds at.
+    sim86's own request, not `Run.until`: that also reads the run's
+    serial history back into its lines, which the live loop says by count."""
+    reply = run._request({"type": "until", "timeNs": int(t_ns)}, "until", timeout=60)
+    return int(reply.get("haltedAtNs") or t_ns)
 
 
 def analog_nets(board, client, pins):

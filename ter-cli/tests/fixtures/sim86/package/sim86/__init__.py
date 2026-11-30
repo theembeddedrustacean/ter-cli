@@ -25,6 +25,8 @@ change what it does:
                   sent to a running board takes hold, as sim86 runs ahead
                   of the time it says (0); one sent to a paused board takes
                   hold at the time it is paused at
+    slow-pause    how many seconds a pause takes to answer, as a busy
+                  board's does
 
 and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
@@ -394,6 +396,9 @@ class Run:
 
     def pause(self):
         self._alive()
+        slow = _setting("slow-pause")
+        if slow:
+            time.sleep(float(slow))
         now = self._now()
         with _lock:
             self._base_ns, self._paused = now, True
@@ -412,6 +417,15 @@ class Run:
         with _lock:
             self._base_ns, self._paused = at_ns, True
         return Halt(True, at_ns)
+
+    def _request(self, frame, ok, timeout=300):
+        self._alive()
+        if frame.get("type") != "until" or ok != "until":
+            raise ApiError(f"the stand-in cannot {frame.get('type')!r}")
+        at_ns = max(self._now(), int(frame["timeNs"]))
+        with _lock:
+            self._base_ns, self._paused = at_ns, True
+        return {"type": "until", "haltedAtNs": at_ns}
 
     def observe(self, *pins):
         self._alive()

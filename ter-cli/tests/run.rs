@@ -5315,17 +5315,21 @@ async fn the_page_sets_a_parts_input_and_sends_it_events_as_the_catalog_says() {
             json!({"part": "ldr1", "name": "lux", "value": 500}),
         )
         .await;
+    // The page is answered at once with the id it was sent under; the
+    // stream says when the board took it.
     assert_eq!(status, 200, "{set}");
-    let t_ms = set["t_ms"].as_f64().unwrap();
-    assert!(t_ms > 0.0, "{set}");
+    let accepted = set["accepted"].clone();
+    assert!(accepted.is_u64(), "{set}");
     assert_eq!(
         set,
-        json!({"ok": true, "part": "ldr1", "name": "lux", "value": 500, "t_ms": t_ms})
+        json!({"ok": true, "accepted": accepted, "part": "ldr1", "name": "lux", "value": 500})
     );
     let (event, _) = events.until("input").await;
+    let t_ms = event["t_ms"].as_f64().unwrap();
+    assert!(t_ms > 0.0, "{event}");
     assert_eq!(
         event,
-        json!({"part": "ldr1", "name": "lux", "value": 500, "t_ms": t_ms})
+        json!({"id": accepted, "part": "ldr1", "name": "lux", "value": 500, "t_ms": t_ms})
     );
 
     // Paused, the button is pressed at the very time the board holds.
@@ -5334,14 +5338,15 @@ async fn the_page_sets_a_parts_input_and_sends_it_events_as_the_catalog_says() {
         .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
         .await;
     assert_eq!(status, 200, "{pressed}");
+    let accepted = pressed["accepted"].clone();
     assert_eq!(
         pressed,
-        json!({"ok": true, "part": "btn1", "action": "pressed", "t_ms": paused["t_ms"]})
+        json!({"ok": true, "accepted": accepted, "part": "btn1", "action": "pressed"})
     );
     let (event, _) = events.until("action").await;
     assert_eq!(
         event,
-        json!({"part": "btn1", "action": "pressed", "t_ms": paused["t_ms"]})
+        json!({"id": accepted, "part": "btn1", "action": "pressed", "t_ms": paused["t_ms"]})
     );
     let sent = sim86_events(&m);
     assert_eq!(sent.len(), 3, "{sent:?}");
@@ -5436,18 +5441,20 @@ async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
     events.until("pin").await;
 
     let took = |at: &Value| (at["t_ms"].as_f64().unwrap() * 1e6).round() as i64;
-    let (status, set) = served
+    let (status, _) = served
         .live_post(
             &id,
             "input",
             json!({"part": "mcu", "name": "boot", "value": 1}),
         )
         .await;
-    assert_eq!(status, 200, "{set}");
-    let (status, pressed) = served
+    assert_eq!(status, 200);
+    let (set, _) = events.until("input").await;
+    let (status, _) = served
         .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
         .await;
-    assert_eq!(status, 200, "{pressed}");
+    assert_eq!(status, 200);
+    let (pressed, _) = events.until("action").await;
     let sent = sim86_events(&m);
     assert_eq!(sent[1]["action"], "input:boot=1");
     assert_eq!(sent[1]["t_ns"].as_i64().unwrap(), took(&set), "{sent:?}");
@@ -5464,13 +5471,15 @@ async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
     // Paused by the page, it stays paused: two presses a while apart are
     // at the one time it holds.
     let (_, paused) = served.live_post(&id, "pause", json!({})).await;
-    let (_, released) = served
+    served
         .live_post(&id, "action", json!({"part": "btn1", "action": "released"}))
         .await;
+    let (released, _) = events.until("action").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (_, again) = served
+    served
         .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
         .await;
+    let (again, _) = events.until("action").await;
     assert_eq!(
         (&released["t_ms"], &again["t_ms"]),
         (&paused["t_ms"], &paused["t_ms"])
@@ -5485,6 +5494,79 @@ async fn a_page_input_takes_hold_at_the_time_the_page_is_told() {
     );
     let (_, resumed) = served.live_post(&id, "resume", json!({})).await;
     assert_eq!(resumed["t_ms"], paused["t_ms"]);
+
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    assert!(sim86_says(&m, "stopped", "fake-run-1", 10).await);
+}
+
+/// A busy board is slow to pause, and the helper pauses it for each
+/// press: the page is answered at once all the same, and told the board
+/// time on the stream. A release asked for soon after the press is sent
+/// as much later on the board, which runs on to it, so a tap keeps its
+/// length however long sim86 takes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_press_is_answered_at_once_and_a_tap_keeps_its_length() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = controls_machine(SIM86_CONTROLS_BOARD);
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+    std::fs::write(m.sim86_bin().join("slow-pause"), "1").unwrap();
+
+    let asked = std::time::Instant::now();
+    let (status, pressed) = served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "pressed"}))
+        .await;
+    assert_eq!(status, 200, "{pressed}");
+    assert!(
+        asked.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        asked.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, released) = served
+        .live_post(&id, "action", json!({"part": "btn1", "action": "released"}))
+        .await;
+    assert_eq!(status, 200, "{released}");
+    assert!(
+        released["accepted"].as_u64() > pressed["accepted"].as_u64(),
+        "{released}"
+    );
+
+    let (down, _) = events.until("action").await;
+    let (up, _) = events.until("action").await;
+    assert_eq!(
+        (&down["id"], &down["action"]),
+        (&pressed["accepted"], &json!("pressed"))
+    );
+    assert_eq!(
+        (&up["id"], &up["action"]),
+        (&released["accepted"], &json!("released"))
+    );
+    let held = up["t_ms"].as_f64().unwrap() - down["t_ms"].as_f64().unwrap();
+    assert!(
+        (100.0..400.0).contains(&held),
+        "held {held} ms: {down} {up}"
+    );
+    let took = |at: &Value| (at["t_ms"].as_f64().unwrap() * 1e6).round() as i64;
+    let sent = sim86_events(&m);
+    assert_eq!(
+        sent[1..]
+            .iter()
+            .map(|e| e["t_ns"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [took(&down), took(&up)],
+        "{sent:?}"
+    );
+    // The board runs on after the tap.
+    let after = up["t_ms"].as_f64().unwrap();
+    while events.until("time").await.0["t_ms"].as_f64().unwrap() <= after {}
 
     served.live_post(&id, "stop", json!({})).await;
     events.until("ended").await;
@@ -5575,15 +5657,16 @@ async fn the_page_sets_an_hcsr04s_distance_through_its_event() {
             )
             .await;
         assert_eq!(status, 200, "{set}");
-        let t_ms = set["t_ms"].as_f64().unwrap();
+        let accepted = set["accepted"].clone();
         assert_eq!(
             set,
-            json!({"ok": true, "part": "us1", "name": "distance_cm", "value": value, "t_ms": t_ms})
+            json!({"ok": true, "accepted": accepted, "part": "us1", "name": "distance_cm", "value": value})
         );
         let (event, _) = events.until("input").await;
+        let t_ms = event["t_ms"].as_f64().unwrap();
         assert_eq!(
             event,
-            json!({"part": "us1", "name": "distance_cm", "value": value, "t_ms": t_ms})
+            json!({"id": accepted, "part": "us1", "name": "distance_cm", "value": value, "t_ms": t_ms})
         );
         let last = sim86_events(&m).pop().unwrap();
         assert_eq!(

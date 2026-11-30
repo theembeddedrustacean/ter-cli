@@ -27,9 +27,14 @@
 //! input too, `nullable` when the part can be sent null (no target). The
 //! page sets an input or
 //! sends an event while the board runs or is paused; ter checks it against
-//! the controls first, and says on the stream what was done, with the
-//! board's time it takes hold at: the helper sends it to the board paused
-//! there, as sim86 runs a little ahead of the time it says.
+//! the controls first and answers at once, `accepted` with the id it is
+//! sent under, without waiting for the board. The stream then says what
+//! was done, an `input` or an `action` with that `id` and the board's time
+//! it takes hold at (`t_ms`), or `refused` with the `id`, a `code` and a
+//! `message` when it could not be done: the helper sends it to the board
+//! paused there, as sim86 runs a little ahead of the time it says, and a
+//! press asked for soon after another is sent as much later on the board,
+//! so a tap keeps its length.
 //!
 //! check.yaml's own presses, releases and sets are sim86's to do, planned
 //! before the board starts; the page is told of each as of its own, an
@@ -241,7 +246,8 @@ impl BoardTime {
 }
 
 /// What the page asked of the board, and where its answer goes.
-type Asked = (LiveControl, oneshot::Sender<Result<Value, CliError>>);
+type Reply = oneshot::Sender<Result<Value, CliError>>;
+type Asked = (LiveControl, Reply);
 
 /// A run that is going on, or has been.
 pub struct Live {
@@ -668,8 +674,10 @@ struct Drive {
     stop_rx: mpsc::UnboundedReceiver<&'static str>,
     control_rx: mpsc::UnboundedReceiver<Asked>,
     /// What the helper was asked and has not answered yet, by the id it
-    /// was asked under.
-    asked: BTreeMap<u64, Asked>,
+    /// was asked under, and who waits for the answer: nobody for an input
+    /// or an event, which the page is answered at once and told of on the
+    /// stream once it is done.
+    asked: BTreeMap<u64, (LiveControl, Option<Reply>)>,
     /// check.yaml, and as read.
     text: String,
     file: ter_check::CheckFile,
@@ -836,6 +844,19 @@ impl Drive {
                             line["id"] = json!(next_id);
                             let line = format!("{line}\n");
                             if stdin.write_all(line.as_bytes()).await.is_ok() && stdin.flush().await.is_ok() {
+                                let reply = match &control {
+                                    LiveControl::Input { part, name, value } => {
+                                        let _ = reply.send(Ok(json!({"ok": true, "accepted": next_id,
+                                            "part": part, "name": name, "value": value})));
+                                        None
+                                    }
+                                    LiveControl::Action { part, action } => {
+                                        let _ = reply.send(Ok(json!({"ok": true, "accepted": next_id,
+                                            "part": part, "action": action})));
+                                        None
+                                    }
+                                    _ => Some(reply),
+                                };
                                 self.asked.insert(next_id, (control, reply));
                             } else {
                                 let _ = reply.send(Err(CliError::new("ended", "This live run is over.")));
@@ -933,8 +954,9 @@ impl Drive {
     }
 
     /// What the helper answered to what it was asked under `id`: the board
-    /// paused, resumed or reset, said on the stream, and the answer to the
-    /// page. True when the board is a new one from its time 0.
+    /// paused, resumed or reset, an input set or an event sent, said on the
+    /// stream, and the answer to the page if it waits for one. True when
+    /// the board is a new one from its time 0.
     fn answered(&mut self, id: u64, answer: Result<Value, String>, pause_cap: Duration) -> bool {
         let Some((control, reply)) = self.asked.remove(&id) else {
             return false;
@@ -989,15 +1011,14 @@ impl Drive {
                     }
                     LiveControl::Input { part, name, value } => {
                         set_control(&mut state.controls, &part, &name, &value);
-                        let data =
-                            json!({"part": part, "name": name, "value": value, "t_ms": t_ms});
+                        let data = json!({"id": id, "part": part, "name": name, "value": value, "t_ms": t_ms});
                         self.live.send("input", data.clone());
                         let mut answer = data;
                         answer["ok"] = json!(true);
                         Ok(answer)
                     }
                     LiveControl::Action { part, action } => {
-                        let data = json!({"part": part, "action": action, "t_ms": t_ms});
+                        let data = json!({"id": id, "part": part, "action": action, "t_ms": t_ms});
                         self.live.send("action", data.clone());
                         let mut answer = data;
                         answer["ok"] = json!(true);
@@ -1010,7 +1031,19 @@ impl Drive {
                 format!("sim86 did not do it: {message}."),
             )),
         };
-        let _ = reply.send(answer);
+        match reply {
+            Some(reply) => {
+                let _ = reply.send(answer);
+            }
+            None => {
+                if let Err(e) = answer {
+                    self.live.send(
+                        "refused",
+                        json!({"id": id, "code": e.code, "message": e.message}),
+                    );
+                }
+            }
+        }
         reset
     }
 

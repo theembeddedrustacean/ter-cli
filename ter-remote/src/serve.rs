@@ -109,8 +109,8 @@ pub const LIVE_CAP_S: u64 = 600;
 
 /// One event of a live run, as `/live/<id>/events` sends it: `name` is
 /// the SSE event's name (`controls`, `pin`, `serial`, `time`, `checks`,
-/// `limit`, `paused`, `resumed`, `reset`, `input`, `action`, `ended`) and
-/// `data` its one JSON object.
+/// `limit`, `paused`, `resumed`, `reset`, `input`, `action`,
+/// `refused`, `ended`) and `data` its one JSON object.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveEvent {
     pub name: &'static str,
