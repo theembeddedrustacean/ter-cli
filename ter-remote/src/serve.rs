@@ -109,6 +109,29 @@ pub struct RunRequest {
     /// Set when the page wants to watch the run as it happens: how many
     /// seconds it may last before it is extended.
     pub live: Option<u64>,
+    /// What a live run is for (`live.action`, or `action`): `None` for a
+    /// page that does not say, which gets the run as before actions were.
+    pub action: Option<RunAction>,
+}
+
+/// What a live run is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAction {
+    /// The learner drives the board: no scripted inputs, nothing posted.
+    Play,
+    /// The check drives the board, judges the window, posts and stops.
+    Check,
+}
+
+impl RunAction {
+    pub const ALL: [&'static str; 2] = ["play", "check"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Check => "check",
+        }
+    }
 }
 
 /// How long a live run lasts when the page does not say.
@@ -285,9 +308,8 @@ impl ServeError {
             "not_found" | "unknown_bench" => StatusCode::NOT_FOUND,
             "unsupported_media_type" => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
-            "busy" | "bench_busy" | "limit_cap" | "ended" | "replaced" | "restarting" => {
-                StatusCode::CONFLICT
-            }
+            "busy" | "bench_busy" | "limit_cap" | "ended" | "replaced" | "restarting"
+            | "checking" => StatusCode::CONFLICT,
             "outdated" => StatusCode::UPGRADE_REQUIRED,
             "venue_unavailable" | "bench_offline" | "no_capacity" => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -498,6 +520,26 @@ impl RunRequest {
                 ));
             }
         };
+        let action = match obj
+            .get("live")
+            .and_then(|l| l.get("action"))
+            .filter(|a| !a.is_null())
+            .or_else(|| obj.get("action").filter(|a| !a.is_null()))
+        {
+            None => None,
+            Some(Value::String(a)) if a == "play" => Some(RunAction::Play),
+            Some(Value::String(a)) if a == "check" => Some(RunAction::Check),
+            Some(other) => {
+                return Err(ServeError::bad_request(format!(
+                    "action must be \"play\" or \"check\", not {other}."
+                )));
+            }
+        };
+        if action.is_some() && live.is_none() {
+            return Err(ServeError::bad_request(
+                "An action goes with a live run: \"live\": {\"action\": ...}.",
+            ));
+        }
         if live.is_some() && (mode.as_deref() == Some("hardware") || bench.is_some()) {
             return Err(ServeError::bad_request(
                 "A live run is a simulation on sim86 for now; hardware runs answer as before.",
@@ -511,6 +553,7 @@ impl RunRequest {
             bench,
             user,
             live,
+            action,
         })
     }
 }
@@ -1545,6 +1588,30 @@ mod tests {
             "true",
         ] {
             assert_eq!(parse(bad).unwrap_err().code, "bad_request", "{bad}");
+        }
+        let action = |body: &str| RunRequest::parse(body.as_bytes()).map(|r| r.action);
+        let base = r#""exercise_id": "e", "venue": "sim86""#;
+        assert_eq!(
+            action(&format!(r#"{{{base}, "live": {{}}}}"#)).unwrap(),
+            None
+        );
+        assert_eq!(
+            action(&format!(r#"{{{base}, "live": {{"action": "play"}}}}"#)).unwrap(),
+            Some(RunAction::Play)
+        );
+        assert_eq!(
+            action(&format!(
+                r#"{{{base}, "action": "check", "live": {{"limit_s": 30}}}}"#
+            ))
+            .unwrap(),
+            Some(RunAction::Check)
+        );
+        for bad in [
+            format!(r#"{{{base}, "live": {{"action": "watch"}}}}"#),
+            format!(r#"{{{base}, "live": {{"action": 1}}}}"#),
+            format!(r#"{{{base}, "action": "play"}}"#),
+        ] {
+            assert_eq!(action(&bad).unwrap_err().code, "bad_request", "{bad}");
         }
         // Hardware answers as before; it has no live run yet.
         let hw = RunRequest::parse(br#"{"exercise_id": "e", "mode": "hardware", "live": {}}"#);

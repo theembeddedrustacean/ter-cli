@@ -45,7 +45,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 18;
+pub const HELPER_VERSION: u64 = 20;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -202,6 +202,9 @@ pub struct Plan {
     /// One per distinct watched pin, in check order.
     pub watch: Vec<Watch>,
     pub buttons: BTreeMap<String, Button>,
+    /// The display parts the checks look at, board part ids: their
+    /// pictures are recorded beside the nets.
+    pub displays: Vec<String>,
 }
 
 /// One end of a wire, as `(part, pin)`.
@@ -211,7 +214,7 @@ fn wire_end(v: &Value) -> Option<(String, String)> {
 }
 
 /// A board file's wires, in any of the forms sim86 reads.
-fn wires(board: &Value) -> Result<Vec<[(String, String); 2]>, WiringError> {
+pub fn wires(board: &Value) -> Result<Vec<[(String, String); 2]>, WiringError> {
     let list = board
         .get("wires")
         .or_else(|| board.get("connections"))
@@ -357,6 +360,7 @@ pub fn plan(
         mcu: mcu.to_string(),
         watch: watched,
         buttons,
+        displays: Vec::new(),
     })
 }
 
@@ -414,16 +418,16 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
 }
 
 /// The button or input a stimulus of the scenario drives, and the value
-/// it sets: 1 for a press, 0 for a release. `None` for what the scenario
+/// it sets: 1 for a press, 0 for a release, `None` for nothing to sense. `None` for what the scenario
 /// does not do: a set at 0 ms is a start value (see [`start_sets`]), and
 /// sim86 runs have no power stimulus and one reset, at 0.
 fn scenario_step<'a>(
     stimulus: &Stimulus,
     buttons: &'a BTreeMap<String, Button>,
-) -> Option<(&'a Button, f64)> {
+) -> Option<(&'a Button, Option<f64>)> {
     let (name, value) = match &stimulus.kind {
-        StimulusKind::Press { name } => (name, 1.0),
-        StimulusKind::Release { name } => (name, 0.0),
+        StimulusKind::Press { name } => (name, Some(1.0)),
+        StimulusKind::Release { name } => (name, Some(0.0)),
         StimulusKind::Set { name, value } if stimulus.at_ms > 0 => (name, *value),
         StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => return None,
     };
@@ -440,7 +444,7 @@ pub fn scenario(stimuli: &[Stimulus], buttons: &BTreeMap<String, Button>) -> Opt
             let env = match scenario_step(s, buttons)? {
                 (Button::Part { part }, value) => json!({
                     "part": part,
-                    "action": if value > 0.0 { "pressed" } else { "released" },
+                    "action": if value.is_some_and(|v| v > 0.0) { "pressed" } else { "released" },
                 }),
                 (Button::Input { part, input }, value) => json!({
                     "part": part,
@@ -477,7 +481,7 @@ pub fn setup_controls(
             let (event, data) = match scenario_step(s, buttons)? {
                 (Button::Part { part }, value) => (
                     "action",
-                    json!({"part": part, "action": if value > 0.0 { "pressed" } else { "released" }}),
+                    json!({"part": part, "action": if value.is_some_and(|v| v > 0.0) { "pressed" } else { "released" }}),
                 ),
                 (Button::Input { part, input }, value) => {
                     ("input", json!({"part": part, "name": input, "value": value}))
@@ -649,6 +653,47 @@ impl Failure {
     }
 }
 
+/// The part types whose sim86 state carries a picture. Their picture is
+/// read even when wired to a line shown: those lines carry a bus.
+pub const DISPLAYS: [&str; 1] = ["MAX7219"];
+
+/// The picture a display part shows, from its sim86 state, one string of
+/// `0` and `1` per row, the top row first and the left pixel first: a
+/// MAX7219's chips side by side, chip 0 on the left, digit register 0 the
+/// top row, bit 7 the left pixel. A chip shut down is dark, one in test
+/// mode lit, and the rows past its scan limit dark.
+pub fn display_rows(state: &Value) -> Option<Vec<String>> {
+    let chips = state.get("chips")?.as_array()?;
+    if chips.is_empty() {
+        return None;
+    }
+    let mut rows = vec![String::new(); 8];
+    for chip in chips {
+        let digits = chip.get("digits").and_then(Value::as_array);
+        let shutdown = chip
+            .get("shutdown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let test = chip.get("test").and_then(Value::as_bool).unwrap_or(false);
+        let scan = chip.get("scan_limit").and_then(Value::as_u64).unwrap_or(7);
+        for (y, row) in rows.iter_mut().enumerate() {
+            let byte = if test {
+                0xff
+            } else if shutdown || y as u64 > scan {
+                0
+            } else {
+                digits
+                    .and_then(|d| d.get(y))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    & 0xff
+            };
+            row.push_str(&format!("{byte:08b}"));
+        }
+    }
+    Some(rows)
+}
+
 /// One watched net, as the helper read it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Net {
@@ -720,6 +765,10 @@ pub struct Answer {
     pub serial: Vec<(f64, String, String)>,
     #[serde(default)]
     pub applied: Vec<Applied>,
+    /// What each of the request's `display_parts` showed: `[simulated
+    /// ms, sim86 state]`, each time it changed.
+    #[serde(default)]
+    pub displays: BTreeMap<String, Vec<(f64, Value)>>,
     #[serde(default)]
     pub balance: Option<Balance>,
     /// Whether the package finds a key, from the helper's `version`.
@@ -862,6 +911,26 @@ pub fn events(
                 span_us: SERIAL_SPAN_US,
             },
         });
+    }
+    for part in &plan.displays {
+        let mut last: Option<Vec<String>> = None;
+        for (t_ms, state) in answer.displays.get(part).into_iter().flatten() {
+            let t_us = (t_ms.max(0.0) * 1_000.0).round() as u64;
+            let Some(rows) = display_rows(state) else {
+                continue;
+            };
+            if t_us > end_ns / 1_000 || last.as_ref() == Some(&rows) {
+                continue;
+            }
+            last = Some(rows.clone());
+            out.push(Event {
+                t_us,
+                kind: EventKind::Display {
+                    part: part.clone(),
+                    rows,
+                },
+            });
+        }
     }
     out.sort_by_key(|e| e.t_us);
     Ok(out)
@@ -1310,7 +1379,13 @@ pub struct Sim86 {
 }
 
 impl Sim86 {
-    pub const PROVIDES: [Kind; 4] = [Kind::Serial, Kind::Pins, Kind::Reset, Kind::Stimulus];
+    pub const PROVIDES: [Kind; 5] = [
+        Kind::Serial,
+        Kind::Pins,
+        Kind::Reset,
+        Kind::Stimulus,
+        Kind::Display,
+    ];
 
     /// How long sim86 may spend on `timeout_ms` of simulated time, on its
     /// own clock: the board runs at about real time, slower when a net is
@@ -1334,6 +1409,7 @@ impl Sim86 {
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
+            "display_parts": self.plan.displays,
             "timeout_ms": self.timeout_ms,
             "realtime_ms": Self::realtime_ms(self.timeout_ms),
         })
@@ -1739,7 +1815,7 @@ mod tests {
             at_ms,
             kind: StimulusKind::Set {
                 name: "pot".into(),
-                value,
+                value: Some(value),
             },
         }
     }
@@ -1789,6 +1865,84 @@ mod tests {
             WiringError::NotAnInput("pot".into())
                 .to_string()
                 .contains("pot")
+        );
+    }
+
+    #[test]
+    fn a_null_set_goes_to_sim86_as_null() {
+        let p = plan(VOLTMETER, DIAL_PINS, &[], &[], &names(&["pot"])).unwrap();
+        let none = |at_ms| Stimulus {
+            at_ms,
+            kind: StimulusKind::Set {
+                name: "pot".into(),
+                value: None,
+            },
+        };
+        let stimuli = [none(0), set(1000, 0.5), none(2000)];
+        assert_eq!(
+            scenario(&stimuli, &p.buttons).unwrap(),
+            json!({"name": "ter-setup", "events": [
+                {"at": "1000ms", "env": {"part": "rv1", "input": "position", "value": 0.5}},
+                {"at": "2000ms", "env": {"part": "rv1", "input": "position", "value": null}},
+            ]})
+        );
+        assert_eq!(
+            start_sets(&stimuli, &p.buttons)[0],
+            json!({"pin": "pot", "part": "rv1", "input": "position", "value": null, "at_ms": 0})
+        );
+    }
+
+    #[test]
+    fn a_displays_pictures_are_events_once_each_change() {
+        let text = r#"{"helper": 20, "ok": true, "started_ns": 0, "paused_at_start": true, "end_ns": 1000000000,
+          "pins": {}, "serial": [], "applied": [],
+          "displays": {"u1": [
+            [2.5, {"chips": [{"digits": [170, 85, 170, 85, 170, 85, 170, 85], "scan_limit": 7}]}],
+            [3.0, {"chips": [{"digits": [170, 85, 170, 85, 170, 85, 170, 85], "scan_limit": 7, "intensity": 3}]}],
+            [503.25, {"chips": [{"digits": [85, 170, 85, 170, 85, 170, 85, 170], "scan_limit": 7}]}],
+            [1200, {"chips": [{"digits": [0, 0, 0, 0, 0, 0, 0, 0]}]}]
+          ]}}"#;
+        let answer = parse(&text.replace('\n', " ")).unwrap();
+        let mut p = nucleo_plan();
+        p.watch.clear();
+        p.displays = vec!["u1".into()];
+        let got = events(&answer, &p, &[], 1000).unwrap();
+        let rows = |e: &Event| match &e.kind {
+            EventKind::Display { part, rows } => (e.t_us, part.clone(), rows[0].clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got[0], Event::reset(0));
+        assert_eq!(
+            got[1..].iter().map(rows).collect::<Vec<_>>(),
+            vec![
+                (2_500, "u1".to_string(), "10101010".to_string()),
+                (503_250, "u1".to_string(), "01010101".to_string()),
+            ]
+        );
+        // The request names the parts, so the helper keeps their pictures.
+        let mut sim = Sim86 {
+            helper: Helper {
+                python: "python".into(),
+                script: "ter_sim86.py".into(),
+                key: None,
+            },
+            board: PathBuf::from("b.json"),
+            run_dir: PathBuf::from("."),
+            plan: p,
+            image: Image::Elf,
+            timeout_ms: 1000,
+            capture: Capture::default(),
+            program: None,
+            decide: None,
+        };
+        assert_eq!(
+            sim.request(&[], Path::new("x.elf"))["display_parts"],
+            json!(["u1"])
+        );
+        sim.plan.displays.clear();
+        assert_eq!(
+            sim.request(&[], Path::new("x.elf"))["display_parts"],
+            json!([])
         );
     }
 
@@ -2024,6 +2178,7 @@ mod tests {
                 "scenario": {"name": "ter-setup", "events": [
                     {"at": "1000ms", "env": {"part": "mcu", "input": "button", "value": 1.0}}]},
                 "set": [],
+                "display_parts": [],
                 "timeout_ms": 3000,
                 "realtime_ms": 150_000,
             })

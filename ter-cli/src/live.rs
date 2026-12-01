@@ -79,7 +79,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use ter_remote::serve::{LIVE_CAP_S, LiveCommand, LiveControl, LiveEvent, LiveEvents, ModelEvents};
+use ter_remote::serve::{
+    LIVE_CAP_S, LiveCommand, LiveControl, LiveEvent, LiveEvents, ModelEvents, RunAction,
+};
 use ter_telemetry::event::Stimulus;
 use ter_telemetry::sim86::{
     self, Answer, ERROR_LOG, FIRMWARE, Failure, FailureKind, LiveLine, OUTPUT_LOG, PINS_FILE, Plan,
@@ -171,11 +173,15 @@ struct State {
     restarting: Option<Instant>,
     /// When the run ended.
     ended_at: Option<Instant>,
+    /// Since when the limit counts, in Unix ms: the start, or the last
+    /// reset of a run with an action, which gets a fresh limit.
+    limit_from: u64,
 }
 
 impl State {
-    fn new(run: String, ends_at: u64, controls: Vec<Value>) -> Self {
+    fn new(run: String, ends_at: u64, controls: Vec<Value>, limit_from: u64) -> Self {
         Self {
+            limit_from,
             run,
             controls,
             ends_at,
@@ -303,7 +309,13 @@ pub struct Live {
     exercise: OnceLock<String>,
     /// How many commands ter made an id for.
     commands: AtomicU64,
+    /// What the run is for; `None` for a page that did not say.
+    pub action: Option<RunAction>,
 }
+
+/// Why a learner's input is refused while the check drives the board.
+const CHECKING: &str =
+    "The check is driving the board. Inputs are back after it, or start a play run.";
 
 impl Live {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -347,7 +359,8 @@ impl Live {
     /// What `/run` answers with.
     pub fn answer(&self) -> Value {
         json!({"live": self.id, "sim86_run": self.sim86_run(),
-               "started_at": self.started_at, "ends_at": self.ends_at()})
+               "started_at": self.started_at, "ends_at": self.ends_at(),
+               "action": self.action.map(RunAction::as_str)})
     }
 
     fn send(&self, name: &'static str, data: Value) {
@@ -412,7 +425,7 @@ impl Live {
         // The cap is on the time the board runs: the pauses already moved
         // the end on.
         let running = ends_at
-            .saturating_sub(self.started_at)
+            .saturating_sub(state.limit_from)
             .saturating_sub(state.paused_ms);
         if running > LIVE_CAP_S * 1_000 {
             return Err(CliError::new(
@@ -455,6 +468,14 @@ impl Live {
                 "restarting",
                 "The board is restarting; send it again once it has.",
             ));
+        }
+        if self.action == Some(RunAction::Check)
+            && matches!(
+                control,
+                LiveControl::Input { .. } | LiveControl::Action { .. }
+            )
+        {
+            return Err(CliError::new("checking", CHECKING));
         }
         let control = named(&self.state().controls, control);
         if let Some(why) = refused(&self.state().controls, &control) {
@@ -620,6 +641,11 @@ impl Live {
                         .map_err(|why| CliError::new("bad_request", why))?;
                     (input.id.clone(), control, value)
                 };
+                if self.action == Some(RunAction::Check) {
+                    self.model()
+                        .refused(Some(&input), Some(&id), "checking", CHECKING);
+                    return Err(CliError::new("checking", CHECKING));
+                }
                 let control = {
                     let state = self.state();
                     let control = named(&state.controls, control);
@@ -708,7 +734,18 @@ async fn posted(built: Built, outcome: crate::record::Outcome) -> Result<Started
 }
 
 /// Start `built` as a live run that ter stops after `limit_s` seconds.
-pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> {
+///
+/// `action` is what the run is for. `Play`: the learner alone drives the
+/// board, nothing is posted, a reset gets a fresh limit. `Check`: the
+/// check drives it, learner inputs are refused, the run lasts at least
+/// the check's window and stops once the verdicts are posted; a reset
+/// starts the check again with a fresh limit. `None`: as before actions
+/// were, scripted and posted, to the limit, a reset keeping the limit.
+pub async fn start(
+    mut built: Built,
+    limit_s: u64,
+    action: Option<RunAction>,
+) -> Result<Started, CliError> {
     let Some(LiveParts {
         file,
         text,
@@ -722,7 +759,9 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         return posted(built, outcome).await;
     };
     let (text, elf, recording) = (text.to_string(), elf.to_path_buf(), recording.to_path_buf());
-    let stimuli = file.stimuli();
+    let play = action == Some(RunAction::Play);
+    // A play run is the learner's own: no input of the check's reaches it.
+    let stimuli = if play { Vec::new() } else { file.stimuli() };
     let file = file.clone();
     let chip = ter.pins.clone();
     // The board's other wired pins, shown beside the checks' so the page's
@@ -751,6 +790,22 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     let mut asked = venue.live_request(&stimuli, &program, LAST_RESORT_MS, &shown);
     if let Some(fields) = asked.as_object_mut() {
         fields.insert("data_parts".into(), json!(data_parts));
+        if play {
+            // Nothing is judged: the checked nets are only shown.
+            let watched = fields.insert("watch".into(), json!([]));
+            let mut show: Vec<Value> = fields["show"].as_array().cloned().unwrap_or_default();
+            for net in watched
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if !show.contains(net) {
+                    show.push(net.clone());
+                }
+            }
+            fields.insert("show".into(), json!(show));
+        }
     }
     let asked = serde_json::to_string_pretty(&asked).expect("the request serialises");
     let io = |what: &str, e: std::io::Error| {
@@ -880,7 +935,8 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
     });
 
     let started_at = unix_ms();
-    let ends_at = started_at + limit_s.min(LIVE_CAP_S) * 1_000;
+    let limit_s = limit_of(limit_s, action, file.timeout_ms);
+    let ends_at = started_at + limit_s * 1_000;
     let (events, _) = broadcast::channel(4096);
     let (stop, stop_rx) = mpsc::unbounded_channel();
     let (control, control_rx) = mpsc::unbounded_channel();
@@ -889,7 +945,7 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         id: new_id(),
         started_at,
         helper: venue.helper.clone(),
-        state: Mutex::new(State::new(sim86_run, ends_at, controls.clone())),
+        state: Mutex::new(State::new(sim86_run, ends_at, controls.clone(), started_at)),
         events,
         stop,
         control,
@@ -898,7 +954,9 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
         began: Instant::now(),
         exercise: OnceLock::new(),
         commands: AtomicU64::new(0),
+        action,
     });
+    live.model().set_action(action.map(RunAction::as_str));
     let first = live.listen().expect("a run that has just started");
     tick_model(Arc::downgrade(&live));
     tokio::spawn(
@@ -925,12 +983,28 @@ pub async fn start(mut built: Built, limit_s: u64) -> Result<Started, CliError> 
             tape: tape(&said),
             said,
             board: BoardTime::default(),
+            limit_s,
+            pictures: BTreeMap::new(),
         }
         .planned()
         .run(over_tx),
     );
     Ok(Started::Live(live, first))
 }
+
+/// How long a run lasts before it is extended, in s: a check run at least
+/// its window and half a minute more, so the limit never cuts the check
+/// short.
+fn limit_of(limit_s: u64, action: Option<RunAction>, timeout_ms: u64) -> u64 {
+    let limit_s = match action {
+        Some(RunAction::Check) => limit_s.max(timeout_ms.div_ceil(1_000) + CHECK_MARGIN_S),
+        _ => limit_s,
+    };
+    limit_s.min(LIVE_CAP_S)
+}
+
+/// What a check run's limit has beyond its window.
+const CHECK_MARGIN_S: u64 = 30;
 
 /// The file `TER_LIVE_TAPE` names, with what the helper said before the
 /// run started, as come at time 0.
@@ -1056,6 +1130,11 @@ struct Drive {
     /// Where each line the helper prints is kept with when it came, when
     /// `TER_LIVE_TAPE` names a file: what the model's replay tests read.
     tape: Option<std::fs::File>,
+    /// The run's limit, in s, which a reset of a run with an action
+    /// starts afresh.
+    limit_s: u64,
+    /// The picture each display part was last said to show.
+    pictures: BTreeMap<String, Value>,
 }
 
 /// Ends the run for whoever follows it, whatever happens to the task
@@ -1093,7 +1172,10 @@ impl Drive {
     /// Put check.yaml's own presses, releases and sets in the model, at
     /// the board times sim86 does them: as the board starts, and again
     /// when it starts again.
-    fn planned(self) -> Self {
+    fn planned(mut self) -> Self {
+        if self.live.action == Some(RunAction::Play) {
+            drop(self.built.take());
+        }
         self.planned_again();
         self
     }
@@ -1178,6 +1260,12 @@ impl Drive {
                             self.live.model().heard_time(now, t_ns as f64 / 1e6);
                         }
                         Some(LiveLine::Data { part, t_ms, state }) => {
+                            if let Some(frame) = model::display_frame(&part, t_ms, &state)
+                                && self.pictures.get(&part) != Some(&frame["rows"])
+                            {
+                                self.pictures.insert(part.clone(), frame["rows"].clone());
+                                self.live.send("display", frame);
+                            }
                             let now = self.live.now();
                             self.live.model().heard_part(now, &part, t_ms, state);
                         }
@@ -1185,6 +1273,8 @@ impl Drive {
                             self.said.push_str(&line);
                             self.said.push('\n');
                             match other {
+                                Some(LiveLine::Recording(_)) if self.live.action == Some(RunAction::Play) => {}
+                                Some(LiveLine::Part(_)) if self.live.action == Some(RunAction::Play) => {}
                                 Some(LiveLine::Recording(answer)) => {
                                     if let Some(p) = self.post(&answer, began.elapsed(), post_patience) {
                                         posting = Some(p);
@@ -1214,6 +1304,7 @@ impl Drive {
                                         program = ProgramLines::new(&self.venue.plan);
                                         self.board = BoardTime::default();
                                         self.setup_told = 0;
+                                        self.pictures.clear();
                                         began = Instant::now();
                                         sim_reason = None;
                                         // The old run's post goes on, unsent.
@@ -1231,7 +1322,8 @@ impl Drive {
                     let checks = checks.unwrap_or_else(|e| unposted(&e.to_string()));
                     self.live.model().scored(&checks, self.file.timeout_ms as f64);
                     self.live.send("checks", checks);
-                    None
+                    // A check run is over once it is judged.
+                    (self.live.action == Some(RunAction::Check)).then_some("checked")
                 }
                 Some(reason) = self.stop_rx.recv() => Some(reason),
                 Some((control, reply, cmd)) = self.control_rx.recv() => {
@@ -1362,6 +1454,7 @@ impl Drive {
             self.setup_told += 1;
             let mut data = step.data.clone();
             data["t_ms"] = json!(at_ms);
+            data["by"] = json!("check");
             if step.event == "input" {
                 let text = |k: &str| data[k].as_str().unwrap_or_default().to_string();
                 let (part, name) = (text("part"), text("name"));
@@ -1396,6 +1489,14 @@ impl Drive {
             if let Some(since) = state.restarting.take() {
                 let took = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
                 state.ends_at = state.ends_at.saturating_add(took);
+            }
+            if self.live.action.is_some() && answer.is_ok() {
+                // A fresh limit from the new board's start, pauses and
+                // extensions of the old one forgotten.
+                let now = unix_ms();
+                state.limit_from = now;
+                state.paused_ms = 0;
+                state.ends_at = now.saturating_add(self.limit_s * 1_000);
             }
             drop(state);
             // What was asked of the old board and not done on it is not
@@ -1844,7 +1945,30 @@ fn print_event(event: &LiveEvent) {
             "{t_ms:>11.3} ms  | {}",
             event.data["line"].as_str().unwrap_or("")
         ),
-        "checks" => eprintln!("The check's time is up and the run is judged; the board runs on."),
+        "checks" => eprintln!("The check's time is up and the run is judged."),
+        "input" | "action" if event.data["by"] == "check" => eprintln!(
+            "{t_ms:>11.3} ms  check: {} {}",
+            event.data["part"].as_str().unwrap_or("?"),
+            match event.name {
+                "input" => format!(
+                    "{} = {}",
+                    event.data["name"].as_str().unwrap_or("?"),
+                    event.data["value"]
+                ),
+                _ => event.data["action"].as_str().unwrap_or("?").to_string(),
+            }
+        ),
+        "display" => {
+            println!(
+                "{:>11.3} ms  {} shows:",
+                event.data["t"].as_f64().unwrap_or(0.0),
+                event.data["part"].as_str().unwrap_or("?")
+            );
+            for row in event.data["rows"].as_array().into_iter().flatten() {
+                let row = row.as_str().unwrap_or_default();
+                println!("{:>17}{}", "", row.replace('1', "#").replace('0', "."));
+            }
+        }
         "reset" => eprintln!(
             "The board starts again from 0 (sim86 run {}).",
             event.data["run"].as_str().unwrap_or("?")
@@ -1862,8 +1986,13 @@ fn print_event(event: &LiveEvent) {
 }
 
 /// `ter run --sim sim86 --live`: print what the board does until Ctrl-C
-/// or the limit, then the verdicts.
-pub async fn run(args: RunArgs, limit_s: u64, json: bool) -> Result<(), CliError> {
+/// or the limit; with `--check` until it is judged, then the verdicts.
+pub async fn run(
+    args: RunArgs,
+    limit_s: u64,
+    action: RunAction,
+    json: bool,
+) -> Result<(), CliError> {
     if !(1..=LIVE_CAP_S).contains(&limit_s) {
         return Err(CliError::new(
             "bad_request",
@@ -1872,12 +2001,19 @@ pub async fn run(args: RunArgs, limit_s: u64, json: bool) -> Result<(), CliError
     }
     run::only_sim86(&args)?;
     let built = run::build(args, json).await?;
-    match start(built, limit_s).await? {
+    match start(built, limit_s, Some(action)).await? {
         Started::Posted(done) => run::report(*done, json),
         Started::Live(live, mut events) => {
             if !json {
+                let secs = live.ends_at().saturating_sub(live.started_at) / 1_000;
+                let what = match action {
+                    RunAction::Play => {
+                        "Play run: not checked or posted, it does not complete the lesson"
+                    }
+                    RunAction::Check => "Checked run: it stops once judged and is posted",
+                };
                 eprintln!(
-                    "Live on sim86 for {limit_s} s (sim86 run {}). Ctrl-C stops it.",
+                    "{what}. Live on sim86 for {secs} s at most (sim86 run {}). Ctrl-C stops it.",
                     live.sim86_run()
                 );
             }
@@ -1907,7 +2043,12 @@ pub async fn run(args: RunArgs, limit_s: u64, json: bool) -> Result<(), CliError
                     ),
                 )),
                 (None, _) => {
-                    let said = "Stopped before the checks finished: nothing was scored or posted.";
+                    let said = match action {
+                        RunAction::Play => "Play run over: nothing was checked or posted.",
+                        RunAction::Check => {
+                            "Stopped before the checks finished: nothing was scored or posted."
+                        }
+                    };
                     if json {
                         crate::output::print_json(&json!({"posted": false, "message": said}));
                     } else {
@@ -1935,6 +2076,7 @@ mod tests {
                 })
                 .collect(),
             buttons: BTreeMap::new(),
+            displays: Vec::new(),
         }
     }
 
@@ -2245,7 +2387,13 @@ mod tests {
                 script: "ter_sim86.py".into(),
                 key: None,
             },
-            state: Mutex::new(State::new("r1".into(), unix_ms() + 60_000, Vec::new())),
+            state: Mutex::new(State::new(
+                "r1".into(),
+                unix_ms() + 60_000,
+                Vec::new(),
+                unix_ms(),
+            )),
+            action: None,
             events,
             stop,
             control,

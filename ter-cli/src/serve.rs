@@ -52,8 +52,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use ter_check::CheckFile;
 use ter_remote::serve::{
-    LiveCommand, LiveControl, LiveEvents, ModelEvents, RunFuture, RunRequest, ServeError, Service,
-    editable, no_live, origin_of,
+    LiveCommand, LiveControl, LiveEvents, ModelEvents, RunAction, RunFuture, RunRequest,
+    ServeError, Service, editable, no_live, origin_of,
 };
 use ter_sdk::project::TerToml;
 use ter_telemetry::sim86::Sim86;
@@ -159,7 +159,8 @@ impl Service for Serve {
             }
         };
         json!({"version": env!("CARGO_PKG_VERSION"), "posts_to_site": posts,
-               "venues": VENUES, "simulators": simulators, "live": true, "live_model": 1})
+               "venues": VENUES, "simulators": simulators, "live": true, "live_model": 1,
+               "run_actions": RunAction::ALL})
     }
 
     fn live_model(&self, id: &str, last_event_id: Option<u64>) -> Option<ModelEvents> {
@@ -387,7 +388,7 @@ async fn handle(
                 .map(|done| Ok(Box::new(done))),
             Some(limit_s) => match run::build(args, true).await {
                 Ok(_) if abort.aborted() => Err(run::replaced()),
-                Ok(built) => match live::start(built, limit_s).await {
+                Ok(built) => match live::start(built, limit_s, request.action).await {
                     // Dropped or replaced while sim86 started it.
                     Ok(Started::Live(live, _events)) if abort.aborted() => {
                         live.stop("replaced");
@@ -799,6 +800,7 @@ mod tests {
             bench: None,
             user: None,
             live: None,
+            action: None,
         }
     }
 

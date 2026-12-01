@@ -66,6 +66,7 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
             "This is the share of the time {pin} is on. Which value in your program sets it, and does it follow the input the check changes?"
         ),
         What::SerialNumber { .. } => "The check reads the number your program prints in that time. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
+        What::Display { .. } => "The check reads the rows the display shows: row 0 at the top, the left pixel first. Which bytes does your program send for each row, and in which order are the bits?".to_string(),
     }
 }
 

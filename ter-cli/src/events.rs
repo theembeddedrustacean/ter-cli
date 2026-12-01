@@ -80,7 +80,7 @@ fn shown_within(
                     text_len = plain.len();
                     value["text"] = json!(plain);
                 }
-                EventKind::Reset | EventKind::Power { .. } => {}
+                EventKind::Reset | EventKind::Power { .. } | EventKind::Display { .. } => {}
             }
             Some((event.t_us, text_len, value))
         })

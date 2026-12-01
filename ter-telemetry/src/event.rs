@@ -53,6 +53,13 @@ pub enum EventKind {
     Power {
         on: bool,
     },
+    /// The picture a display part (a board part id) shows from now: one
+    /// string of `0` and `1` per row, the top row first, `1` a lit pixel,
+    /// the left pixel first.
+    Display {
+        part: String,
+        rows: Vec<String>,
+    },
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -109,7 +116,8 @@ pub enum StimulusKind {
     /// `value`, in the input's own unit.
     Set {
         name: String,
-        value: f64,
+        /// `None`: nothing to sense (`null`), for an input that has that.
+        value: Option<f64>,
     },
     Reset,
     Power {
@@ -131,6 +139,8 @@ pub enum Kind {
     /// Pressing and releasing named lines, and setting named inputs, on a
     /// schedule.
     Stimulus,
+    /// The pictures display parts show.
+    Display,
 }
 
 impl fmt::Display for Kind {
@@ -141,6 +151,7 @@ impl fmt::Display for Kind {
             Kind::Power => "power",
             Kind::Reset => "reset",
             Kind::Stimulus => "stimulus",
+            Kind::Display => "display",
         })
     }
 }

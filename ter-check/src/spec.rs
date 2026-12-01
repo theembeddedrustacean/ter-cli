@@ -91,6 +91,26 @@
 //!     window_ms: [300, 5500]
 //! ```
 //!
+//! `display` looks at the picture a display part (a board part id, a
+//! MAX7219 matrix) shows: `rows` are its rows, top first, `1` a lit
+//! pixel, left first, and the check passes when that picture is on the
+//! display at some moment in `window_ms`. `inverted_of` names another
+//! display check and asks for its picture with every pixel flipped;
+//! `not` names one and asks for any other picture:
+//!
+//! ```yaml
+//! assert:
+//!   - id: shows-checkerboard
+//!     display: u1
+//!     rows: ["10101010", "01010101", "10101010", "01010101",
+//!            "10101010", "01010101", "10101010", "01010101"]
+//!     window_ms: [300, 700]
+//!   - id: then-inverted
+//!     display: u1
+//!     inverted_of: shows-checkerboard
+//!     window_ms: [800, 1200]
+//! ```
+//!
 //! `live.inputs` names what the page may press or set while the board runs
 //! live, when that is less than every input the board has: an input
 //! (`btn1.pressed`), a part (`us1`) or a pins.json name (`user_button`).
@@ -133,10 +153,12 @@ pub enum Setup {
         pin: String,
         at_ms: u64,
     },
-    /// An input set to `value`, in its own unit, from `at_ms` on.
+    /// An input set to `value`, in its own unit, from `at_ms` on; `None`
+    /// (`value: null`) is nothing to sense, for an input that has that
+    /// (a ranger with no object in front of it).
     Set {
         pin: String,
-        value: f64,
+        value: Option<f64>,
         at_ms: u64,
     },
 }
@@ -210,6 +232,16 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// The display part `part` shows `rows` at some moment in the window
+    /// (with `not`, any picture but `rows`). `of`: the check the picture
+    /// comes from, for `inverted_of` and `not`.
+    Display {
+        part: String,
+        rows: Vec<String>,
+        not: bool,
+        of: Option<String>,
+        window: Window,
+    },
 }
 
 /// When a `serial_contains` or `is` check applies, in ms after reset.
@@ -242,7 +274,7 @@ impl Check {
     /// The pin the check watches, if it watches one.
     pub fn pin(&self) -> Option<&str> {
         match &self.what {
-            What::SerialContains { .. } | What::SerialNumber { .. } => None,
+            What::SerialContains { .. } | What::SerialNumber { .. } | What::Display { .. } => None,
             What::Is { pin, .. }
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
@@ -265,6 +297,7 @@ impl Check {
             What::PeriodMs { .. } => "period_ms",
             What::DutyPct { .. } => "duty_pct",
             What::SerialNumber { .. } => "serial_number",
+            What::Display { .. } => "display",
         }
     }
 
@@ -289,7 +322,8 @@ impl Check {
             | What::OffTimeMs { window, .. }
             | What::PeriodMs { window, .. }
             | What::DutyPct { window, .. }
-            | What::SerialNumber { window, .. } => Some(window.1),
+            | What::SerialNumber { window, .. }
+            | What::Display { window, .. } => Some(window.1),
         }
     }
 }
@@ -309,6 +343,7 @@ impl CheckFile {
         let mut kinds = BTreeSet::new();
         kinds.insert(match check.what {
             What::SerialContains { .. } | What::SerialNumber { .. } => Kind::Serial,
+            What::Display { .. } => Kind::Display,
             _ => Kind::Pins,
         });
         let acts = self.setup.iter().any(|s| match s {
@@ -362,6 +397,19 @@ impl CheckFile {
             }
         }
         pins
+    }
+
+    /// The display parts the checks look at, each once.
+    pub fn display_parts(&self) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for c in &self.checks {
+            if let What::Display { part, .. } = &c.what
+                && !parts.contains(part)
+            {
+                parts.push(part.clone());
+            }
+        }
+        parts
     }
 
     /// The pins the setup presses and releases, each once.
@@ -457,7 +505,9 @@ struct RawSetup {
     press: Option<String>,
     release: Option<String>,
     set: Option<String>,
-    value: Option<f64>,
+    /// Absent, or present as a number or null.
+    #[serde(default, deserialize_with = "present")]
+    value: Option<Option<f64>>,
     at_ms: u64,
     hold_ms: Option<u64>,
 }
@@ -480,6 +530,10 @@ struct RawCheck {
     from_first_rise: Option<bool>,
     duty_pct: Option<Bounds>,
     serial_number: Option<String>,
+    display: Option<String>,
+    rows: Option<Vec<String>>,
+    inverted_of: Option<String>,
+    not: Option<String>,
     min: Option<f64>,
     max: Option<f64>,
     within_ms: Option<u64>,
@@ -566,6 +620,7 @@ impl RawFile {
         {
             return Err(format!("requirement {id} has no assert that tests it"));
         }
+        let checks = pictures(checks)?;
         let file = CheckFile {
             timeout_ms: self.timeout_ms,
             requirements,
@@ -592,7 +647,13 @@ impl RawFile {
             }
             None => None,
         };
-        let pins = [file.watched_pins(), file.driven_pins(), file.set_pins()].concat();
+        let pins = [
+            file.watched_pins(),
+            file.driven_pins(),
+            file.set_pins(),
+            file.display_parts(),
+        ]
+        .concat();
         let mut labels = Vec::new();
         for (pin, label) in self.labels {
             if !pins.contains(&pin) {
@@ -614,6 +675,52 @@ impl RawFile {
     }
 }
 
+/// Display checks with the picture of the check they name
+/// (`inverted_of`, `not`) filled in.
+fn pictures(mut checks: Vec<Check>) -> Result<Vec<Check>, String> {
+    let own: Vec<(String, Vec<String>)> = checks
+        .iter()
+        .filter_map(|c| match &c.what {
+            What::Display { rows, of: None, .. } => Some((c.id.clone(), rows.clone())),
+            _ => None,
+        })
+        .collect();
+    for check in &mut checks {
+        if let What::Display {
+            rows,
+            not,
+            of: Some(of),
+            ..
+        } = &mut check.what
+        {
+            let Some((_, theirs)) = own.iter().find(|(id, _)| id == of) else {
+                return Err(format!(
+                    "check {}: {of} is not a display check with rows",
+                    check.id
+                ));
+            };
+            *rows = if *not {
+                theirs.clone()
+            } else {
+                theirs
+                    .iter()
+                    .map(|r| {
+                        r.chars()
+                            .map(|c| if c == '1' { '0' } else { '1' })
+                            .collect()
+                    })
+                    .collect()
+            };
+        }
+    }
+    Ok(checks)
+}
+
+/// A field that may be null, as `Some(None)`, apart from one left out.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::<f64>::deserialize(d).map(Some)
+}
+
 impl RawSetup {
     fn validate(self, i: usize) -> Result<Setup, String> {
         if let Some(pin) = self.set {
@@ -626,7 +733,7 @@ impl RawSetup {
                 return Err(format!("setup[{i}]: hold_ms is for press only"));
             }
             return match self.value {
-                Some(value) if value.is_finite() => Ok(Setup::Set {
+                Some(value) if value.is_none_or(f64::is_finite) => Ok(Setup::Set {
                     pin,
                     value,
                     at_ms: self.at_ms,
@@ -686,12 +793,18 @@ impl RawCheck {
             self.period_ms.is_some(),
             self.duty_pct.is_some(),
             self.serial_number.is_some(),
+            self.display.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, display"
                     .into(),
             ));
+        }
+        if self.display.is_none()
+            && (self.rows.is_some() || self.inverted_of.is_some() || self.not.is_some())
+        {
+            return Err(err("rows, inverted_of and not are for display".into()));
         }
         if self.rises.is_some() && self.period_ms.is_none() {
             return Err(err("rises is for period_ms".into()));
@@ -755,7 +868,42 @@ impl RawCheck {
             Ok(b)
         };
 
-        let what = if let Some(pattern) = self.serial_number.clone() {
+        let what = if let Some(part) = self.display.clone() {
+            if self.pin.is_some() {
+                return Err(err("display takes no pin; it names the part".into()));
+            }
+            let picked = [
+                self.rows.is_some(),
+                self.inverted_of.is_some(),
+                self.not.is_some(),
+            ];
+            if picked.iter().filter(|p| **p).count() != 1 {
+                return Err(err(
+                    "display needs exactly one of rows, inverted_of, not".into()
+                ));
+            }
+            let rows = self.rows.clone().unwrap_or_default();
+            if self.rows.is_some() {
+                let w = rows.first().map_or(0, String::len);
+                if rows.is_empty()
+                    || w == 0
+                    || rows
+                        .iter()
+                        .any(|r| r.len() != w || !r.chars().all(|c| c == '0' || c == '1'))
+                {
+                    return Err(err(
+                        "rows are strings of 0 and 1, one per row, all as long".into()
+                    ));
+                }
+            }
+            What::Display {
+                part,
+                rows,
+                not: self.not.is_some(),
+                of: self.inverted_of.clone().or_else(|| self.not.clone()),
+                window: window()?,
+            }
+        } else if let Some(pattern) = self.serial_number.clone() {
             if self.pin.is_some() {
                 return Err(err("serial_number takes no pin".into()));
             }
@@ -1156,7 +1304,7 @@ assert:
             f.setup[1],
             Setup::Set {
                 pin: "pot".into(),
-                value: 1.0,
+                value: Some(1.0),
                 at_ms: 3000
             }
         );
@@ -1183,7 +1331,7 @@ assert:
                 value,
             },
         };
-        assert_eq!(f.stimuli(), vec![set(0, 0.0), set(3000, 1.0)]);
+        assert_eq!(f.stimuli(), vec![set(0, Some(0.0)), set(3000, Some(1.0))]);
         assert!(f.needs_sim());
     }
 
@@ -1419,5 +1567,98 @@ assert:
             })
             .collect();
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn a_display_check_reads_rows_or_the_check_it_comes_from() {
+        let f = CheckFile::parse(
+            "timeout_ms: 2000
+assert:
+  - id: a
+    display: u1
+    rows: [\"1100\", \"0011\"]
+    window_ms: [100, 200]
+  - id: b
+    display: u1
+    inverted_of: a
+    window_ms: [300, 400]
+  - id: c
+    display: u1
+    not: a
+    window_ms: [300, 400]
+",
+        )
+        .unwrap();
+        let rows = |c: &Check| match &c.what {
+            What::Display { rows, not, .. } => (rows.join("/"), *not),
+            _ => panic!(),
+        };
+        assert_eq!(rows(&f.checks[0]), ("1100/0011".into(), false));
+        assert_eq!(rows(&f.checks[1]), ("0011/1100".into(), false));
+        assert_eq!(rows(&f.checks[2]), ("1100/0011".into(), true));
+        assert_eq!(f.display_parts(), ["u1"]);
+        assert_eq!(f.needs(&f.checks[0]), [Kind::Display].into());
+        assert!(f.needs_sim());
+        assert_eq!(f.checks[0].kind_name(), "display");
+
+        let bad = |yaml: &str| {
+            CheckFile::parse(&format!("timeout_ms: 2000\nassert:\n{yaml}")).unwrap_err()
+        };
+        assert!(
+            bad("  - {id: a, display: u1, rows: [\"12\"], window_ms: [0, 1]}").contains("rows")
+        );
+        assert!(
+            bad("  - {id: a, display: u1, rows: [\"10\", \"1\"], window_ms: [0, 1]}")
+                .contains("rows")
+        );
+        assert!(bad("  - {id: a, display: u1, window_ms: [0, 1]}").contains("exactly one of rows"));
+        assert!(
+            bad("  - {id: a, display: u1, inverted_of: z, window_ms: [0, 1]}").contains("z is not")
+        );
+        assert!(bad("  - {id: a, display: u1, rows: [\"1\"]}").contains("window_ms"));
+        assert!(
+            bad("  - {id: a, pin: x, is: high, within_ms: 1, rows: [\"1\"]}")
+                .contains("for display")
+        );
+    }
+
+    #[test]
+    fn a_set_may_be_null_for_nothing_to_sense() {
+        let f = CheckFile::parse(
+            "timeout_ms: 2000
+setup:
+  - set: dist
+    value: 20
+    at_ms: 0
+  - set: dist
+    value: null
+    at_ms: 1000
+assert:
+  - id: a
+    serial_contains: x
+    within_ms: 2000
+",
+        )
+        .unwrap();
+        assert_eq!(
+            f.setup[1],
+            Setup::Set {
+                pin: "dist".into(),
+                value: None,
+                at_ms: 1000
+            }
+        );
+        assert_eq!(
+            f.stimuli()[1].kind,
+            StimulusKind::Set {
+                name: "dist".into(),
+                value: None
+            }
+        );
+        let missing = CheckFile::parse(
+            "timeout_ms: 2000\nsetup:\n  - {set: dist, at_ms: 0}\nassert:\n  - {id: a, serial_contains: x, within_ms: 1}",
+        )
+        .unwrap_err();
+        assert!(missing.contains("set needs a value"), "{missing}");
     }
 }

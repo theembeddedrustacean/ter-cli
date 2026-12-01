@@ -60,6 +60,8 @@ const TOGETHER_S: f64 = 0.02;
 /// A line is fast above this many edges per bucket of board time
 /// (200 a second), and slow again below half.
 const BUCKET_MS: f64 = 100.0;
+/// The check's marks kept for a snapshot.
+const MARKS_KEPT: usize = 200;
 const FAST_EDGES: usize = 20;
 const SLOW_EDGES: usize = 10;
 
@@ -208,16 +210,8 @@ impl Manifest {
 }
 
 fn wire_ends(board: &Value) -> Vec<[(String, String); 2]> {
-    let end = |v: &Value| -> Option<(String, String)> {
-        let (part, pin) = v.as_str()?.split_once('.')?;
-        Some((part.to_string(), pin.to_string()))
-    };
-    board["wires"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|w| Some([end(w.get(0)?)?, end(w.get(1)?)?]))
-        .collect()
+    // Every form sim86 reads: pairs, from/to, source/target with handles.
+    ter_telemetry::sim86::wires(board).unwrap_or_default()
 }
 
 fn board_parts(board: &Value) -> Vec<&Value> {
@@ -232,6 +226,14 @@ fn board_parts(board: &Value) -> Vec<&Value> {
 /// Parts that pass a signal on or only hold the board together: never
 /// drawn from a line, never sent data for.
 const PASSIVE: [&str; 5] = ["Resistor", "TestPoint", "Supply", "Ground", "Wire"];
+
+/// The picture a display part shows, from its sim86 state, as the
+/// `display` op says it (see [`ter_telemetry::sim86::display_rows`]).
+pub fn display_frame(part: &str, t: f64, data: &Value) -> Option<Value> {
+    let rows = ter_telemetry::sim86::display_rows(data)?;
+    let w = rows.first().map_or(0, String::len);
+    Some(json!({"part": part, "w": w, "h": rows.len(), "rows": rows, "t": round3(t)}))
+}
 
 /// The parts wired to `net`, directly or through one resistor.
 fn wired_to(net: &str, mcu: &str, board: &Value) -> Vec<String> {
@@ -300,8 +302,9 @@ pub fn data_parts(board_json: &str, mcu: &str, nets: &[String]) -> Vec<String> {
         .filter_map(|p| {
             let id = p["id"].as_str()?;
             let kind = p["type"].as_str().unwrap_or_default();
-            (id != mcu && !PASSIVE.contains(&kind) && !driven.iter().any(|d| d == id))
-                .then(|| id.to_string())
+            let shown =
+                ter_telemetry::sim86::DISPLAYS.contains(&kind) || !driven.iter().any(|d| d == id);
+            (id != mcu && !PASSIVE.contains(&kind) && shown).then(|| id.to_string())
         })
         .collect()
 }
@@ -543,10 +546,15 @@ pub fn manifest(src: &Sources) -> Manifest {
     let json = json!({
         "v": 1, "venue": src.venue, "exercise": src.exercise,
         "parts": parts,
-        "wires": board["wires"].as_array().cloned().unwrap_or_default(),
+        // As `["part.pin", "part.pin"]` pairs, whatever form the board has.
+        "wires": wire_ends(&board)
+            .iter()
+            .map(|[(ap, an), (bp, bn)]| json!([format!("{ap}.{an}"), format!("{bp}.{bn}")]))
+            .collect::<Vec<_>>(),
         "lines": lines,
         "inputs": inputs.iter().map(|(_, spec)| spec.clone()).collect::<Vec<_>>(),
         "history_ms": HISTORY_MS,
+        "action": Value::Null,
     });
     Manifest {
         json,
@@ -735,6 +743,7 @@ enum Heard {
         cmd: Option<String>,
     },
     Scored(Value),
+    Mark(Value),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -794,6 +803,10 @@ pub struct Model {
     lines: BTreeMap<String, Line>,
     inputs: BTreeMap<String, InputState>,
     parts: BTreeMap<String, (f64, Value)>,
+    /// Each display part's last picture.
+    displays: BTreeMap<String, Value>,
+    /// The check's own inputs, as they happened.
+    marks: Vec<Value>,
     serial: VecDeque<(f64, String)>,
     scored: Value,
     ops: Vec<Value>,
@@ -823,6 +836,8 @@ impl Model {
             lines: BTreeMap::new(),
             inputs: BTreeMap::new(),
             parts: BTreeMap::new(),
+            displays: BTreeMap::new(),
+            marks: Vec::new(),
             serial: VecDeque::new(),
             scored: Value::Null,
             ops: Vec::new(),
@@ -843,6 +858,12 @@ impl Model {
         self.manifest.json["exercise"] = json!(exercise);
     }
 
+    /// The run's action (`play`, `check`; null for a page that sent none),
+    /// in the manifest.
+    pub fn set_action(&mut self, action: Option<&str>) {
+        self.manifest.json["action"] = json!(action);
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ModelEvent> {
         self.tx.subscribe()
     }
@@ -855,6 +876,8 @@ impl Model {
         self.ring.clear();
         self.serial.clear();
         self.parts.clear();
+        self.displays.clear();
+        self.marks.clear();
         self.sent_clock = (-1.0, -1.0);
         self.lines = self
             .manifest
@@ -928,9 +951,42 @@ impl Model {
 
     /// The board did `control` at board time `t`: the page's command
     /// `cmd`, or check.yaml's own (`None`).
+    /// check.yaml's own ones are also marked `by: "check"`, input or not.
     pub fn heard_control(&mut self, control: &LiveControl, t: f64, cmd: Option<String>) {
-        if let Some((input, value)) = self.manifest.took(control, t) {
-            let id = input.id.clone();
+        let took = self
+            .manifest
+            .took(control, t)
+            .map(|(i, v)| (i.id.clone(), i.kind, v));
+        if cmd.is_none() {
+            let input = took.as_ref().map(|(id, _, _)| id.clone());
+            let kind = took.as_ref().map(|(_, k, _)| *k).unwrap_or_default();
+            let mut mark = json!({"t": round3(t), "by": "check", "input": input});
+            match control {
+                LiveControl::Input { part, name, value } => {
+                    mark["part"] = json!(part);
+                    mark["name"] = json!(name);
+                    let on = value.as_f64().is_some_and(|v| v != 0.0);
+                    mark["op"] = json!(match kind {
+                        "button" | "toggle" if on => "press",
+                        "button" | "toggle" => "release",
+                        _ => "set",
+                    });
+                    mark["value"] = value.clone();
+                }
+                LiveControl::Action { part, action } => {
+                    mark["part"] = json!(part);
+                    mark["op"] = json!(match action.as_str() {
+                        "pressed" => "press",
+                        "released" => "release",
+                        _ => "action",
+                    });
+                    mark["action"] = json!(action);
+                }
+                _ => return,
+            }
+            self.hear(t, Heard::Mark(mark));
+        }
+        if let Some((id, _, value)) = took {
             self.hear(t, Heard::Input { id, value, cmd });
         }
     }
@@ -1087,8 +1143,21 @@ impl Model {
                     self.ops.push(json!(["serial", round3(t), text]));
                 }
                 Heard::Part { part, data } => {
+                    if let Some(frame) = display_frame(&part, t, &data)
+                        && self.displays.get(&part).map(|f| &f["rows"]) != Some(&frame["rows"])
+                    {
+                        self.displays.insert(part.clone(), frame.clone());
+                        self.ops.push(json!(["display", frame]));
+                    }
                     self.parts.insert(part.clone(), (t, data.clone()));
                     self.ops.push(json!(["part", part, round3(t), data]));
+                }
+                Heard::Mark(mark) => {
+                    self.marks.push(mark.clone());
+                    while self.marks.len() > MARKS_KEPT {
+                        self.marks.remove(0);
+                    }
+                    self.ops.push(json!(["mark", mark]));
                 }
                 Heard::Input { id, value, cmd } => {
                     if let Some(state) = self.inputs.get_mut(&id) {
@@ -1098,7 +1167,9 @@ impl Model {
                             state.asked = None;
                         }
                     }
-                    self.ops.push(json!(["input", id, round3(t), value, cmd]));
+                    let by = if cmd.is_some() { "learner" } else { "check" };
+                    self.ops
+                        .push(json!(["input", id, round3(t), value, cmd, by]));
                 }
                 Heard::Scored(scored) => {
                     self.scored = scored.clone();
@@ -1262,7 +1333,7 @@ impl Model {
             "run": self.run.json(),
             "clock": {"shown_ms": round3(self.clock.shown), "playout_ms": self.clock.playout.round()},
             "lines": lines, "inputs": inputs, "parts": parts, "serial": serial,
-            "scored": self.scored,
+            "scored": self.scored, "displays": self.displays, "marks": self.marks,
         })
     }
 

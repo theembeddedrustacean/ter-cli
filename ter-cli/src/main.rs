@@ -96,6 +96,10 @@ enum Command {
         command: ExCommand,
     },
     /// Build the exercise, run it, check it and post the run to TER Learn.
+    ///
+    /// `ter run` and `ter run --live --check` are checked runs: they post,
+    /// and a passing one completes the lesson. `ter run --live` alone is a
+    /// play run: you drive the board, nothing is checked or posted.
     Run {
         /// The exercise folder; the one you are in by default.
         dir: Option<PathBuf>,
@@ -119,10 +123,17 @@ enum Command {
         /// Build only: post the attempt without running or checking it.
         #[arg(long)]
         no_check: bool,
-        /// Watch the run as it happens (sim86 only): prints serial and
-        /// pin changes until Ctrl-C or the limit, then the verdicts.
+        /// Watch the board as it runs (sim86 only), printing serial and pin
+        /// changes until Ctrl-C or the limit. A play run: the check's
+        /// inputs are not sent, nothing is checked or posted, and it does
+        /// not complete the lesson. Add --check for a checked run.
         #[arg(long, conflicts_with_all = ["hw", "no_check"])]
         live: bool,
+        /// With --live: the checked run, watched. The check drives the
+        /// board, the run stops once it is judged, and it is posted; a
+        /// passing run completes the lesson, as `ter run` does.
+        #[arg(long, requires = "live")]
+        check: bool,
         /// How long a `--live` run may last, in seconds (600 at most).
         /// sim86 charges your account for every minute it runs.
         #[arg(long, requires = "live", value_name = "SECONDS")]
@@ -481,6 +492,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
             venue,
             no_check,
             live,
+            check,
             limit,
         } => {
             let (dir, venue) = sim_names(sim.as_deref(), dir, venue)?;
@@ -502,7 +514,12 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
             let save = pagesync::save_in_background(args.dir.clone());
             let ran = if live {
                 let limit = limit.unwrap_or(ter_remote::serve::LIVE_LIMIT_S);
-                live::run(args, limit, json).await
+                let action = if check {
+                    ter_remote::serve::RunAction::Check
+                } else {
+                    ter_remote::serve::RunAction::Play
+                };
+                live::run(args, limit, action, json).await
             } else {
                 run::run(args, json).await
             };

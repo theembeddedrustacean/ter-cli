@@ -82,7 +82,7 @@ import threading
 import time
 import warnings
 
-HELPER = 18
+HELPER = 20
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -431,11 +431,19 @@ def opened(request):
 
 
 def renamed(scenario, inputs):
-    """The scenario's sets of an input by its old name, set by its new one."""
+    """The scenario's sets of an input by its old name, set by its new one;
+    a set to null (nothing to sense) as the event the catalog names for it,
+    as a live set to null is sent."""
     for event in (scenario or {}).get("events") or []:
         env = event.get("env") if isinstance(event, dict) else None
         if isinstance(env, dict) and "input" in env:
-            env["input"] = named(inputs.get(env.get("part")) or {}, str(env["input"]))
+            specs = inputs.get(env.get("part")) or {}
+            env["input"] = named(specs, str(env["input"]))
+            spec = specs.get(env["input"]) or {}
+            if env.get("value") is None and (spec.get("null_event") or spec.get("event")):
+                part, name = env["part"], env.pop("input")
+                env.pop("value", None)
+                env["action"] = action_of(inputs, part, name, None)
 
 
 def catalog(client, kind):
@@ -668,15 +676,20 @@ class Shows:
     while it changes), said whole each time it is new. Only the followed
     run's: none of a run replaced."""
 
-    def __init__(self, parts):
-        self.parts = set(parts)
+    def __init__(self, parts, keep=(), quiet=False):
+        self.keep = set(keep)
+        self.parts = set(parts) | self.keep
+        self.quiet = quiet
         self.lock = threading.Lock()
         self.run = None
         self.state = {}
+        # Of the parts in `keep` (what the checks look at), each state
+        # with its time, for the recording: {part: [[t_ms, state]]}.
+        self.kept = {}
 
     def follow(self, run):
         with self.lock:
-            self.run, self.state = run, {}
+            self.run, self.state, self.kept = run, {}, {}
         for part in sorted(self.parts):
             try:
                 run._send({"type": "subscribe", "component": part})
@@ -702,7 +715,16 @@ class Shows:
                     state = {"value": value}
                 if state != self.state.get(part):
                     self.state[part] = state
-                    say({"ev": "data", "part": part, "t_ms": t, "state": state})
+                    if part in self.keep:
+                        kept = {k: v for k, v in state.items() if k not in ("display_buffer", "text")}
+                        self.kept.setdefault(part, []).append([t, kept])
+                    if not self.quiet:
+                        say({"ev": "data", "part": part, "t_ms": t, "state": state})
+
+    def upto(self, end_ns):
+        """What the kept parts showed up to end_ns, for a recording."""
+        with self.lock:
+            return {part: [s for s in states if s[0] * 1e6 <= end_ns] for part, states in self.kept.items()}
 
     def leave(self):
         with self.lock:
@@ -785,6 +807,9 @@ def record(request):
         )
     if told is not None:
         told.attach(run)
+    shows = Shows([], request.get("display_parts") or [], quiet=True)
+    if shows.parts:
+        run._frame_listener = lambda frame: shows.heard(run, frame)
     try:
         halt = run.status()
         answer = {"run": run.id, "started_ns": halt.time_ns, "paused_at_start": bool(halt.paused)}
@@ -794,6 +819,8 @@ def record(request):
         start_inputs(run, starts, inputs)
         if watch:
             observe(run, watch)
+        if shows.parts:
+            shows.follow(run)
         readers = {pin: Reader(run, pin, end_ns) for pin in watch}
         read_to = 0
         part = None
@@ -824,7 +851,7 @@ def record(request):
                     read_to = ready
                     said_at = wall
                     if read_to < end_ns:
-                        part = recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part")
+                        part = recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part", shows=shows)
                         if stream:
                             say(part)
             except Failed:
@@ -850,7 +877,7 @@ def record(request):
             answer["cut"] = cut
         else:
             answer.update({k: v for k, v in recording(
-                run, watch, end_ns, {pin: r.joined() for pin, r in readers.items()}, "recording"
+                run, watch, end_ns, {pin: r.joined() for pin, r in readers.items()}, "recording", shows=shows
             ).items() if k != "ev"})
         answer["wall_s"] = round(time.monotonic() - started, 1)
         return answer
@@ -1418,11 +1445,13 @@ class Volts:
         self.said_ns = t
 
 
-def recording(run, watch, end_ns, pins, ev="recording", mine=()):
+def recording(run, watch, end_ns, pins, ev="recording", mine=(), shows=None):
     """The recording from 0 to end_ns: the whole of it, or ("part") as
     far as it is read yet. The plans `mine`, {(run id, plan)}, are the
-    page's presses, not the check's, and are left out."""
+    page's presses, not the check's, and are left out. `shows`: what the
+    request's "display_parts" showed."""
     return {
+        "displays": shows.upto(end_ns) if shows is not None else {},
         "ev": ev,
         "run": run.id,
         "started_ns": 0,
@@ -1477,7 +1506,7 @@ def live(request):
         lit = onboard(catalog(client, next(p.type for p in board.parts if p.id == mcu)))
     except Exception:  # noqa: BLE001 - the board's own LEDs are a nicety
         lit = []
-    shows = Shows(request.get("data_parts") or [])
+    shows = Shows(request.get("data_parts") or [], request.get("display_parts") or [])
     try:
         analog = analog_nets(board, client, watch + shown)
     except Exception:  # noqa: BLE001 - volts are a nicety
@@ -1639,9 +1668,9 @@ def live(request):
                     if read_to < end_ns:
                         # So ter can judge what is in, and end the run
                         # once its checks are decided.
-                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part", told.worker.mine))
+                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part", told.worker.mine, shows))
                 if not recorded and run.ended is None and read_to >= end_ns:
-                    say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}, mine=told.worker.mine))
+                    say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}, mine=told.worker.mine, shows=shows))
                     recorded = True
             except Exception:
                 # A run that ended, or was stopped, under a request is an

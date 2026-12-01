@@ -97,7 +97,25 @@ pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringE
         .iter()
         .filter_map(|c| c.pin().map(str::to_string))
         .collect();
-    sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())
+    let mut plan = sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())?;
+    let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(board)
+        .ok()
+        .and_then(|b| b.get("parts").or_else(|| b.get("components")).cloned())
+        .and_then(|p| p.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p["id"].as_str().map(str::to_string))
+        .collect();
+    for part in file.display_parts() {
+        if !ids.contains(&part) {
+            return Err(WiringError::NoPart {
+                pin: part.clone(),
+                part,
+            });
+        }
+        plan.displays.push(part);
+    }
+    Ok(plan)
 }
 
 /// Whether sim86 can run `file` on the folder's board: `None` when the

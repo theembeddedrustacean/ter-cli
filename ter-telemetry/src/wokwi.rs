@@ -501,9 +501,11 @@ pub fn scenario(
             let (part, control, value) = match &s.kind {
                 StimulusKind::Press { name } => (buttons.get(name), "pressed", 1.0),
                 StimulusKind::Release { name } => (buttons.get(name), "pressed", 0.0),
-                StimulusKind::Set { name, value } => match controls.get(name) {
-                    Some(c) => (Some(&c.part), c.control.as_str(), *value),
-                    None => continue,
+                // Wokwi's controls always sense something: a null set has
+                // no step there.
+                StimulusKind::Set { name, value } => match (controls.get(name), value) {
+                    (Some(c), Some(value)) => (Some(&c.part), c.control.as_str(), *value),
+                    _ => continue,
                 },
                 // Wokwi has no power; a reset is not in check.yaml's vocabulary.
                 StimulusKind::Reset | StimulusKind::Power { .. } => continue,
@@ -1133,7 +1135,7 @@ mod tests {
             },
         };
         let s = scenario(
-            &[set(0, 0.0), set(60, 0.9)],
+            &[set(0, Some(0.0)), set(60, Some(0.9))],
             &BTreeMap::new(),
             &controls,
             100,

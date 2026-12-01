@@ -16,7 +16,7 @@
 
 use ter_telemetry::{Level, Recording};
 
-use crate::eval::{MS, Periods, Pin, Serial, counted, num, periods, readings, unit};
+use crate::eval::{MS, Periods, Pin, Serial, counted, num, periods, readings, shown, unit};
 use crate::spec::{Bounds, Check, CheckFile, Setup, What, When, Window};
 
 /// A check's name as the lesson page shows it, from its id: a leading
@@ -416,6 +416,47 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             let observed = rec.map(|r| number_seen(r, pattern, bounds, *window, &unit));
             (expected, observed)
         }
+        What::Display {
+            part,
+            rows,
+            not,
+            of,
+            window,
+        } => {
+            let label = file.label(part);
+            let picture = match (of, not) {
+                (Some(of), false) => format!(
+                    "the picture of \"{}\" with every pixel flipped",
+                    title(file, of)
+                ),
+                (Some(of), true) => format!("a picture other than \"{}\"", title(file, of)),
+                (None, true) => format!("a picture other than {}", rows.join("/")),
+                (None, false) => format!("the picture {}", rows.join("/")),
+            };
+            let expected = format!("{label} shows {picture}, {}", span(file, *window, false));
+            let observed = rec.map(|r| {
+                let seen = shown(r, part, *window);
+                if let Some((t, _)) = seen.iter().find(|(_, s)| (*s == rows) != *not) {
+                    return format!("{label} showed it at {} s", moment(*t, *window));
+                }
+                match &seen[..] {
+                    [] => format!("{label} showed nothing"),
+                    [(_, _), ..] if *not => format!("{label} kept showing that picture"),
+                    [(t, s)] => format!(
+                        "{label} showed {} at {} s",
+                        s.join("/"),
+                        moment(*t, *window)
+                    ),
+                    [(t, s), more @ ..] => format!(
+                        "{label} showed {} other pictures, the first {} at {} s",
+                        more.len() + 1,
+                        s.join("/"),
+                        moment(*t, *window)
+                    ),
+                }
+            });
+            (expected, observed)
+        }
     }
 }
 
@@ -696,7 +737,10 @@ fn moments(file: &CheckFile) -> Vec<Moment> {
             }
             Setup::Set { pin, value, at_ms } => out.push(Moment {
                 at_ms: *at_ms,
-                clause: format!("{} is set to {}", file.label(pin), num(*value)),
+                clause: match value {
+                    Some(value) => format!("{} is set to {}", file.label(pin), num(*value)),
+                    None => format!("{} senses nothing", file.label(pin)),
+                },
                 tap_end: false,
                 let_go_ms: None,
                 release: false,

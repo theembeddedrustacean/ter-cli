@@ -151,6 +151,14 @@ fn apply(state: &mut Value, diff: &Value) {
             }
             "run" => state["run"] = op[1].clone(),
             "scored" => state["scored"] = op[1].clone(),
+            "display" => state["displays"][op[1]["part"].as_str().unwrap()] = op[1].clone(),
+            "mark" => {
+                let marks = state["marks"].as_array_mut().unwrap();
+                marks.push(op[1].clone());
+                if marks.len() > MARKS_KEPT {
+                    marks.remove(0);
+                }
+            }
             other => panic!("unknown op {other}"),
         }
     }
@@ -171,6 +179,7 @@ fn op_time(op: &[Value]) -> Option<f64> {
         "edge" | "volts" | "input" | "part" => op[2].as_f64(),
         "summary" => op[3].as_f64(),
         "serial" => op[1].as_f64(),
+        "display" | "mark" => op[1]["t"].as_f64(),
         _ => None,
     }
 }
@@ -287,6 +296,10 @@ fn the_manifest_of_each_stm32_exercise_has_one_b1_and_no_other_input() {
         // What the run's page was sent is what the manifest is.
         let mut recorded = tape.head["manifest"].clone();
         recorded["history_ms"] = json!(HISTORY_MS);
+        // Tapes from before the run action have none: a legacy run.
+        if recorded.get("action").is_none() {
+            recorded["action"] = Value::Null;
+        }
         assert_eq!(*json, recorded, "{exercise}");
     }
 }
@@ -663,4 +676,117 @@ fn a_fast_line_is_sent_as_summaries_and_its_edges_again_once_slow() {
     let state = model.state();
     assert_eq!(state["lines"]["user_led"]["summary"], Value::Null);
     assert_eq!(page, state);
+}
+
+/// A Nucleo with a MAX7219 matrix, an LED behind a resistor and a button,
+/// its wires in the object forms sim86 also reads.
+const OBJECT_WIRES: &str = r#"{
+  "parts": [
+    {"id": "mcu", "type": "NucleoF401RE", "firmware": "x.elf"},
+    {"id": "u1", "type": "MAX7219"},
+    {"id": "r1", "type": "Resistor"},
+    {"id": "led1", "type": "LED"},
+    {"id": "btn1", "type": "Button"}
+  ],
+  "wires": [
+    {"from": "u1.DIN", "to": "mcu.D11"},
+    {"from": "u1.CS", "to": "mcu.D12"},
+    {"from": "u1.CLK", "to": "mcu.D13"},
+    {"from": "mcu.D5", "to": "r1.1"},
+    {"from": "r1.2", "to": "led1.A"},
+    {"source": "btn1", "sourceHandle": "1", "target": "mcu", "targetHandle": "D2"}
+  ]
+}"#;
+
+#[test]
+fn object_wires_are_read_like_pairs() {
+    let nets = [
+        "mcu.D5".to_string(),
+        "mcu.D2".to_string(),
+        "mcu.D12".to_string(),
+    ];
+    // The LED is drawn from D5 through the resistor and the button from
+    // D2; the matrix is a picture, so it is forwarded though D12 is shown.
+    assert_eq!(data_parts(OBJECT_WIRES, "mcu", &nets), vec!["u1"]);
+    let board: Value = serde_json::from_str(OBJECT_WIRES).unwrap();
+    assert_eq!(wired_to("mcu.D5", "mcu", &board), vec!["led1"]);
+    assert_eq!(wired_to("mcu.D2", "mcu", &board), vec!["btn1"]);
+    assert_eq!(wire_ends(&board).len(), 6);
+}
+
+#[test]
+fn a_matrix_state_is_a_picture_of_rows() {
+    let checker = json!({"chips": [{"decode": 0, "digits": [170, 85, 170, 85, 170, 85, 170, 85],
+        "intensity": 7, "scan_limit": 7, "shutdown": false, "test": false}], "devices": 1});
+    let frame = display_frame("u1", 512.25, &checker).unwrap();
+    assert_eq!(frame["w"], 8);
+    assert_eq!(frame["h"], 8);
+    assert_eq!(frame["rows"][0], "10101010");
+    assert_eq!(frame["rows"][1], "01010101");
+    assert_eq!(frame["t"], 512.25);
+    let mut dark = checker.clone();
+    dark["chips"][0]["shutdown"] = json!(true);
+    assert_eq!(
+        display_frame("u1", 0.0, &dark).unwrap()["rows"][0],
+        "00000000"
+    );
+    let mut short = checker.clone();
+    short["chips"][0]["scan_limit"] = json!(3);
+    assert_eq!(
+        display_frame("u1", 0.0, &short).unwrap()["rows"][4],
+        "00000000"
+    );
+    let two = json!({"chips": [{"digits": [255]}, {"digits": [1]}]});
+    let frame = display_frame("u1", 0.0, &two).unwrap();
+    assert_eq!(frame["w"], 16);
+    assert_eq!(frame["rows"][0], "1111111100000001");
+    assert!(display_frame("u1", 0.0, &json!({"value": 3})).is_none());
+
+    // The model says a picture once, when it changes.
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    model.heard_part(0.1, "u1", 100.0, checker.clone());
+    model.heard_part(0.2, "u1", 200.0, checker.clone());
+    model.heard_part(0.3, "u1", 300.0, dark);
+    model.ended("stopped", "");
+    let mut displays = 0;
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        for op in diff["ops"].as_array().into_iter().flatten() {
+            if op[0] == "display" {
+                displays += 1;
+            }
+        }
+    }
+    assert_eq!(displays, 2);
+    assert_eq!(model.state()["displays"]["u1"]["rows"][0], "00000000");
+}
+
+#[test]
+fn the_checks_inputs_are_marked_by_check_and_the_pages_by_learner() {
+    let mut model = led_model();
+    let input = model.manifest().input("mcu.button").unwrap().clone();
+    let (press, _) = input.control("press", None).unwrap();
+    let (release, value) = input.control("release", None).unwrap();
+    let mut rx = model.subscribe();
+    model.heard_control(&press, 100.0, None);
+    model.pending("mcu.button", "c1", value);
+    model.heard_control(&release, 200.0, Some("c1".into()));
+    model.ended("stopped", "");
+    let marks = model.state()["marks"].clone();
+    assert_eq!(marks.as_array().unwrap().len(), 1);
+    assert_eq!(marks[0]["by"], "check");
+    assert_eq!(marks[0]["op"], "press");
+    assert_eq!(marks[0]["input"], "mcu.button");
+    assert_eq!(marks[0]["t"], 100.0);
+    let mut by = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        for op in diff["ops"].as_array().into_iter().flatten() {
+            if op[0] == "input" {
+                by.push(op[5].as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert_eq!(by, ["check", "learner"]);
 }

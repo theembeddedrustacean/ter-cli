@@ -227,6 +227,18 @@ pub fn expected(check: &Check) -> String {
                 None => format!("{range} on serial {}", window_text(*window)),
             }
         }
+        What::Display {
+            part,
+            rows,
+            not,
+            window,
+            ..
+        } => format!(
+            "{part} shows {}{} {}",
+            if *not { "anything but " } else { "" },
+            rows.join("/"),
+            window_text(*window)
+        ),
     }
 }
 
@@ -470,7 +482,48 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             bounds,
             window,
         } => serial_number(rec, pattern, bounds, *window),
+        What::Display {
+            part,
+            rows,
+            not,
+            window,
+            ..
+        } => match shown(rec, part, *window)
+            .iter()
+            .find(|(_, r)| (*r == rows) != *not)
+        {
+            Some((t, r)) => (true, format!("shown at {} ms: {}", ms(*t), r.join("/"))),
+            None => match shown(rec, part, *window).first() {
+                None => (false, "nothing shown".into()),
+                Some((t, r)) => (false, format!("shown at {} ms: {}", ms(*t), r.join("/"))),
+            },
+        },
     }
+}
+
+/// The pictures display `part` shows in the window, each from when it is
+/// on in it (the one on as the window opens, at the window's start), in µs.
+pub(crate) fn shown<'a>(
+    rec: &'a Recording,
+    part: &str,
+    Window(a, b): Window,
+) -> Vec<(u64, &'a Vec<String>)> {
+    let mut out: Vec<(u64, &Vec<String>)> = Vec::new();
+    for e in &rec.events {
+        let EventKind::Display { part: p, rows } = &e.kind else {
+            continue;
+        };
+        if p != part || e.t_us > b * MS {
+            continue;
+        }
+        if e.t_us <= a * MS {
+            out.clear();
+            out.push((a * MS, rows));
+        } else {
+            out.push((e.t_us, rows));
+        }
+    }
+    out
 }
 
 /// The fewest periods a `period_ms` window must hold: as many beats as
@@ -1494,5 +1547,126 @@ mod tests {
 
     fn f_without_start_set() -> String {
         "timeout_ms: 5000\nrequirements:\n  R1: \"It prints the reading.\"\n  R2: \"The dial moves it.\"\nsetup:\n  - set: pot\n    value: 1.0\n    at_ms: 3000\nassert:\n  - id: banner\n    req: R1\n    serial_contains: \"mV\"\n    within_ms: 2000\n  - id: reads-high\n    req: R2\n    serial_number: '(\\d+) mV'\n    min: 2900\n    window_ms: [3500, 5000]\n".into()
+    }
+
+    const CHECKER: [&str; 8] = [
+        "10101010", "01010101", "10101010", "01010101", "10101010", "01010101", "10101010",
+        "01010101",
+    ];
+
+    fn picture(t_ms: u64, rows: &[&str]) -> Event {
+        Event {
+            t_us: t_ms * MS,
+            kind: EventKind::Display {
+                part: "u1".into(),
+                rows: rows.iter().map(|r| r.to_string()).collect(),
+            },
+        }
+    }
+
+    fn inverted() -> Vec<String> {
+        CHECKER
+            .iter()
+            .map(|r| {
+                r.chars()
+                    .map(|c| if c == '1' { '0' } else { '1' })
+                    .collect()
+            })
+            .collect()
+    }
+
+    const DISPLAY_CHECKS: &str = r#"timeout_ms: 2300
+labels:
+  u1: the matrix
+assert:
+  - id: shows-checkerboard
+    display: u1
+    rows: ["10101010", "01010101", "10101010", "01010101", "10101010", "01010101", "10101010", "01010101"]
+    window_ms: [300, 700]
+  - id: then-inverted
+    display: u1
+    inverted_of: shows-checkerboard
+    window_ms: [800, 1200]
+  - id: changes
+    display: u1
+    not: shows-checkerboard
+    window_ms: [800, 1200]
+"#;
+
+    fn display_rec(events: Vec<Event>) -> Recording {
+        let mut r = rec(events, 2300);
+        r.capture.venue = "sim86".into();
+        r.capture.provides.insert(Kind::Display);
+        r
+    }
+
+    #[test]
+    fn a_display_check_finds_its_picture_in_the_window() {
+        let file = CheckFile::parse(DISPLAY_CHECKS).unwrap();
+        let inv = inverted();
+        let inv: Vec<&str> = inv.iter().map(String::as_str).collect();
+        // The checkerboard from 5 ms, its inverse from 510 ms, and back.
+        let good = display_rec(vec![
+            Event::reset(0),
+            picture(5, &CHECKER),
+            picture(510, &inv),
+            picture(1010, &CHECKER),
+        ]);
+        let v = evaluate(&file, &good);
+        assert_eq!(v[0].status, Pass, "{:?}", v[0]);
+        assert_eq!(
+            v[0].observed_raw,
+            format!("shown at 300 ms: {}", CHECKER.join("/"))
+        );
+        assert_eq!(v[0].observed, "the matrix showed it at 0.3 s");
+        assert_eq!(v[1].status, Pass, "{:?}", v[1]);
+        assert_eq!(v[1].observed, "the matrix showed it at 0.8 s");
+        assert_eq!(v[2].status, Pass);
+        assert_eq!(
+            v[1].expected,
+            "the matrix shows the picture of \"Shows checkerboard\" with every pixel flipped, from 0.8 to 1.2 s after reset"
+        );
+
+        // A program that never inverts.
+        let stuck = display_rec(vec![Event::reset(0), picture(5, &CHECKER)]);
+        let v = evaluate(&file, &stuck);
+        assert_eq!(v[0].status, Pass);
+        assert_eq!(v[1].status, Fail);
+        assert_eq!(
+            v[1].observed,
+            format!("the matrix showed {} at 0.8 s", CHECKER.join("/"))
+        );
+        assert_eq!(v[2].status, Fail);
+        assert_eq!(v[2].observed, "the matrix kept showing that picture");
+
+        // Nothing on the matrix at all.
+        let dark = display_rec(vec![Event::reset(0)]);
+        let v = evaluate(&file, &dark);
+        assert!(v.iter().all(|v| v.status == Fail));
+        assert_eq!(v[0].observed_raw, "nothing shown");
+        assert_eq!(v[0].observed, "the matrix showed nothing");
+
+        // A venue that cannot see a display does not judge it.
+        let mut wokwi = display_rec(vec![Event::reset(0), picture(5, &CHECKER)]);
+        wokwi.capture.provides.remove(&Kind::Display);
+        assert!(
+            evaluate(&file, &wokwi)
+                .iter()
+                .all(|v| v.status == NotObservable)
+        );
+    }
+
+    #[test]
+    fn a_display_check_in_a_recording_cut_short_waits_or_passes() {
+        let file = CheckFile::parse(DISPLAY_CHECKS).unwrap();
+        let mut r = display_rec(vec![Event::reset(0), picture(5, &CHECKER)]);
+        r.capture.cut = Some("checked".into());
+        r.capture.end_us = 900 * MS;
+        let v = verdicts(&file, &r);
+        assert_eq!(v[0].0.status, Pass);
+        assert!(!v[0].1);
+        // The inverse may still come before 1.2 s.
+        assert!(v[1].1);
+        assert_eq!(v[1].0.status, NotObservable);
     }
 }

@@ -108,7 +108,8 @@ fn span_us(file: &CheckFile, check: &Check, rec: &Recording) -> (u64, u64) {
         | What::OffTimeMs { window: w, .. }
         | What::PeriodMs { window: w, .. }
         | What::DutyPct { window: w, .. }
-        | What::SerialNumber { window: w, .. } => window(*w),
+        | What::SerialNumber { window: w, .. }
+        | What::Display { window: w, .. } => window(*w),
     }
 }
 
@@ -303,7 +304,7 @@ fn decisive(
                 None
             }
         }
-        What::SerialContains { .. } => {
+        What::SerialContains { .. } | What::Display { .. } => {
             let (pass, _) = judge(check, rec);
             if pass && open {
                 normal(CheckStatus::Pass)
@@ -387,7 +388,8 @@ fn check_span(file: &CheckFile, check: &Check) -> String {
         | What::OffTimeMs { window, .. }
         | What::PeriodMs { window, .. }
         | What::DutyPct { window, .. }
-        | What::SerialNumber { window, .. } => words::span(file, *window, false),
+        | What::SerialNumber { window, .. }
+        | What::Display { window, .. } => words::span(file, *window, false),
     }
 }
 

@@ -3193,6 +3193,13 @@ fn live_ask(limit_s: u64) -> Value {
            "live": {"limit_s": limit_s}})
 }
 
+/// The same, for a play or a check run.
+fn live_action(limit_s: u64, action: &str) -> Value {
+    let mut ask = live_ask(limit_s);
+    ask["live"]["action"] = json!(action);
+    ask
+}
+
 /// A live run shows the board's other wired pins beside the checks', by
 /// the chip's name for each when sim86 gives it, and judges the checks'
 /// pins only.
@@ -3528,9 +3535,10 @@ async fn a_live_run_nobody_watches_is_stopped_and_a_new_run_replaces_the_one_bef
     assert_eq!(served.live_post(&third, "stop", json!({})).await.0, 200);
 }
 
-/// `ter run --sim sim86 --live`: the board's changes and what it prints,
-/// as they come, until the limit; then the verdicts, as `ter run` prints
-/// them, and the same exit status.
+/// `ter run --sim sim86 --live --check`: the board's changes and what it
+/// prints, as they come, until the limit; then the verdicts, as `ter run`
+/// prints them, and the same exit status. `--live` alone plays: the same
+/// run as it happens, and nothing judged or posted.
 #[cfg(unix)]
 #[tokio::test]
 async fn ter_run_live_prints_the_run_as_it_happens_then_the_verdicts() {
@@ -3539,7 +3547,7 @@ async fn ter_run_live_prints_the_run_as_it_happens_then_the_verdicts() {
 
     let o = m.ter_in(
         &server.uri(),
-        &["run", "--sim", "sim86", "--live", "--limit", "3"],
+        &["run", "--sim", "sim86", "--live", "--check", "--limit", "3"],
         &m.exercise(),
     );
 
@@ -3561,7 +3569,7 @@ async fn ter_run_live_prints_the_run_as_it_happens_then_the_verdicts() {
         "the verdicts come last: {out}"
     );
     assert!(out.contains("Posted attempt"), "{out}");
-    assert!(err.contains("The run ended (limit)"), "{err}");
+    assert!(err.contains("The run ended (checked)"), "{err}");
     assert_eq!(m.sim86_saw("got-stop").trim(), "stop");
     assert_eq!(posted(&server, "run").await.len(), 1);
 
@@ -3569,13 +3577,28 @@ async fn ter_run_live_prints_the_run_as_it_happens_then_the_verdicts() {
     std::fs::write(m.sim86_bin().join("live.jsonl"), live_before_the_checks()).unwrap();
     let o = m.ter_in(
         &server.uri(),
-        &["run", "--sim", "sim86", "--live", "--limit", "2"],
+        &["run", "--sim", "sim86", "--live", "--check", "--limit", "2"],
         &m.exercise(),
     );
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{out}");
     assert!(
         out.contains("GPIO3 high") && out.contains("nothing was scored or posted"),
+        "{out}"
+    );
+    assert_eq!(posted(&server, "run").await.len(), 1);
+
+    // A play run: the board as it happens, nothing judged or posted.
+    std::fs::write(m.sim86_bin().join("live.jsonl"), live_blinky()).unwrap();
+    let o = m.ter_in(
+        &server.uri(),
+        &["run", "--sim", "sim86", "--live", "--limit", "3"],
+        &m.exercise(),
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        out.contains("GPIO3 high") && out.contains("Play run over") && !out.contains("Heartbeat"),
         "{out}"
     );
     assert_eq!(posted(&server, "run").await.len(), 1);
@@ -4783,7 +4806,7 @@ async fn a_live_run_tells_the_page_of_the_checks_own_presses_in_board_time_order
     })
     .await;
     assert!(heard.is_ok(), "{seen:?}");
-    let b1 = |value: f64, t_ms: f64| json!({"input": {"part": "mcu", "name": "button", "value": value, "t_ms": t_ms}});
+    let b1 = |value: f64, t_ms: f64| json!({"input": {"part": "mcu", "name": "button", "value": value, "t_ms": t_ms, "by": "check"}});
     assert_eq!(
         seen,
         [
@@ -4797,6 +4820,115 @@ async fn a_live_run_tells_the_page_of_the_checks_own_presses_in_board_time_order
     served.live_post(&id, "stop", json!({})).await;
     let (_, before) = events.until("ended").await;
     assert!(!before.iter().any(|e| e == "input"), "{before:?}");
+}
+
+/// A play run is the learner's alone: none of check.yaml's inputs, and
+/// nothing posted. A check run drives the board by check.yaml, refuses
+/// the learner's inputs, and ends at its verdict.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_play_run_has_none_of_the_checks_inputs_and_a_check_run_ends_at_its_verdict() {
+    let server = site("0.1.0", run_answer()).await;
+    let check = "timeout_ms: 1500\nsetup:\n  - press: user_button\n    at_ms: 1000\n    hold_ms: 200\nassert:\n  - id: led-on\n    pin: user_led\n    is: high\n    after_ms: 1100\n";
+    let m = Machine::with_exercise(GOOD, &["hardware", "simulation"]).on_sim86(
+        check,
+        SIM86_NUCLEO,
+        SIM86_NUCLEO_PINS,
+        "button-toggle.json",
+    );
+    let live = [
+        r#"{"ev": "pin", "t_ns": 500000000, "net": "mcu.D13", "level": 0}"#,
+        r#"{"ev": "time", "t_ns": 900000000}"#,
+        r#"{"ev": "pin", "t_ns": 1000020000, "net": "mcu.D13", "level": 1}"#,
+        r#"{"ev": "time", "t_ns": 1150000000}"#,
+        r#"{"ev": "time", "t_ns": 1250000000}"#,
+        r#"{"ev": "time", "t_ns": 1600000000}"#,
+        &format!(
+            "{{\"ev\": \"recording\", {}",
+            &sim86_fixture("button-toggle.json").trim()[1..]
+        ),
+    ]
+    .join("\n");
+    std::fs::write(m.sim86_bin().join("live.jsonl"), format!("{live}\n")).unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_action(60, "watch")).await;
+    assert_eq!(
+        (status, v["error"]["code"].as_str()),
+        (400, Some("bad_request")),
+        "{v}"
+    );
+
+    // Play: no scenario, nothing posted.
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["action"], "play", "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let asked: Value = serde_json::from_str(&m.sim86_saw("got-live-request.json")).unwrap();
+    let scripted = asked["scenario"]["events"].as_array().map_or(0, Vec::len);
+    assert_eq!(scripted, 0, "{asked}");
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+    served.live_post(&id, "stop", json!({})).await;
+    let (_, before) = events.until("ended").await;
+    assert!(!before.iter().any(|e| e == "checks"), "{before:?}");
+    assert!(
+        posted(&server, "run").await.is_empty(),
+        "a play run posts nothing"
+    );
+
+    // Check: the learner's press is refused, the run ends once judged.
+    let (status, _, v) = served.run(live_action(60, "check")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["action"], "check", "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let asked: Value = serde_json::from_str(&m.sim86_saw("got-live-request.json")).unwrap();
+    assert_eq!(asked["scenario"]["events"].as_array().unwrap().len(), 2);
+    // sim86 is a second from its first event: the run is not over yet.
+    let mut events = LiveStream::open(&served, &id).await;
+    let (status, v) = served
+        .live_post(
+            &id,
+            "input",
+            json!({"part": "mcu", "name": "button", "value": 1}),
+        )
+        .await;
+    assert_eq!(
+        (status, v["error"]["code"].as_str()),
+        (409, Some("checking")),
+        "{v}"
+    );
+    let (ended, before) = events.until("ended").await;
+    assert_eq!(ended["reason"], "checked", "{ended}");
+    assert!(before.iter().any(|e| e == "checks"), "{before:?}");
+    assert_eq!(posted(&server, "run").await.len(), 1);
+}
+
+/// A play run takes the learner's own inputs, as a run with no action does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_play_run_takes_the_learners_inputs() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = controls_machine(SIM86_CONTROLS_BOARD);
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("pin").await;
+    let (status, v) = served
+        .live_post(
+            &id,
+            "input",
+            json!({"part": "ldr1", "name": "lux", "value": 500}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (event, _) = events.until("input").await;
+    assert_eq!(event["by"], Value::Null, "the learner's own: {event}");
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    assert!(posted(&server, "run").await.is_empty());
 }
 
 /// A heartbeat check longer than the 10 s sim86 holds of a net.
@@ -6183,7 +6315,7 @@ async fn check_yaml_sets_an_hcsr04s_distance_by_its_old_name() {
     let (event, _) = events.until("input").await;
     assert_eq!(
         event,
-        json!({"part": "us1", "name": "distance", "value": 30.0, "t_ms": 1000.0})
+        json!({"part": "us1", "name": "distance", "value": 30.0, "t_ms": 1000.0, "by": "check"})
     );
     served.live_post(&id, "stop", json!({})).await;
     events.until("ended").await;
