@@ -834,6 +834,7 @@ fn self_update_with_no_rustup_uses_the_cargo_there_and_never_a_nightly_one() {
 
     let out = m.self_update(&["--json"], &[]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    // With no rustup there is no `+stable` to ask for: plain cargo.
     assert!(
         m.log().contains("cargo install ter-cli --locked --force\n"),
         "{}",
