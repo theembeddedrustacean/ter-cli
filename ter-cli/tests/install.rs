@@ -866,3 +866,97 @@ fn self_update_with_no_rustup_uses_the_cargo_there_and_never_a_nightly_one() {
     );
     assert!(!m.log().contains("install ter-cli"), "{}", m.log());
 }
+
+/// A site whose oldest accepted ter is 99.0.0.
+fn site_needing_a_newer_ter() -> String {
+    serve(|path| {
+        if path.starts_with("/api/method/ter_courses.api.ping") {
+            (
+                200,
+                r#"{"message": {"ok": true, "user": "learner@example.com", "server_time": "2026-12-01T12:00:00", "min_supported_version": "99.0.0", "latest_version": "99.0.0", "download_url": null, "premium": true}}"#.into(),
+            )
+        } else {
+            (
+                401,
+                r#"{"message": {"error": {"code": "token_invalid", "message": "No valid device token on this request."}}}"#.into(),
+            )
+        }
+    })
+}
+
+#[test]
+fn a_ter_the_site_finds_too_old_offers_to_update_itself() {
+    let site = site_needing_a_newer_ter();
+    let env = [("TER_SITE_URL", site.as_str()), ("TER_TOKEN", "good-token")];
+    let refused = "older than the oldest version the site accepts (99.0.0). Run `ter self-update`.";
+
+    // Enter: ter is updated, and the learner runs their command again.
+    let m = Machine::new();
+    let out = m.at_terminal(&["connect", "WXYZ-1234"], &env, "\n");
+    let shown = text(&out.stderr);
+    assert!(!out.status.success(), "{shown}");
+    assert!(shown.contains(refused), "{shown}");
+    assert!(shown.contains("Update now? [Y/n]"), "{shown}");
+    assert!(
+        shown.contains("ter is now 9.1.0. Run your command again."),
+        "{shown}"
+    );
+    let log = m.log();
+    assert!(
+        log.contains("cargo +stable install ter-cli --locked --force\n"),
+        "{log}"
+    );
+    assert!(log.contains("new ter install --update\n"), "{log}");
+
+    // n: refused as before, nothing installed.
+    let m = Machine::new();
+    let out = m.at_terminal(&["connect", "WXYZ-1234"], &env, "n\n");
+    let shown = text(&out.stderr);
+    assert!(!out.status.success());
+    assert!(shown.contains(refused), "{shown}");
+    assert!(!shown.contains("Run your command again"), "{shown}");
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+
+    // --json, even at a terminal: the error answer only.
+    let m = Machine::new();
+    let out = m.at_terminal(&["connect", "WXYZ-1234", "--json"], &env, "\n");
+    assert!(!out.status.success());
+    assert!(
+        !text(&out.stderr).contains("[Y/n]"),
+        "{}",
+        text(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "outdated");
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+
+    // Nobody to ask: the message as before, nothing installed.
+    let m = Machine::new();
+    let ter = m.cargo_ter();
+    let dir = tempfile::tempdir().unwrap();
+    let out = m.run(&ter, dir.path(), &["connect", "WXYZ-1234"], &[], &env);
+    assert!(!out.status.success());
+    let said = text(&out.stderr);
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.contains(refused), "{said}");
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+
+    // --yes: updated without asking.
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["connect", "WXYZ-1234"],
+        &["--yes"],
+        &env,
+    );
+    assert!(!out.status.success());
+    let said = text(&out.stderr);
+    assert!(!said.contains("[Y/n]"), "{said}");
+    assert!(said.contains("Run your command again."), "{said}");
+    assert!(
+        m.log()
+            .contains("cargo +stable install ter-cli --locked --force"),
+        "{}",
+        m.log()
+    );
+}

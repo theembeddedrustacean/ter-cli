@@ -53,9 +53,9 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
-    /// Answer yes to what ter would ask: install stable Rust for `ter
-    /// self-update`, and let xiao-generate install what a `ter new`
-    /// project needs.
+    /// Answer yes to what ter would ask: update ter when the site needs a
+    /// newer one, install stable Rust for `ter self-update`, and let
+    /// xiao-generate install what a `ter new` project needs.
     #[arg(long, global = true)]
     yes: bool,
 
@@ -446,6 +446,11 @@ async fn main() -> ExitCode {
     let notice = !matches!(cli.command, Command::Doctor { .. });
     let code = match run(cli.command, cli.json, cli.yes).await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.code == "outdated" && self_update::may_offer(cli.json, cli.yes) => {
+            print_error(&err, false);
+            self_update::offer(cli.yes).await;
+            ExitCode::FAILURE
+        }
         Err(err) => {
             print_error(&err, cli.json);
             ExitCode::FAILURE
@@ -459,7 +464,7 @@ async fn main() -> ExitCode {
 
 async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
     match command {
-        Command::SelfUpdate => self_update::run(json, yes).await,
+        Command::SelfUpdate => self_update::run(json, yes).await.map(|_| ()),
         Command::Login { no_browser } => {
             let session = Session::open()?;
             login::login(&session, json, !no_browser).await

@@ -20,7 +20,7 @@ use serde_json::Value;
 use ter_gen::install as plan;
 
 use crate::install::{cargo_install, execute, rustup_stable};
-use crate::output::{CliError, ask_yes, can_ask, print_json};
+use crate::output::{CliError, ask_yes, can_ask, print_error, print_json};
 
 const PACKAGE: &str = "ter-cli";
 
@@ -50,7 +50,31 @@ struct Answer {
     tools: Option<Value>,
 }
 
-pub async fn run(json: bool, yes: bool) -> Result<(), CliError> {
+/// Whether a command the site refused as too old may offer to update ter:
+/// not `--json`, and ter may ask or `--yes` answered. Not on Windows, where
+/// a running ter cannot be replaced.
+pub fn may_offer(json: bool, yes: bool) -> bool {
+    !json && !cfg!(windows) && (yes || can_ask(json))
+}
+
+/// After the site refused this ter as too old: ask (unless `--yes`) and
+/// update it, then tell the learner to run their command again.
+pub async fn offer(yes: bool) {
+    if !yes && !ask_yes("Update now?") {
+        return;
+    }
+    match run(false, yes).await {
+        Ok(Some(new)) if !plan::same_version(&new, env!("CARGO_PKG_VERSION")) => {
+            eprintln!("ter is now {new}. Run your command again.");
+        }
+        Ok(_) => {}
+        Err(err) => print_error(&err, false),
+    }
+}
+
+/// `ter self-update`; the version ter is at after it, when it was cargo's
+/// to update.
+pub async fn run(json: bool, yes: bool) -> Result<Option<String>, CliError> {
     let old = env!("CARGO_PKG_VERSION").to_string();
     let home = cargo_home();
     let record = home
@@ -120,7 +144,7 @@ pub async fn run(json: bool, yes: bool) -> Result<(), CliError> {
     if json {
         print_json(&answer);
     }
-    Ok(())
+    Ok(answer.rebuilt.and(answer.new))
 }
 
 fn tell(json: bool, answer: Answer, text: &str) -> Answer {

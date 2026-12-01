@@ -15,7 +15,8 @@ ter needs Rust 1.98 or newer, so run `rustup update` first.
 
 To update ter later, run `ter self-update`: when crates.io has a newer
 ter it runs that same command, then it updates the tools ter installed
-(`ter install --update`). `--yes` answers its questions.
+(`ter install --update`). When the site needs a newer ter than yours,
+ter offers to update itself. `--yes` answers its questions.
 
 ## Quick start
 
