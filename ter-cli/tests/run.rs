@@ -4931,6 +4931,43 @@ async fn a_play_run_takes_the_learners_inputs() {
     assert!(posted(&server, "run").await.is_empty());
 }
 
+/// check.yaml's set to null takes a ranger's object away: sent as the
+/// event the catalog names for it, `{"distance_cm": null}`, at the start
+/// and in the scenario alike, for a ranger whose input has no old name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_null_set_takes_a_grove_rangers_object_away() {
+    let server = site("0.1.0", run_answer()).await;
+    let board = r#"{"name": "ter-grove-ranger",
+ "parts": [{"id": "mcu", "type": "XiaoESP32C3", "firmware": "fw.bin"},
+           {"id": "us1", "type": "GroveUltrasonicRanger"}],
+ "wires": [["mcu.D2", "us1.SIG"]]}"#;
+    let m = controls_machine(board);
+    let check = "timeout_ms: 3000\nsetup:\n  - set: dist\n    value: null\n    at_ms: 0\n  - set: dist\n    value: 50\n    at_ms: 1000\n  - set: dist\n    value: null\n    at_ms: 2000\nassert:\n  - id: boot\n    serial_contains: \"ESP-ROM:esp32c3\"\n    within_ms: 900\n";
+    std::fs::write(m.exercise().join("check.yaml"), check).unwrap();
+    std::fs::write(
+        m.exercise().join("sim86/pins.json"),
+        r#"{"user_led": "mcu.D1", "dist": {"part": "us1", "input": "distance"}}"#,
+    )
+    .unwrap();
+    m.json(&server.uri(), &["run", "--sim", "sim86"]);
+    let to_us1: Vec<Value> = sim86_events(&m)
+        .into_iter()
+        .filter(|e| e["part"] == "us1" && e["t_ns"] == 0)
+        .map(|e| e["action"].clone())
+        .collect();
+    assert_eq!(to_us1, [json!(r#"{"distance_cm": null}"#)]);
+    let scenario: Value =
+        serde_json::from_str(m.sim86_saw("scenarios").lines().next().unwrap()).unwrap();
+    assert_eq!(
+        scenario["events"],
+        json!([
+            {"at": "1000ms", "env": {"part": "us1", "input": "distance", "value": 50.0}},
+            {"at": "2000ms", "env": {"part": "us1", "action": r#"{"distance_cm": null}"#}},
+        ])
+    );
+}
+
 /// A heartbeat check longer than the 10 s sim86 holds of a net.
 const SIM86_LONG_CHECK: &str = "\
 timeout_ms: 13500
@@ -5529,6 +5566,7 @@ const SIM86_CONTROLS_CATALOG: &str = r#"{
  "Ldr": {"name": "Photoresistor (LDR)", "description": "R = 15 k (lux/10)^-0.7.", "inputs": [{"default": 100.0, "label": "Light", "max": 10000.0, "min": 0.1, "name": "lux", "step": 0.1, "unit": "lux"}]},
  "Potentiometer": {"name": "Potentiometer", "inputs": [{"default": 0.5, "label": "Position", "max": 1.0, "min": 0.0, "name": "position", "step": 0.01, "unit": ""}]},
  "HCSR04": {"name": "Ultrasonic ranger HC-SR04", "description": "Power VCC from 5 V, ground GND, drive TRIG from an MCU output and bring ECHO to an MCU input through a divider (ECHO is 5 V). Input distance 2..400 cm (or event {\"distance_cm\": 2..400}) sets the target; config.distance_cm sets it at start, {\"distance_cm\": null} removes it (no echo).", "inputs": [{"default": 100.0, "label": "Distance", "max": 400.0, "min": 2.0, "name": "distance", "step": 1.0, "unit": "cm"}]},
+ "GroveUltrasonicRanger": {"name": "Ultrasonic ranger, one signal pin (Grove)", "description": "Wire VCC, GND and SIG to one MCU pin. Input distance 2..350 cm; event {\"distance_cm\": null} removes the target (no echo). config.distance_cm sets the target at start.", "inputs": [{"default": 100.0, "label": "Distance", "max": 350.0, "min": 2.0, "name": "distance", "step": 1.0, "unit": "cm"}]},
  "Fan": {"name": "Fan", "description": "Event: {\"speed_rpm\": 0..5000} sets its speed."},
  "Keypad4x4": {"name": "Keypad 4x4", "description": "Event: {\"pressed\":\"<keys>\"} gives the complete set of held keys, e.g. \"1A\" or \"\" to release all."}
 }"#;

@@ -521,7 +521,8 @@ def inputs_of(kind, entry):
     """A part's inputs, by name: the catalog's, and the one its event sets.
     A catalog input whose old name (RENAMED) is the event's is that input,
     listing the old name in "was"; it may be null when the description
-    says the event takes null, sent then as that event ("null_event")."""
+    says the event takes null, by its name, an old one or its name with a
+    unit, sent then as that event ("null_event")."""
     text = (entry or {}).get("description") or ""
     specs = {
         str(s["name"]): dict(s) for s in (entry or {}).get("inputs") or [] if isinstance(s, dict) and s.get("name")
@@ -530,7 +531,9 @@ def inputs_of(kind, entry):
         if new in specs and old not in specs:
             specs[new].setdefault("was", []).append(old)
     for name, spec in specs.items():
-        for event in [name] + spec.get("was", []):
+        # The event may name the input with its unit ("distance_cm").
+        units = [f"{name}_{unit}" for unit in sorted(UNITS)]
+        for event in [name] + spec.get("was", []) + units:
             if re.search(r'\{\s*"' + re.escape(event) + r'"\s*:\s*null\s*\}', text):
                 spec["nullable"], spec["null_event"] = True, event
                 break
