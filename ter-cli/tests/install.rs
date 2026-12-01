@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,8 +17,10 @@ use serde_json::Value;
 /// is there and there is no `--force`; `ter-cli` is a new ter in cargo's
 /// bin folder, which logs what it is asked. rustup keeps its installed
 /// targets, components and toolchains in files. Every call is logged.
+/// crates.io's index lists the same newest ter-cli as cargo installs.
 struct Machine {
     root: tempfile::TempDir,
+    index: String,
 }
 
 const CARGO: &str = r#"#!/bin/sh
@@ -72,7 +76,16 @@ esac
 impl Machine {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let m = Self { root };
+        let fake = root.path().to_path_buf();
+        let site = serve(move |_| {
+            let newest = std::fs::read_to_string(fake.join("newest-ter-cli"))
+                .unwrap_or_else(|_| "9.1.0".into());
+            (200, index(newest.trim()))
+        });
+        let m = Self {
+            root,
+            index: format!("{site}/te/r-/ter-cli"),
+        };
         std::fs::create_dir_all(m.bin()).unwrap();
         m.program("cargo", CARGO);
         m.program("rustup", RUSTUP);
@@ -120,8 +133,8 @@ impl Machine {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Output {
-        Command::new(ter)
-            .args(command)
+        let mut cmd = Command::new(ter);
+        cmd.args(command)
             .args(args)
             .current_dir(dir)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin().display()))
@@ -131,10 +144,10 @@ impl Machine {
             .env("TER_KEYCHAIN", "off")
             .env("TER_CONFIG_DIR", self.root.path().join("config"))
             .env("TER_TOOLS_DIR", self.tools())
+            .env("TER_CRATES_INDEX", &self.index)
             .env_remove("SIM86_API_KEY")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap()
+            .envs(env.iter().copied());
+        busy_retry(|| cmd.output())
     }
 
     /// cargo's bin folder, where `cargo install` puts what it installs.
@@ -173,6 +186,62 @@ impl Machine {
     fn tools(&self) -> PathBuf {
         self.root.path().join("tools")
     }
+}
+
+/// `start` again while Linux says the program is busy: a test thread that
+/// forked while another wrote a program keeps it open for writing until
+/// its child runs.
+fn busy_retry<T>(mut start: impl FnMut() -> std::io::Result<T>) -> T {
+    for _ in 0..100 {
+        match start() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    start().unwrap()
+}
+
+/// A web server on this machine: every request gets the status and JSON
+/// body `answer` gives for its path. Returns its address.
+fn serve(answer: impl Fn(&str) -> (u16, String) + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).ok();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, body) = answer(&path);
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .ok();
+        }
+    });
+    url
+}
+
+/// ter-cli's file in crates.io's sparse index, `newest` the newest release:
+/// a yanked and a prerelease version above it do not count.
+fn index(newest: &str) -> String {
+    [
+        r#"{"name":"ter-cli","vers":"0.1.0","deps":[],"cksum":"x","features":{},"yanked":false}"#.to_string(),
+        format!(r#"{{"name":"ter-cli","vers":"{newest}","deps":[],"cksum":"x","features":{{}},"yanked":false}}"#),
+        r#"{"name":"ter-cli","vers":"99.0.0","deps":[],"cksum":"x","features":{},"yanked":true}"#.to_string(),
+        r#"{"name":"ter-cli","vers":"98.0.0-rc.1","deps":[],"cksum":"x","features":{},"yanked":false}"#.to_string(),
+    ]
+    .join("\n")
 }
 
 /// Plays Python, the one on the PATH and, once `-m venv` has copied it,
@@ -569,6 +638,70 @@ fn self_update_reinstalls_ter_on_stable_then_updates_the_tools() {
         said.contains(&format!("ter {} -> 9.9.9", env!("CARGO_PKG_VERSION"))),
         "{said}"
     );
+}
+
+#[test]
+fn self_update_builds_nothing_when_ter_is_the_newest_release() {
+    let m = Machine::new();
+    // No stable toolchain either: nothing is downloaded for nothing.
+    std::fs::write(m.root.path().join("toolchains"), "esp\n").unwrap();
+    std::fs::write(
+        m.root.path().join("newest-ter-cli"),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .unwrap();
+
+    let out = m.self_update(&["--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    assert!(!log.contains("install ter-cli"), "{log}");
+    assert!(!log.contains("toolchain install"), "{log}");
+    assert!(
+        text(&out.stderr).contains(&format!(
+            "ter {} is the newest release.",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{}",
+        text(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "cargo");
+    assert_eq!(v["new"], v["old"]);
+    assert_eq!(v["rebuilt"], false);
+    assert_eq!(v["command"], "ter install --update");
+    // This ter's own `ter install --update` answered.
+    assert!(v["tools"].is_object(), "{v}");
+}
+
+#[test]
+fn self_update_builds_a_newer_release() {
+    let m = Machine::new();
+    let out = m.self_update(&["--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        m.log()
+            .contains("cargo +stable install ter-cli --locked --force\n"),
+        "{}",
+        m.log()
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["new"], "9.1.0");
+    assert_eq!(v["rebuilt"], true);
+}
+
+#[test]
+fn self_update_that_cannot_ask_crates_io_lets_cargo_skip_a_current_ter() {
+    let m = Machine::new();
+    let out = m.self_update(&[], &[("TER_CRATES_INDEX", "http://127.0.0.1:1/ter-cli")]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    assert!(
+        log.contains("cargo +stable install ter-cli --locked\n"),
+        "{log}"
+    );
+    assert!(!log.contains("--force"), "{log}");
+    let said = text(&out.stdout);
+    assert_eq!(said.matches("Could not ask crates.io").count(), 1, "{said}");
 }
 
 #[test]

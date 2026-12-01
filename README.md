@@ -13,8 +13,9 @@ cargo +stable install ter-cli --locked --force
 
 ter needs Rust 1.98 or newer, so run `rustup update` first.
 
-To update ter later, run `ter self-update`: it runs that same command,
-then updates the tools ter installed (`ter install --update`).
+To update ter later, run `ter self-update`: when crates.io has a newer
+ter it runs that same command, then it updates the tools ter installed
+(`ter install --update`).
 
 ## Quick start
 

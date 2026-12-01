@@ -1,15 +1,20 @@
 //! `ter self-update`.
 //!
-//! A ter that cargo installed is installed again, the newest release from
-//! crates.io, with `cargo +stable install ter-cli --locked --force`: on
-//! rustup's stable toolchain, which is installed first if rustup has none;
-//! with no rustup, on the cargo there is, never a nightly one. The new ter
-//! then updates the tools ter installed (`ter install --update`). A ter
-//! that cargo did not install is told what to run.
+//! A ter that cargo installed asks crates.io for the newest release. When
+//! that is this ter, nothing is built; when it is newer, ter is installed
+//! again with `cargo +stable install ter-cli --locked --force`: on rustup's
+//! stable toolchain, which is installed first if rustup has none; with
+//! no rustup, on the cargo there is, never a nightly one. When
+//! crates.io cannot be asked, cargo installs without `--force`, so it
+//! builds only a newer ter. Then the tools ter installed are updated (`ter
+//! install --update`). A ter that cargo did not install is told what to
+//! run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use semver::Version;
 use serde::Serialize;
 use serde_json::Value;
 use ter_gen::install as plan;
@@ -18,6 +23,10 @@ use crate::install::{cargo_install, execute, rustup_stable};
 use crate::output::{CliError, print_json};
 
 const PACKAGE: &str = "ter-cli";
+
+/// ter-cli's file in crates.io's sparse index: one line of JSON per
+/// release. `TER_CRATES_INDEX` names another file (the tests' own).
+const INDEX: &str = "https://index.crates.io/te/r-/ter-cli";
 
 /// The one command that installs or updates ter, everywhere ter names it.
 pub const COMMAND: &str = "cargo +stable install ter-cli --locked --force";
@@ -32,12 +41,16 @@ struct Answer {
     new: Option<String>,
     /// What was run, or what to run.
     command: String,
+    /// Whether cargo built ter again; false when this ter was already the
+    /// newest release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rebuilt: Option<bool>,
     /// What `ter install --update` of the new ter answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Value>,
 }
 
-pub fn run(json: bool) -> Result<(), CliError> {
+pub async fn run(json: bool) -> Result<(), CliError> {
     let old = env!("CARGO_PKG_VERSION").to_string();
     let home = cargo_home();
     let record = home
@@ -64,6 +77,7 @@ pub fn run(json: bool) -> Result<(), CliError> {
                     old,
                     new: None,
                     command: COMMAND.into(),
+                    rebuilt: None,
                     tools: None,
                 },
                 &format!(
@@ -78,13 +92,14 @@ pub fn run(json: bool) -> Result<(), CliError> {
                 old,
                 new: None,
                 command: COMMAND.into(),
+                rebuilt: None,
                 tools: None,
             },
             &format!(
                 "Windows cannot replace ter while it runs. Close this terminal, open a new one and run:\n\n    {COMMAND}\n    ter install --update\n"
             ),
         ),
-        Some(_) if cargos => update(&old, bin.as_deref().unwrap_or(Path::new(".")), json)?,
+        Some(_) if cargos => update(&old, bin.as_deref().unwrap_or(Path::new(".")), json).await?,
         _ => tell(
             json,
             Answer {
@@ -92,6 +107,7 @@ pub fn run(json: bool) -> Result<(), CliError> {
                 old,
                 new: None,
                 command: COMMAND.into(),
+                rebuilt: None,
                 tools: None,
             },
             &format!(
@@ -112,8 +128,9 @@ fn tell(json: bool, answer: Answer, text: &str) -> Answer {
     answer
 }
 
-/// Install ter again with cargo, then have the new ter update the tools.
-fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
+/// Install ter again with cargo when crates.io has a newer one, then have
+/// the new ter update the tools.
+async fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
     let say = |line: String| {
         if json {
             eprintln!("{line}");
@@ -124,71 +141,53 @@ fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
     let fail = |m: String| CliError::new("update_failed", m);
     // Out of any project, whose toolchain file could pick the toolchain.
     let dir = std::env::temp_dir();
-    let stable = match rustup_stable() {
-        Some(true) => true,
-        Some(false) => {
-            let install = plan::Cmd {
-                program: "rustup".into(),
-                args: ["toolchain", "install", "stable", "--profile", "minimal"]
-                    .map(String::from)
-                    .to_vec(),
-            };
-            say(format!(
-                "rustup has no stable toolchain, and ter is built with stable Rust: installing it with `{install}`."
-            ));
-            execute(&install, &dir, json)?;
-            true
+    let new_ter = bin.join(format!("ter{}", std::env::consts::EXE_SUFFIX));
+
+    let newest = newest_release().await;
+    let running = Version::parse(old).ok();
+    let (new, command, rebuilt) = match &newest {
+        Ok(newest) if running.as_ref().is_some_and(|r| newest <= r) => {
+            say(format!("ter {old} is the newest release."));
+            (old.to_string(), "ter install --update".to_string(), false)
         }
-        None => {
-            let cargo = plan::find_program("cargo").ok_or_else(|| {
-                fail(format!(
-                    "Neither rustup nor cargo is installed. Install Rust from https://rustup.rs, then run `{COMMAND}`."
-                ))
-            })?;
-            let said = Command::new(&cargo)
+        _ => {
+            if let Err(why) = &newest {
+                say(format!(
+                    "Could not ask crates.io for the newest ter ({why}), so cargo builds ter only if it finds a newer one."
+                ));
+            }
+            let stable = stable_toolchain(&dir, json)?;
+            let force = newest.is_ok();
+            let args: &[&str] = if force {
+                &[PACKAGE, "--locked", "--force"]
+            } else {
+                &[PACKAGE, "--locked"]
+            };
+            let cmd = cargo_install(stable, args);
+            say(format!("Updating ter {old}: `{cmd}`"));
+            execute(&cmd, &dir, json)?;
+
+            let new = Command::new(&new_ter)
                 .arg("--version")
                 .stdin(Stdio::null())
                 .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            if said.contains("nightly") {
-                return Err(fail(format!(
-                    "The only cargo here is a nightly one ({said}), and ter is installed with stable Rust only. Install rustup from https://rustup.rs, then run `ter self-update` again."
-                )));
+                .ok()
+                .and_then(|o| plan::version(&String::from_utf8_lossy(&o.stdout)))
+                .ok_or_else(|| {
+                    fail(format!(
+                        "cargo said it installed ter, and {} does not run.",
+                        new_ter.display()
+                    ))
+                })?;
+            let same = plan::same_version(&new, old);
+            if same {
+                say(format!("ter {old}: already current"));
+            } else {
+                say(format!("ter {old} -> {new}"));
             }
-            say(format!(
-                "rustup is not installed, so ter cannot ask for stable Rust: it uses the cargo it finds ({}).",
-                if said.is_empty() {
-                    "its version unknown"
-                } else {
-                    &said
-                }
-            ));
-            false
+            (new, cmd.to_string(), force || !same)
         }
     };
-    let cmd = cargo_install(stable, &[PACKAGE, "--locked", "--force"]);
-    say(format!("Updating ter {old}: `{cmd}`"));
-    execute(&cmd, &dir, json)?;
-
-    let new_ter = bin.join(format!("ter{}", std::env::consts::EXE_SUFFIX));
-    let new = Command::new(&new_ter)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|o| plan::version(&String::from_utf8_lossy(&o.stdout)))
-        .ok_or_else(|| {
-            fail(format!(
-                "cargo said it installed ter, and {} does not run.",
-                new_ter.display()
-            ))
-        })?;
-    if plan::same_version(&new, old) {
-        say(format!("ter {old}: already current"));
-    } else {
-        say(format!("ter {old} -> {new}"));
-    }
 
     say("Updating the tools ter installed: `ter install --update`".into());
     let mut tools = Command::new(&new_ter);
@@ -214,29 +213,126 @@ fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
             .map_err(|e| fail(format!("Could not run {}: {e}", new_ter.display())))?;
         (status.success(), None)
     };
+    let answer = Answer {
+        source: "cargo",
+        old: old.into(),
+        new: Some(new),
+        command,
+        rebuilt: Some(rebuilt),
+        tools: answer,
+    };
     if !ok {
         let mut err = fail(format!(
-            "ter is updated to {new}, and not every tool it installed is: run `ter install --update` again."
+            "ter is updated to {}, and not every tool it installed is: run `ter install --update` again.",
+            answer.new.as_deref().unwrap_or(old)
         ));
         if json {
-            print_json(&Answer {
-                source: "cargo",
-                old: old.into(),
-                new: Some(new),
-                command: cmd.to_string(),
-                tools: answer,
-            });
+            print_json(&answer);
             err.in_json_answer = true;
         }
         return Err(err);
     }
-    Ok(Answer {
-        source: "cargo",
-        old: old.into(),
-        new: Some(new),
-        command: cmd.to_string(),
-        tools: answer,
-    })
+    Ok(answer)
+}
+
+/// Whether cargo is to run on rustup's stable toolchain. rustup with no
+/// stable gets it. With no rustup, the cargo there is, unless it is a
+/// nightly one.
+fn stable_toolchain(dir: &Path, json: bool) -> Result<bool, CliError> {
+    let fail = |m: String| CliError::new("update_failed", m);
+    match rustup_stable() {
+        Some(true) => Ok(true),
+        Some(false) => {
+            let install = plan::Cmd {
+                program: "rustup".into(),
+                args: ["toolchain", "install", "stable", "--profile", "minimal"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            let line = format!(
+                "rustup has no stable toolchain, and ter is built with stable Rust: installing it with `{install}`."
+            );
+            if json {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+            execute(&install, dir, json)?;
+            Ok(true)
+        }
+        None => {
+            let cargo = plan::find_program("cargo").ok_or_else(|| {
+                fail(format!(
+                    "Neither rustup nor cargo is installed. Install Rust from https://rustup.rs, then run `{COMMAND}`."
+                ))
+            })?;
+            let said = Command::new(&cargo)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if said.contains("nightly") {
+                return Err(fail(format!(
+                    "The only cargo here is a nightly one ({said}), and ter is installed with stable Rust only. Install rustup from https://rustup.rs, then run `ter self-update` again."
+                )));
+            }
+            let line = format!(
+                "rustup is not installed, so ter cannot ask for stable Rust: it uses the cargo it finds ({}).",
+                if said.is_empty() {
+                    "its version unknown"
+                } else {
+                    &said
+                }
+            );
+            if json {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// The newest release of ter on crates.io, or why it could not be asked.
+async fn newest_release() -> Result<Version, String> {
+    let url = std::env::var("TER_CRATES_INDEX")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| INDEX.into());
+    let http = reqwest::Client::builder()
+        .user_agent(concat!(
+            "ter-cli/",
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("CARGO_PKG_REPOSITORY"),
+            ")"
+        ))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let text = http
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    newest_in(&text).ok_or_else(|| "it lists no release".into())
+}
+
+/// The newest release an index file lists: not yanked, not a prerelease.
+fn newest_in(index: &str) -> Option<Version> {
+    index
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|release| !release["yanked"].as_bool().unwrap_or(false))
+        .filter_map(|release| Version::parse(release["vers"].as_str()?).ok())
+        .filter(|v| v.pre.is_empty())
+        .max()
 }
 
 fn cargo_home() -> Option<PathBuf> {

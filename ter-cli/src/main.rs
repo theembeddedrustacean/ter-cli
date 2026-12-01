@@ -276,7 +276,8 @@ enum Command {
         update: bool,
     },
     /// Update ter to the newest release (`cargo +stable install ter-cli
-    /// --locked --force`), then the tools ter installed.
+    /// --locked --force`, only when crates.io has a newer one), then the
+    /// tools ter installed.
     SelfUpdate,
 }
 
@@ -455,7 +456,7 @@ async fn main() -> ExitCode {
 
 async fn run(command: Command, json: bool) -> Result<(), CliError> {
     match command {
-        Command::SelfUpdate => self_update::run(json),
+        Command::SelfUpdate => self_update::run(json).await,
         Command::Login { no_browser } => {
             let session = Session::open()?;
             login::login(&session, json, !no_browser).await
