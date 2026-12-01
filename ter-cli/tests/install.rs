@@ -3,11 +3,12 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -167,9 +168,9 @@ impl Machine {
         );
     }
 
-    /// `ter self-update` of a ter that cargo installed: this ter, copied
-    /// into cargo's bin folder and recorded as cargo records it.
-    fn self_update(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+    /// A ter that cargo installed: this ter, copied into cargo's bin
+    /// folder and recorded as cargo records it.
+    fn cargo_ter(&self) -> PathBuf {
         std::fs::create_dir_all(self.cargo_bin()).unwrap();
         let ter = self.cargo_bin().join("ter");
         std::fs::copy(env!("CARGO_BIN_EXE_ter"), &ter).unwrap();
@@ -178,8 +179,35 @@ impl Machine {
             r#"{"installs": {"ter-cli 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)": {"bins": ["ter"]}}}"#,
         )
         .unwrap();
+        ter
+    }
+
+    /// `ter self-update` of a ter that cargo installed.
+    fn self_update(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let ter = self.cargo_ter();
         let dir = tempfile::tempdir().unwrap();
         self.run(&ter, dir.path(), &["self-update"], args, env)
+    }
+
+    /// `command` of a ter that cargo installed, at a terminal where the
+    /// learner types `typed`: stdout is captured, `stderr` holds what the
+    /// terminal showed.
+    fn at_terminal(&self, command: &[&str], env: &[(&str, &str)], typed: &str) -> Output {
+        let ter = self.cargo_ter();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&ter);
+        cmd.args(command)
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin().display()))
+            .env("FAKE", self.root.path())
+            .env("HOME", self.root.path())
+            .env("CARGO_HOME", self.root.path().join("cargo-home"))
+            .env("TER_KEYCHAIN", "off")
+            .env("TER_CONFIG_DIR", self.root.path().join("config"))
+            .env("TER_TOOLS_DIR", self.tools())
+            .env("TER_CRATES_INDEX", &self.index)
+            .envs(env.iter().copied());
+        terminal(cmd, typed)
     }
 
     /// ter's own tools folder on this machine.
@@ -242,6 +270,46 @@ fn index(newest: &str) -> String {
         r#"{"name":"ter-cli","vers":"98.0.0-rc.1","deps":[],"cksum":"x","features":{},"yanked":false}"#.to_string(),
     ]
     .join("\n")
+}
+
+/// Run `cmd` with its stdin and stderr on a new terminal, where `typed` is
+/// typed. Its `stderr` is what the terminal showed, typing included.
+fn terminal(mut cmd: Command, typed: &str) -> Output {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = OwnedFd::from(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap(),
+    );
+    let mut master = std::fs::File::from(master);
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .stdout(Stdio::piped());
+    let child = busy_retry(|| cmd.spawn());
+    // The command's own copies are the last: the terminal closes with it.
+    drop(cmd);
+    master.write_all(typed.as_bytes()).unwrap();
+    let shown = std::thread::spawn(move || {
+        let mut shown = Vec::new();
+        let mut buf = [0; 4096];
+        // Linux says EIO once every program on the terminal has left.
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            shown.extend_from_slice(&buf[..n]);
+        }
+        shown
+    });
+    let mut out = child.wait_with_output().unwrap();
+    out.stderr = shown.join().unwrap();
+    out
 }
 
 /// Plays Python, the one on the PATH and, once `-m venv` has copied it,
@@ -612,11 +680,12 @@ fn update_upgrades_ters_sim86_package() {
 #[test]
 fn self_update_reinstalls_ter_on_stable_then_updates_the_tools() {
     let m = Machine::new();
-    // rustup with no stable toolchain: it is installed first.
+    // rustup with no stable toolchain: it is installed first, as --yes
+    // answered.
     std::fs::write(m.root.path().join("toolchains"), "esp\n").unwrap();
     std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
 
-    let out = m.self_update(&[], &[]);
+    let out = m.self_update(&["--yes"], &[]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let log = m.log();
     let ran: Vec<_> = log
@@ -633,7 +702,7 @@ fn self_update_reinstalls_ter_on_stable_then_updates_the_tools() {
         "{log}"
     );
     let said = text(&out.stdout);
-    assert!(said.contains("rustup has no stable toolchain"), "{said}");
+    assert!(said.contains("Installing stable Rust"), "{said}");
     assert!(
         said.contains(&format!("ter {} -> 9.9.9", env!("CARGO_PKG_VERSION"))),
         "{said}"
@@ -702,6 +771,60 @@ fn self_update_that_cannot_ask_crates_io_lets_cargo_skip_a_current_ter() {
     assert!(!log.contains("--force"), "{log}");
     let said = text(&out.stdout);
     assert_eq!(said.matches("Could not ask crates.io").count(), 1, "{said}");
+}
+
+#[test]
+fn self_update_asks_before_downloading_stable_rust() {
+    let stable = "rustup toolchain install stable --profile minimal";
+    let no_stable = || {
+        let m = Machine::new();
+        std::fs::write(m.root.path().join("toolchains"), "esp\n").unwrap();
+        m
+    };
+
+    // Nobody to ask: nothing is downloaded, the learner is told what to run.
+    let m = no_stable();
+    let out = m.self_update(&[], &[]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains(stable), "{}", text(&out.stderr));
+    assert!(!m.log().contains("toolchain install"), "{}", m.log());
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+
+    // At a terminal, no.
+    let m = no_stable();
+    let out = m.at_terminal(&["self-update"], &[], "n\n");
+    let shown = text(&out.stderr);
+    assert!(!out.status.success(), "{shown}");
+    assert!(
+        shown.contains(
+            "which is not installed (a download of a few hundred MB). Install it now? [Y/n]"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains(stable), "{shown}");
+    assert!(!m.log().contains("toolchain install"), "{}", m.log());
+
+    // At a terminal, Enter.
+    let m = no_stable();
+    let out = m.at_terminal(&["self-update"], &[], "\n");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    assert!(log.contains(stable), "{log}");
+    assert!(
+        log.contains("cargo +stable install ter-cli --locked --force"),
+        "{log}"
+    );
+
+    // --json never asks, even at a terminal.
+    let m = no_stable();
+    let out = m.at_terminal(&["self-update", "--json"], &[], "\n");
+    assert!(!out.status.success());
+    assert!(
+        !text(&out.stderr).contains("[Y/n]"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!m.log().contains("toolchain install"), "{}", m.log());
 }
 
 #[test]

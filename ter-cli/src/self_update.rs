@@ -3,8 +3,8 @@
 //! A ter that cargo installed asks crates.io for the newest release. When
 //! that is this ter, nothing is built; when it is newer, ter is installed
 //! again with `cargo +stable install ter-cli --locked --force`: on rustup's
-//! stable toolchain, which is installed first if rustup has none; with
-//! no rustup, on the cargo there is, never a nightly one. When
+//! stable toolchain, which is installed first (after asking) if rustup has
+//! none; with no rustup, on the cargo there is, never a nightly one. When
 //! crates.io cannot be asked, cargo installs without `--force`, so it
 //! builds only a newer ter. Then the tools ter installed are updated (`ter
 //! install --update`). A ter that cargo did not install is told what to
@@ -20,7 +20,7 @@ use serde_json::Value;
 use ter_gen::install as plan;
 
 use crate::install::{cargo_install, execute, rustup_stable};
-use crate::output::{CliError, print_json};
+use crate::output::{CliError, ask_yes, can_ask, print_json};
 
 const PACKAGE: &str = "ter-cli";
 
@@ -50,7 +50,7 @@ struct Answer {
     tools: Option<Value>,
 }
 
-pub async fn run(json: bool) -> Result<(), CliError> {
+pub async fn run(json: bool, yes: bool) -> Result<(), CliError> {
     let old = env!("CARGO_PKG_VERSION").to_string();
     let home = cargo_home();
     let record = home
@@ -99,7 +99,9 @@ pub async fn run(json: bool) -> Result<(), CliError> {
                 "Windows cannot replace ter while it runs. Close this terminal, open a new one and run:\n\n    {COMMAND}\n    ter install --update\n"
             ),
         ),
-        Some(_) if cargos => update(&old, bin.as_deref().unwrap_or(Path::new(".")), json).await?,
+        Some(_) if cargos => {
+            update(&old, bin.as_deref().unwrap_or(Path::new(".")), json, yes).await?
+        }
         _ => tell(
             json,
             Answer {
@@ -130,7 +132,7 @@ fn tell(json: bool, answer: Answer, text: &str) -> Answer {
 
 /// Install ter again with cargo when crates.io has a newer one, then have
 /// the new ter update the tools.
-async fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
+async fn update(old: &str, bin: &Path, json: bool, yes: bool) -> Result<Answer, CliError> {
     let say = |line: String| {
         if json {
             eprintln!("{line}");
@@ -156,7 +158,7 @@ async fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
                     "Could not ask crates.io for the newest ter ({why}), so cargo builds ter only if it finds a newer one."
                 ));
             }
-            let stable = stable_toolchain(&dir, json)?;
+            let stable = stable_toolchain(&dir, json, yes)?;
             let force = newest.is_ok();
             let args: &[&str] = if force {
                 &[PACKAGE, "--locked", "--force"]
@@ -236,9 +238,9 @@ async fn update(old: &str, bin: &Path, json: bool) -> Result<Answer, CliError> {
 }
 
 /// Whether cargo is to run on rustup's stable toolchain. rustup with no
-/// stable gets it. With no rustup, the cargo there is, unless it is a
-/// nightly one.
-fn stable_toolchain(dir: &Path, json: bool) -> Result<bool, CliError> {
+/// stable gets it, after asking: it is a large download. With no rustup,
+/// the cargo there is, unless it is a nightly one.
+fn stable_toolchain(dir: &Path, json: bool, yes: bool) -> Result<bool, CliError> {
     let fail = |m: String| CliError::new("update_failed", m);
     match rustup_stable() {
         Some(true) => Ok(true),
@@ -249,13 +251,16 @@ fn stable_toolchain(dir: &Path, json: bool) -> Result<bool, CliError> {
                     .map(String::from)
                     .to_vec(),
             };
-            let line = format!(
-                "rustup has no stable toolchain, and ter is built with stable Rust: installing it with `{install}`."
-            );
+            let question = "ter is built with stable Rust, which is not installed (a download of a few hundred MB). Install it now?";
+            if !yes && !(can_ask(json) && ask_yes(question)) {
+                return Err(fail(format!(
+                    "ter is built with stable Rust, which is not installed. Install it with `{install}`, then run `ter self-update` again (`ter self-update --yes` does both)."
+                )));
+            }
             if json {
-                eprintln!("{line}");
+                eprintln!("Installing stable Rust: `{install}`");
             } else {
-                println!("{line}");
+                println!("Installing stable Rust: `{install}`");
             }
             execute(&install, dir, json)?;
             Ok(true)

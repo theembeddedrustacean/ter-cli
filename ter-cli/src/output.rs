@@ -1,7 +1,7 @@
 //! How `ter` reports results and failures, as text or as `--json`.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal, Write};
 
 use serde::Serialize;
 use serde_json::json;
@@ -66,6 +66,30 @@ pub fn print_json<T: Serialize>(value: &T) {
 pub fn debug(message: impl AsRef<str>) {
     if std::env::var_os("TER_DEBUG").is_some_and(|v| !v.is_empty()) {
         eprintln!("debug: {}", message.as_ref());
+    }
+}
+
+/// Whether ter may ask the learner a question: not `--json`, and standard
+/// input and standard error are terminals.
+pub fn can_ask(json: bool) -> bool {
+    !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Ask `question` on stderr. Enter, `y` or `yes` is yes; anything else, or
+/// no answer at all, is no.
+pub fn ask_yes(question: &str) -> bool {
+    eprint!("{question} [Y/n] ");
+    std::io::stderr().flush().ok();
+    let mut answer = String::new();
+    match std::io::stdin().lock().read_line(&mut answer) {
+        Ok(0) | Err(_) => {
+            eprintln!();
+            false
+        }
+        Ok(_) => matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "" | "y" | "yes"
+        ),
     }
 }
 

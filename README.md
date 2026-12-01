@@ -15,7 +15,7 @@ ter needs Rust 1.98 or newer, so run `rustup update` first.
 
 To update ter later, run `ter self-update`: when crates.io has a newer
 ter it runs that same command, then it updates the tools ter installed
-(`ter install --update`).
+(`ter install --update`). `--yes` answers its questions.
 
 ## Quick start
 
@@ -69,9 +69,9 @@ ter self-update                  update ter, then the tools it installed
 ```
 
 `ter <command> --help` shows the options for each command. Every command
-also takes `--json`. For a run that was judged, `ter run --json` includes
-what was recorded: `events`, every pin change and serial line with its
-time.
+also takes `--json` and `--yes`. For a run that was judged, `ter run
+--json` includes what was recorded: `events`, every pin change and serial
+line with its time.
 
 ## Good to know
 

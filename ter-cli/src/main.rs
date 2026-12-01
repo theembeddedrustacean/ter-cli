@@ -53,6 +53,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
+    /// Answer yes to what ter would ask: install stable Rust for `ter
+    /// self-update`, and let xiao-generate install what a `ter new`
+    /// project needs.
+    #[arg(long, global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -231,11 +237,8 @@ enum Command {
         /// The flashing tool, e.g. `espflash` or `probe-rs`.
         #[arg(long)]
         flashing: Option<String>,
-        /// Let xiao-generate install what the project needs without asking.
-        #[arg(long, conflicts_with = "no_install")]
-        yes: bool,
         /// Never let xiao-generate install anything.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "yes")]
         no_install: bool,
         /// Accepted for scripts written for xiao-generate; ter new never
         /// asks questions.
@@ -441,7 +444,7 @@ async fn main() -> ExitCode {
     }
     // ter doctor has a check line of its own for a newer ter.
     let notice = !matches!(cli.command, Command::Doctor { .. });
-    let code = match run(cli.command, cli.json).await {
+    let code = match run(cli.command, cli.json, cli.yes).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             print_error(&err, cli.json);
@@ -454,9 +457,9 @@ async fn main() -> ExitCode {
     code
 }
 
-async fn run(command: Command, json: bool) -> Result<(), CliError> {
+async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
     match command {
-        Command::SelfUpdate => self_update::run(json).await,
+        Command::SelfUpdate => self_update::run(json, yes).await,
         Command::Login { no_browser } => {
             let session = Session::open()?;
             login::login(&session, json, !no_browser).await
@@ -569,7 +572,6 @@ async fn run(command: Command, json: bool) -> Result<(), CliError> {
             template,
             logging,
             flashing,
-            yes,
             no_install,
             headless: _,
             list_boards,
