@@ -459,12 +459,19 @@ async fn handle(
     if let Some(backup) = &backup {
         answer["backup"] = json!(backup);
     }
-    eprintln!(
-        "Posted {}: build {}, check {}",
-        answer["name"].as_str().unwrap_or("?"),
-        answer["build_status"].as_str().unwrap_or("?"),
-        answer["check_status"].as_str().unwrap_or("?")
-    );
+    if answer["posted"] == json!(false) {
+        eprintln!(
+            "Play run, not posted: build {}",
+            answer["build_status"].as_str().unwrap_or("?")
+        );
+    } else {
+        eprintln!(
+            "Posted {}: build {}, check {}",
+            answer["name"].as_str().unwrap_or("?"),
+            answer["build_status"].as_str().unwrap_or("?"),
+            answer["check_status"].as_str().unwrap_or("?")
+        );
+    }
     Ok(answer)
 }
 

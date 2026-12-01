@@ -3610,6 +3610,85 @@ async fn ter_run_live_prints_the_run_as_it_happens_then_the_verdicts() {
     assert_eq!(posted(&server, "run").await.len(), 1);
 }
 
+/// A play run whose build fails posts nothing: the learner sees the build
+/// errors, from `ter run --live` and from the page alike, and no attempt
+/// is made. A checked run posts the failed build, as `ter run` does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_play_run_whose_build_fails_posts_nothing_and_a_checked_run_posts_it() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(BROKEN, &live_blinky());
+
+    let o = m.ter_in(
+        &server.uri(),
+        &["run", "--sim", "sim86", "--live", "--limit", "3"],
+        &m.exercise(),
+    );
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout).to_string(),
+        String::from_utf8_lossy(&o.stderr).to_string(),
+    );
+    assert!(
+        !o.status.success(),
+        "a failed build exits non-zero: {out}\n{err}"
+    );
+    assert!(err.contains("error[build_failed]"), "{err}");
+    assert!(
+        out.contains("Build failed.") && out.contains("nothing was posted"),
+        "{out}"
+    );
+    assert!(!out.contains("Posted attempt"), "{out}");
+    assert!(
+        posted(&server, "run").await.is_empty(),
+        "a play run posts nothing"
+    );
+
+    let (ok, v) = m.json(
+        &server.uri(),
+        &["run", "--sim", "sim86", "--live", "--limit", "3"],
+    );
+    assert!(!ok, "{v}");
+    assert_eq!(v["error"]["code"], "build_failed", "{v}");
+    assert_eq!(v["build_status"], "failed", "{v}");
+    assert!(v["compiler_tail"].as_str().unwrap().contains("led"), "{v}");
+    assert_eq!(v["posted"], false, "{v}");
+    assert!(v.get("site").is_none() && v.get("name").is_none(), "{v}");
+    assert!(posted(&server, "run").await.is_empty());
+
+    let served = m.serve(&server.uri());
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["build_status"], "failed", "{v}");
+    assert!(v["compiler_tail"].as_str().unwrap().contains("led"), "{v}");
+    assert_eq!(v["error"]["code"], "build_failed", "{v}");
+    assert_eq!(v["posted"], false, "{v}");
+    assert!(
+        posted(&server, "run").await.is_empty(),
+        "a play run posts nothing"
+    );
+
+    // The checked runs post the failed build.
+    let (status, _, v) = served.run(live_action(60, "check")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["error"]["code"], "build_failed", "{v}");
+    assert_eq!(v["name"], "r-0001", "{v}");
+    assert_eq!(posted(&server, "run").await.len(), 1);
+
+    let o = m.ter_in(
+        &server.uri(),
+        &["run", "--sim", "sim86", "--live", "--check", "--limit", "3"],
+        &m.exercise(),
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        !o.status.success() && out.contains("Posted attempt"),
+        "{out}"
+    );
+    let bodies = posted(&server, "run").await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["payload"]["build_status"], "failed");
+}
+
 /// The two pin changes of [`live_blinky`], and no more: a run whose
 /// check window has not come round yet.
 #[cfg(unix)]

@@ -52,7 +52,8 @@ pub struct Done {
     /// Why the run did not pass, if it did not. Already in `answer`.
     pub failure: Option<CliError>,
     record: RunRecord,
-    site: RunAnswer,
+    /// What the site said; `None` for a play run, which posts nothing.
+    site: Option<RunAnswer>,
     outcome: Outcome,
     built_in: Duration,
     ran_in: Option<(Duration, &'static str)>,
@@ -598,6 +599,17 @@ impl Built {
 
     /// Post the run with `outcome` and keep it as the exercise's last run.
     pub async fn finish(self, outcome: Outcome) -> Result<Done, CliError> {
+        self.end(outcome, true).await
+    }
+
+    /// The run with `outcome` as a play run ends: shown like any run,
+    /// its build errors too, but nothing is posted and it does not become
+    /// the exercise's last run.
+    pub async fn unposted(self, outcome: Outcome) -> Result<Done, CliError> {
+        self.end(outcome, false).await
+    }
+
+    async fn end(self, outcome: Outcome, post: bool) -> Result<Done, CliError> {
         let Built {
             dir,
             ter,
@@ -636,27 +648,38 @@ impl Built {
         );
 
         let relative = PathBuf::from(ter_sdk::project::RUNS_DIR).join(number.to_string());
-        let answer = client.post_run(&record).await.map_err(|e| {
-            let mut err = session.forget_dead_token(e.into());
-            err.message.push_str(&format!(
-                " The run was not recorded on the site; its build log is in {}.",
-                log_path.display()
-            ));
-            err
-        })?;
-        LastRun {
-            user,
-            site: client.site_url().to_string(),
-            record: record.clone(),
-            answer: answer.clone(),
-            posted_at: rfc3339_utc(SystemTime::now()),
-            recording: relative,
-            hints: Default::default(),
-            last_hint: None,
-        }
-        .save(&dir)?;
+        let answer = if post {
+            let answer = client.post_run(&record).await.map_err(|e| {
+                let mut err = session.forget_dead_token(e.into());
+                err.message.push_str(&format!(
+                    " The run was not recorded on the site; its build log is in {}.",
+                    log_path.display()
+                ));
+                err
+            })?;
+            LastRun {
+                user,
+                site: client.site_url().to_string(),
+                record: record.clone(),
+                answer: answer.clone(),
+                posted_at: rfc3339_utc(SystemTime::now()),
+                recording: relative,
+                hints: Default::default(),
+                last_hint: None,
+            }
+            .save(&dir)?;
+            Some(answer)
+        } else {
+            None
+        };
 
-        let failure = failure(&outcome, &log_path, &recording);
+        let mut failure = failure(&outcome, &log_path, &recording);
+        if let (false, Some(err), Outcome::Infra { .. }) = (post, failure.as_mut(), &outcome) {
+            err.message = err.message.replace(
+                "The run was posted as not run; it does not count against you.",
+                "Nothing was posted.",
+            );
+        }
         // What the venue recorded, for whoever shows the run. Read back from
         // the run folder, like the verdicts.
         let shown = matches!(outcome, Outcome::Checked { .. })
@@ -675,7 +698,13 @@ impl Built {
                 };
                 events::shown(&rec, &ter.pins, &nets)
             });
-        let mut answer_json = answer_json(&record, &answer, &outcome, &recording, failure.as_ref());
+        let mut answer_json = answer_json(
+            &record,
+            answer.as_ref(),
+            &outcome,
+            &recording,
+            failure.as_ref(),
+        );
         if let Some(shown) = shown {
             shown.put_into(&mut answer_json);
         }
@@ -841,16 +870,23 @@ fn failure(outcome: &Outcome, log_path: &Path, recording: &Path) -> Option<CliEr
 /// `events` (see [`events`]); those are not posted.
 fn answer_json(
     record: &RunRecord,
-    answer: &RunAnswer,
+    answer: Option<&RunAnswer>,
     outcome: &Outcome,
     recording: &Path,
     failure: Option<&CliError>,
 ) -> Value {
     let mut out = serde_json::to_value(record).expect("record serialises");
-    out["name"] = json!(answer.name);
-    out["site"] = json!({"attempt": answer.attempt, "concept_deltas": answer.concept_deltas});
-    if let Some(completed) = answer.lesson_completed {
-        out["site"]["lesson_completed"] = json!(completed);
+    match answer {
+        Some(answer) => {
+            out["name"] = json!(answer.name);
+            out["site"] =
+                json!({"attempt": answer.attempt, "concept_deltas": answer.concept_deltas});
+            if let Some(completed) = answer.lesson_completed {
+                out["site"]["lesson_completed"] = json!(completed);
+            }
+        }
+        // A play run.
+        None => out["posted"] = json!(false),
     }
     out["recording"] = json!(recording);
     if let Outcome::Checked { verdicts, .. } = outcome {
@@ -1045,7 +1081,9 @@ fn print_text(done: &Done) {
         ..
     } = done;
     let (local, sim_allowed) = (*local, *sim_allowed);
-    let board_pass = board_pass_line(record, answer, sim_allowed);
+    let board_pass = answer
+        .as_ref()
+        .and_then(|answer| board_pass_line(record, answer, sim_allowed));
     if record.build_status == "passed" {
         print!("Built in {:.1} s.", built_in.as_secs_f64());
         if let Some((t, venue)) = *ran_in {
@@ -1073,6 +1111,10 @@ fn print_text(done: &Done) {
         }
         Outcome::Infra { .. } | Outcome::BuildFailed { .. } => {}
     }
+    let Some(answer) = answer else {
+        println!("Play run: nothing was posted.");
+        return;
+    };
     println!("Posted attempt {} to TER Learn.", answer.attempt);
     for d in &answer.concept_deltas {
         println!(

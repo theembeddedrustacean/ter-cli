@@ -723,14 +723,24 @@ pub enum Started {
     /// someone else will listen.
     Live(Arc<Live>, LiveEvents),
     /// Nothing runs: the build failed, there is nothing to check, or
-    /// sim86 did not start the run. Posted as any run is. (When sim86 has
-    /// no simulator free, nothing is posted: that is an error to try
+    /// sim86 did not start the run. Posted as any run is, except a play
+    /// run's, which posts nothing even when its build failed. (When sim86
+    /// has no simulator free, nothing is posted: that is an error to try
     /// again on.)
     Posted(Box<Done>),
 }
 
-async fn posted(built: Built, outcome: crate::record::Outcome) -> Result<Started, CliError> {
-    Ok(Started::Posted(Box::new(built.finish(outcome).await?)))
+async fn posted(
+    built: Built,
+    outcome: crate::record::Outcome,
+    action: Option<RunAction>,
+) -> Result<Started, CliError> {
+    let done = if action == Some(RunAction::Play) {
+        built.unposted(outcome).await?
+    } else {
+        built.finish(outcome).await?
+    };
+    Ok(Started::Posted(Box::new(done)))
 }
 
 /// Start `built` as a live run that ter stops after `limit_s` seconds.
@@ -756,7 +766,7 @@ pub async fn start(
     }) = built.live_parts()
     else {
         let outcome = built.on_venue()?;
-        return posted(built, outcome).await;
+        return posted(built, outcome, action).await;
     };
     let (text, elf, recording) = (text.to_string(), elf.to_path_buf(), recording.to_path_buf());
     let play = action == Some(RunAction::Play);
@@ -783,7 +793,7 @@ pub async fn start(
     let data_parts = model::data_parts(&board_json, &venue.plan.mcu, &lined);
 
     if let Err(e) = venue.prepare(&elf) {
-        return posted(built, run::infra(&e)).await;
+        return posted(built, run::infra(&e), action).await;
     }
     let program = venue.program.clone().unwrap_or(elf);
     let request = sim86::absolute(&recording.join(REQUEST_FILE));
@@ -838,7 +848,7 @@ pub async fn start(
                 kind: FailureKind::Missing,
                 message: format!("could not run {}: {e}", venue.helper.python.display()),
             };
-            return posted(built, run::infra(&venue.failure(&failure))).await;
+            return posted(built, run::infra(&venue.failure(&failure)), action).await;
         }
     };
     let stdin = child.stdin.take();
@@ -906,7 +916,7 @@ pub async fn start(
                     "sim86 has no free capacity right now. Try again in a minute.",
                 ));
             }
-            return posted(built, run::infra(&venue.failure(&failure))).await;
+            return posted(built, run::infra(&venue.failure(&failure)), action).await;
         }
     };
 
