@@ -85,6 +85,9 @@ pub const OUTPUT_LOG: &str = "sim86.json";
 pub const ERROR_LOG: &str = "sim86.err";
 /// The merged flash image of an ESP program, for the length of the run.
 pub const FIRMWARE: &str = "firmware.bin";
+/// The program as sim86 gets it when it runs the ELF: without its debug
+/// info, in the run folder.
+pub const NO_DEBUG: &str = "program-nodebug.elf";
 
 /// A recording ter cut short once its checks were decided.
 pub const CUT_CHECKED: &str = "checked";
@@ -1498,7 +1501,16 @@ impl Venue for Sim86 {
 
     fn prepare(&mut self, elf: &Path) -> Result<(), VenueError> {
         self.program = Some(match &self.image {
-            Image::Elf => elf.to_path_buf(),
+            // The debug info is most of a program and sim86 never reads
+            // it: a copy without it uploads sooner. The program itself
+            // stays as it is, for the board and the probe.
+            Image::Elf => {
+                let small = self.run_dir.join(NO_DEBUG);
+                match without_debug(elf, &small) {
+                    Ok(()) => small,
+                    Err(_) => elf.to_path_buf(),
+                }
+            }
             Image::EspMerged { espflash, chip } => {
                 let image = self.run_dir.join(FIRMWARE);
                 let args: Vec<OsString> = vec![
@@ -1604,6 +1616,26 @@ impl Venue for Sim86 {
     fn recover(&mut self) -> Recovery {
         Recovery::NotNeeded
     }
+}
+
+/// Writes `elf` to `to` without its `.debug_*` sections. Everything the
+/// program loads, its symbols and its `.defmt` table stay as they are.
+fn without_debug(elf: &Path, to: &Path) -> Result<(), String> {
+    let data = std::fs::read(elf).map_err(|e| e.to_string())?;
+    let mut builder = object::build::elf::Builder::read(&*data).map_err(|e| e.to_string())?;
+    for section in builder.sections.iter_mut() {
+        let name = String::from_utf8_lossy(&section.name);
+        let debug = name
+            .trim_start_matches(".rela")
+            .trim_start_matches(".rel")
+            .starts_with(".debug_");
+        if debug && section.sh_flags & u64::from(object::elf::SHF_ALLOC) == 0 {
+            section.delete = true;
+        }
+    }
+    let mut out = Vec::with_capacity(data.len());
+    builder.write(&mut out).map_err(|e| e.to_string())?;
+    std::fs::write(to, out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -2505,5 +2537,103 @@ mod tests {
         assert!(lines.take(2.0, "mcu:usb", "boot"));
         assert!(!lines.take(2.0, "node", "ready"));
         assert!(!lines.take(2.0, "mcu2:uart0", "other"));
+    }
+
+    fn venue_in(run: &Path) -> Sim86 {
+        Sim86 {
+            helper: Helper {
+                python: "python".into(),
+                script: "ter_sim86.py".into(),
+                key: None,
+            },
+            board: "ex/sim86/board.json".into(),
+            run_dir: run.to_path_buf(),
+            plan: nucleo_plan(),
+            image: Image::Elf,
+            timeout_ms: 3000,
+            capture: Capture::default(),
+            program: None,
+            decide: None,
+        }
+    }
+
+    /// Each loaded segment's address and bytes, the symbols (but those
+    /// that only name a debug section), and the sections' names, as read
+    /// back from an ELF.
+    #[derive(Debug, PartialEq)]
+    struct ElfParts {
+        segments: Vec<(u64, Vec<u8>)>,
+        symbols: Vec<(String, u64, u64)>,
+        sections: Vec<String>,
+    }
+
+    fn elf_parts(path: &Path) -> ElfParts {
+        use object::read::elf::ElfFile32;
+        use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
+        let data = std::fs::read(path).unwrap();
+        let file = ElfFile32::<object::Endianness>::parse(&*data).unwrap();
+        let debug = |index| {
+            file.section_by_index(index)
+                .is_ok_and(|s| s.name().unwrap().starts_with(".debug_"))
+        };
+        let segments = file
+            .segments()
+            .map(|s| (s.address(), s.data().unwrap().to_vec()))
+            .collect();
+        let symbols = file
+            .symbols()
+            .filter(|s| s.kind() != SymbolKind::Section || !s.section_index().is_some_and(debug))
+            .map(|s| (s.name().unwrap().to_string(), s.address(), s.size()))
+            .collect();
+        let sections = file
+            .sections()
+            .map(|s| s.name().unwrap().to_string())
+            .collect();
+        ElfParts {
+            segments,
+            symbols,
+            sections,
+        }
+    }
+
+    #[test]
+    fn sim86_gets_the_program_without_its_debug_info() {
+        let elf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ter-flash/tests/fixtures/hello_serial.elf");
+        let run = tempfile::tempdir().unwrap();
+        let mut venue = venue_in(run.path());
+        venue.prepare(&elf).unwrap();
+        let small = run.path().join(NO_DEBUG);
+        assert_eq!(venue.program.as_deref(), Some(small.as_path()));
+
+        let ElfParts {
+            segments,
+            symbols,
+            sections,
+        } = elf_parts(&elf);
+        let small_parts = elf_parts(&small);
+        assert!(sections.iter().any(|s| s.starts_with(".debug_")));
+        assert!(!segments.is_empty() && symbols.len() > 100);
+        assert_eq!(
+            small_parts.segments, segments,
+            "what the program loads is the same"
+        );
+        assert_eq!(small_parts.symbols, symbols);
+        let kept: Vec<&String> = sections
+            .iter()
+            .filter(|s| !s.starts_with(".debug_"))
+            .collect();
+        assert_eq!(small_parts.sections.iter().collect::<Vec<_>>(), kept);
+        assert!(std::fs::metadata(&small).unwrap().len() < std::fs::metadata(&elf).unwrap().len());
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_read_goes_to_sim86_as_it_is() {
+        let run = tempfile::tempdir().unwrap();
+        let elf = run.path().join("program");
+        std::fs::write(&elf, b"not an elf").unwrap();
+        let mut venue = venue_in(run.path());
+        venue.prepare(&elf).unwrap();
+        assert_eq!(venue.program.as_deref(), Some(elf.as_path()));
     }
 }

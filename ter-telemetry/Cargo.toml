@@ -11,6 +11,7 @@ homepage.workspace = true
 
 [dependencies]
 ter-flash.workspace = true
+object = { version = "0.39", default-features = false, features = ["build", "std"] }
 serialport = { version = "4.10", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
