@@ -3083,8 +3083,17 @@ struct LiveStream {
 
 impl LiveStream {
     async fn open(served: &Served, id: &str) -> Self {
+        Self::open_at(served, id, "events").await
+    }
+
+    /// `/live/<id>/model`: the run's model, a snapshot first.
+    async fn open_model(served: &Served, id: &str) -> Self {
+        Self::open_at(served, id, "model").await
+    }
+
+    async fn open_at(served: &Served, id: &str, what: &str) -> Self {
         let response = reqwest::Client::new()
-            .get(format!("{}/live/{id}/events", served.url))
+            .get(format!("{}/live/{id}/{what}", served.url))
             .header("origin", &served.page)
             .send()
             .await
@@ -6420,7 +6429,8 @@ async fn check_yaml_sets_an_hcsr04s_distance_by_its_old_name() {
     );
     assert!(!m.sim86_bin().join("runs").exists());
 
-    // Live, the page hears of the later set by the new name.
+    // Live, the page hears of both sets by the new name, the start value
+    // at 0 ms too, and the model marks each as check.yaml's.
     let m = ready();
     let served = m.serve(&server.uri());
     let (status, _, v) = served.run(live_ask(60)).await;
@@ -6429,10 +6439,25 @@ async fn check_yaml_sets_an_hcsr04s_distance_by_its_old_name() {
     let mut events = LiveStream::open(&served, &id).await;
     let (_, controls) = events.next().await.unwrap();
     assert_eq!(controls["parts"][1]["controls"][0]["value"], json!(120.0));
+    let us1 = |value: f64, t_ms: f64| json!({"part": "us1", "name": "distance", "value": value, "t_ms": t_ms, "by": "check"});
     let (event, _) = events.until("input").await;
+    assert_eq!(event, us1(120.0, 0.0));
+    let (event, _) = events.until("input").await;
+    assert_eq!(event, us1(30.0, 1000.0));
+    let mut model = LiveStream::open_model(&served, &id).await;
+    let (name, snapshot) = model.next().await.unwrap();
+    assert_eq!(name, "snapshot");
+    let marks: Vec<(Value, Value, Value)> = snapshot["state"]["marks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["t"].clone(), m["by"].clone(), m["value"].clone()))
+        .collect();
+    // The model shows what its clock has reached: the start value at once.
     assert_eq!(
-        event,
-        json!({"part": "us1", "name": "distance", "value": 30.0, "t_ms": 1000.0, "by": "check"})
+        marks.first(),
+        Some(&(json!(0.0), json!("check"), json!(120.0))),
+        "{marks:?}"
     );
     served.live_post(&id, "stop", json!({})).await;
     events.until("ended").await;

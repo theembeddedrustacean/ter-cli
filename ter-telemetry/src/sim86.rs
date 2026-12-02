@@ -417,21 +417,32 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
     nets
 }
 
-/// The button or input a stimulus of the scenario drives, and the value
-/// it sets: 1 for a press, 0 for a release, `None` for nothing to sense. `None` for what the scenario
-/// does not do: a set at 0 ms is a start value (see [`start_sets`]), and
-/// sim86 runs have no power stimulus and one reset, at 0.
-fn scenario_step<'a>(
+/// The button or input a stimulus drives, and the value it sets: 1 for a
+/// press, 0 for a release, `None` for nothing to sense. `None` for what
+/// drives no control: sim86 runs have no power stimulus and one reset, at 0.
+fn control_step<'a>(
     stimulus: &Stimulus,
     buttons: &'a BTreeMap<String, Button>,
 ) -> Option<(&'a Button, Option<f64>)> {
     let (name, value) = match &stimulus.kind {
         StimulusKind::Press { name } => (name, Some(1.0)),
         StimulusKind::Release { name } => (name, Some(0.0)),
-        StimulusKind::Set { name, value } if stimulus.at_ms > 0 => (name, *value),
-        StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => return None,
+        StimulusKind::Set { name, value } => (name, *value),
+        StimulusKind::Reset | StimulusKind::Power { .. } => return None,
     };
     Some((buttons.get(name)?, value))
+}
+
+/// [`control_step`] for what the scenario does: a set at 0 ms is not in
+/// it, as it is a start value (see [`start_sets`]).
+fn scenario_step<'a>(
+    stimulus: &Stimulus,
+    buttons: &'a BTreeMap<String, Button>,
+) -> Option<(&'a Button, Option<f64>)> {
+    if matches!(stimulus.kind, StimulusKind::Set { .. }) && stimulus.at_ms == 0 {
+        return None;
+    }
+    control_step(stimulus, buttons)
 }
 
 /// The presses, releases and sets of `stimuli` as a sim86 scenario,
@@ -468,9 +479,11 @@ pub struct SetupControl {
     pub data: Value,
 }
 
-/// The steps of [`scenario`] for `stimuli`, in board-time order: an input
-/// set is `input` with the part, input name and value, a part's press or
-/// release is `action` with the part and `pressed` or `released`.
+/// The steps of [`scenario`] for `stimuli`, and the sets at 0 ms the board
+/// starts with (see [`start_sets`]), in board-time order: an input set is
+/// `input` with the part, input name and value, a part's press or release
+/// is `action` with the part and `pressed` or `released`. Only told, never
+/// sent to sim86.
 pub fn setup_controls(
     stimuli: &[Stimulus],
     buttons: &BTreeMap<String, Button>,
@@ -478,7 +491,7 @@ pub fn setup_controls(
     let mut steps: Vec<SetupControl> = stimuli
         .iter()
         .filter_map(|s| {
-            let (event, data) = match scenario_step(s, buttons)? {
+            let (event, data) = match control_step(s, buttons)? {
                 (Button::Part { part }, value) => (
                     "action",
                     json!({"part": part, "action": if value.is_some_and(|v| v > 0.0) { "pressed" } else { "released" }}),
@@ -1838,6 +1851,14 @@ mod tests {
             ]})
         );
         assert_eq!(scenario(&stimuli[..1], &p.buttons), None);
+        // The page is told of both, the start value at 0 ms too.
+        assert_eq!(
+            setup_controls(&stimuli, &p.buttons)
+                .iter()
+                .map(|s| (s.at_ms, s.data["value"].clone()))
+                .collect::<Vec<_>>(),
+            [(0, json!(0.0)), (3000, json!(0.9))]
+        );
         assert_eq!(
             start_sets(&stimuli, &p.buttons),
             vec![
@@ -1890,6 +1911,39 @@ mod tests {
             start_sets(&stimuli, &p.buttons)[0],
             json!({"pin": "pot", "part": "rv1", "input": "position", "value": null, "at_ms": 0})
         );
+    }
+
+    #[test]
+    fn a_set_at_0_ms_is_told_to_the_page_but_not_in_the_scenario() {
+        let p = plan(VOLTMETER, DIAL_PINS, &[], &[], &names(&["pot"])).unwrap();
+        let none = Stimulus {
+            at_ms: 0,
+            kind: StimulusKind::Set {
+                name: "pot".into(),
+                value: None,
+            },
+        };
+        let stimuli = [set(1500, 0.5), none, set(0, 0.2)];
+        assert_eq!(
+            scenario(&stimuli, &p.buttons).unwrap()["events"],
+            json!([{"at": "1500ms", "env": {"part": "rv1", "input": "position", "value": 0.5}}])
+        );
+        let told: Vec<_> = setup_controls(&stimuli, &p.buttons)
+            .into_iter()
+            .map(|s| (s.at_ms, s.event, s.data))
+            .collect();
+        let pot = |value: Value| json!({"part": "rv1", "name": "position", "value": value});
+        // The start values first, in check.yaml's order, then the rest.
+        assert_eq!(
+            told,
+            [
+                (0, "input", pot(Value::Null)),
+                (0, "input", pot(json!(0.2))),
+                (1500, "input", pot(json!(0.5))),
+            ]
+        );
+        assert_eq!(scenario(&stimuli[1..], &p.buttons), None);
+        assert_eq!(setup_controls(&stimuli[1..], &p.buttons).len(), 2);
     }
 
     #[test]
