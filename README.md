@@ -62,7 +62,7 @@ ter llm setup                    choose that model and store your key
 ter install <tool>               the toolchain, flashing tools and the simulators
 ter install --update             the tools already installed, to their newest
 ter new --board <board>          a new project for a board
-ter serve                        lets the lesson page's Run button use this machine
+ter serve [-v]                   lets the lesson page's Run button use this machine
 ter serve --share | ter connect  share an ESP32-C3 as a bench, or use one
 ter venues                       the boards and tools ter can see
 ter doctor                       what is missing or wrong here, and the fix
@@ -80,6 +80,14 @@ line with its time.
   learn.theembeddedrustacean.com (or on the site its config names, if you
   set another). `ter serve --dev` also trusts a copy of the site served
   from `http://localhost:8080`.
+- `ter serve` prints one line per step of a run the page asks for (the
+  exercise, the build's result and time, the run's start and end), and
+  cargo's errors when a build fails. `ter serve --verbose` (`-v`) says
+  more: the exercise's folder and the files the page wrote, the cargo
+  command, cargo's own output as it builds, where the program is, its
+  start on the simulator or the board, what it prints as it runs, the
+  verdicts and how the run ended. `ter run --verbose` does the same for
+  a run from the terminal, with `--json` too.
 - Sharing a bench lets whoever has the code flash their own firmware onto
   your board. Firmware can burn eFuses, which cannot be undone, and can
   short pins against whatever is wired to them. Share only with people you

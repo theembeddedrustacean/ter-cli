@@ -341,14 +341,34 @@ impl Machine {
         self.serve_from(cmd, site, extra)
     }
 
+    /// `ter serve --port 0 <extra>` with what it says on stderr kept in
+    /// `log`.
+    fn serve_logged(&self, site: &str, extra: &[&str], log: &Path) -> Served {
+        let mut args = vec!["serve", "--port", "0"];
+        args.extend_from_slice(extra);
+        let cmd = self.command(site, &args, self.courses.path());
+        let file = std::fs::File::create(log).unwrap();
+        self.serve_spawned(cmd, site, extra, file.into())
+    }
+
     /// `cmd` is a `ter serve` of this machine, started with `extra`.
-    fn serve_from(&self, mut cmd: Command, site: &str, extra: &[&str]) -> Served {
+    fn serve_from(&self, cmd: Command, site: &str, extra: &[&str]) -> Served {
+        self.serve_spawned(cmd, site, extra, std::process::Stdio::inherit())
+    }
+
+    fn serve_spawned(
+        &self,
+        mut cmd: Command,
+        site: &str,
+        extra: &[&str],
+        stderr: std::process::Stdio,
+    ) -> Served {
         use std::io::BufRead;
         let mut child = {
             let _spawning = SPAWN.read().unwrap();
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::inherit())
+                .stderr(stderr)
                 .spawn()
                 .unwrap()
         };
@@ -2372,6 +2392,123 @@ async fn serve_answers_a_failed_build_with_the_posted_run() {
     assert_eq!(posted(&server, "run").await.len(), 1);
 }
 
+#[test]
+fn serve_and_run_take_verbose() {
+    let m = Machine::with_exercise(GOOD, &["simulation"]);
+    for command in ["serve", "run"] {
+        let out = m.ter_in("http://127.0.0.1:9", &[command, "--help"], m.courses.path());
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains("-v, --verbose"), "{command}: {help}");
+    }
+}
+
+/// The lines of `log` that contain `words`, in order: the index of each.
+fn said_at(log: &str, words: &[&str]) -> Vec<usize> {
+    words
+        .iter()
+        .map(|w| {
+            log.find(w)
+                .unwrap_or_else(|| panic!("{w:?} is not said:\n{log}"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_verbose_says_the_build_and_cargos_output_around_it() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(BROKEN, &["hardware", "simulation"]).simulated(
+        HEARTBEAT_CHECK,
+        "heartbeat.vcd",
+        42,
+    );
+    let log = m.config.path().join("serve.log");
+    let served = m.serve_logged(&server.uri(), &["--verbose"], &log);
+
+    let (status, _, v) = served
+        .run(json!({"exercise_id": EXERCISE, "files": page_files(&m, GOOD)}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["check_status"], "passed", "{v}");
+
+    let said = std::fs::read_to_string(&log).unwrap();
+    let at = said_at(
+        &said,
+        &[
+            "Wrote src/main.rs from the page",
+            "Kept this folder's check.yaml",
+            &format!("Building {EXERCISE} (simulation, then Wokwi)"),
+            "cargo build --message-format=json-render-diagnostics in ",
+            "Compiling exercise",
+            "Build ok in ",
+            "The program: ",
+            "in Wokwi",
+            "Posted r-0001: build passed, check passed",
+        ],
+    );
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "in order:\n{said}");
+    assert!(
+        said.contains("pass        Banner"),
+        "the verdicts are said:\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_says_cargos_errors_of_a_failed_build_without_verbose() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["simulation"]).simulated(
+        HEARTBEAT_CHECK,
+        "heartbeat.vcd",
+        42,
+    );
+    let log = m.config.path().join("serve.log");
+    let served = m.serve_logged(&server.uri(), &[], &log);
+
+    let (status, _, v) = served
+        .run(json!({"exercise_id": EXERCISE, "files": page_files(&m, BROKEN)}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["build_status"], "failed");
+
+    let said = std::fs::read_to_string(&log).unwrap();
+    let at = said_at(&said, &["Build failed in ", "error[E0425]", "`led`"]);
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "in order:\n{said}");
+    assert!(
+        !said.contains("Compiling") && !said.contains("cargo build --message-format"),
+        "no progress or command without --verbose:\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_says_one_line_for_a_good_build_without_verbose() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["simulation"]).simulated(
+        HEARTBEAT_CHECK,
+        "heartbeat.vcd",
+        42,
+    );
+    let log = m.config.path().join("serve.log");
+    let served = m.serve_logged(&server.uri(), &[], &log);
+
+    let (status, _, v) = served
+        .run(json!({"exercise_id": EXERCISE, "files": page_files(&m, GOOD)}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+
+    let said = std::fs::read_to_string(&log).unwrap();
+    said_at(
+        &said,
+        &[
+            &format!("Running {EXERCISE} (simulation) in "),
+            "Build ok in ",
+            "Posted r-0001",
+        ],
+    );
+    assert!(!said.contains("Compiling"), "{said}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn serve_refuses_a_page_signed_in_as_someone_else() {
@@ -3375,6 +3512,48 @@ async fn serve_shows_a_sim86_run_live_and_stops_it_when_told() {
     );
     assert_eq!(posted(&server, "run").await.len(), 1, "posted once");
     assert!(!v.to_string().contains(SIM86_KEY));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_verbose_says_a_live_runs_start_its_serial_and_its_end() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, &live_blinky());
+    let log = m.config.path().join("serve.log");
+    let served = m.serve_logged(&server.uri(), &["-v"], &log);
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    events.until("checks").await;
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+    // The terminal's reader may be a moment behind the page's.
+    let mut said = String::new();
+    for _ in 0..50 {
+        said = std::fs::read_to_string(&log).unwrap();
+        if said.contains(&format!("Live run {id} ended")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let at = said_at(
+        &said,
+        &[
+            "Build ok in ",
+            "Sending the program to sim86 and starting the board",
+            &format!("Live run {id} started on sim86 in "),
+            "ms  | hello",
+            "The check's time is up and the run is judged.",
+            "pass ",
+            &format!("Live run {id} ended: user-stop"),
+        ],
+    );
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "in order:\n{said}");
+    assert!(!said.contains("The run ended"), "said once:\n{said}");
+    assert!(!said.contains("GPIO3 high"), "no pin changes:\n{said}");
 }
 
 /// The lesson page asks for a live run naming no mode and no venue, as it

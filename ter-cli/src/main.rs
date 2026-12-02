@@ -138,6 +138,11 @@ enum Command {
         /// sim86 charges your account for every minute it runs.
         #[arg(long, requires = "live", value_name = "SECONDS")]
         limit: Option<u64>,
+        /// Say each step: the cargo command and folder, cargo's output as
+        /// it comes (with --json too, on stderr), the build's result and
+        /// time.
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Your exercises and their last runs; --disk for disk use per course.
     Status {
@@ -202,6 +207,13 @@ enum Command {
         /// The bench's port (default: the page's port plus one).
         #[arg(long, requires = "share")]
         bench_port: Option<u16>,
+        /// Say what each run the page asks for does: the exercise and its
+        /// folder, the cargo command and cargo's own output as it comes,
+        /// the build's result and time, the start on the simulator or the
+        /// board, what the program prints, and how the run ended. Without
+        /// it, one line per step, and cargo's errors when a build fails.
+        #[arg(long, short = 'v')]
+        verbose: bool,
     },
     /// Connect to a bench someone shares with you, by its code.
     Connect {
@@ -494,6 +506,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
             live,
             check,
             limit,
+            verbose,
         } => {
             let (dir, venue) = sim_names(sim.as_deref(), dir, venue)?;
             let mode = match (sim.is_some(), hw) {
@@ -508,6 +521,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
                 bench: Default::default(),
                 no_check,
                 abort: None,
+                verbose,
             };
             run::refresh(&args, json).await?;
             // The lesson page picks up the code from the account's draft.
@@ -563,6 +577,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
             url,
             bind,
             bench_port,
+            verbose,
         } => {
             let share = share.then(|| serve::ShareFlags {
                 board: board.unwrap_or_default(),
@@ -571,7 +586,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
                 bind,
                 bench_port,
             });
-            serve::serve(port, dev, share, json).await
+            serve::serve(port, dev, share, json, verbose).await
         }
         Command::Connect { code } => bench::connect(&code, json).await,
         Command::Bench { command } => match command {

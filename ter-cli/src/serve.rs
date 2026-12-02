@@ -44,6 +44,13 @@
 //! everything it started are stopped, no sim86 run is started for it, and
 //! the turn goes to the next run at once. A run past its build goes on as
 //! before, except that a live run is stopped as soon as it starts.
+//!
+//! Each run says its steps on stderr in a line each: the exercise and its
+//! folder, the build's result and time (with cargo's errors when it
+//! failed), the start of a live run and how it ended, what was posted.
+//! With `--verbose`, also the files the page wrote, the cargo command and
+//! cargo's own output as it comes, the start on the venue, what the board
+//! prints as it runs (not its pin changes), and the verdicts.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -95,6 +102,9 @@ struct Inner {
     live: std::sync::Mutex<Option<Arc<Live>>>,
     /// Stops the newest run's build, should another come in.
     newest: std::sync::Mutex<Option<Abort>>,
+    /// `--verbose`: say every step of a run, cargo's output and the
+    /// program's as they come.
+    verbose: bool,
 }
 
 impl Inner {
@@ -337,8 +347,19 @@ async fn handle(
         }
     };
     let backup = backup_page_run(&dir, &request)?;
-    let not_written = write_files(&dir, &request)?;
+    let Written { wrote, not_written } = write_files(&dir, &request)?;
     pagesync::wrote(&dir)?;
+    let verbose = inner.verbose;
+    if verbose {
+        for path in &wrote {
+            eprintln!("Wrote {path} from the page");
+        }
+        for path in &not_written {
+            eprintln!(
+                "Kept this folder's {path}: the page's copy differs, and only src/ is taken from it"
+            );
+        }
+    }
     let (mode, venue) = if request.live.is_some() {
         live_mode(&dir, request.mode.as_deref(), request.venue.as_deref())
     } else {
@@ -369,6 +390,7 @@ async fn handle(
         bench,
         no_check: false,
         abort: Some(abort.clone()),
+        verbose,
     };
     let live_limit = request.live;
     if live_limit.is_some() {
@@ -382,40 +404,65 @@ async fn handle(
     // The run goes on in its own task, holding the turn, so a timeout
     // answers the page without leaving a second build to start under it.
     let task = tokio::spawn(async move {
-        let done = match live_limit {
-            None => run::execute(args, true)
-                .await
-                .map(|done| Ok(Box::new(done))),
-            Some(limit_s) => match run::build(args, true).await {
-                Ok(_) if abort.aborted() => Err(run::replaced()),
-                Ok(built) => match live::start(built, limit_s, request.action).await {
-                    // Dropped or replaced while sim86 started it.
-                    Ok(Started::Live(live, _events)) if abort.aborted() => {
-                        live.stop("replaced");
-                        let _ = tokio::time::timeout(REPLACE_PATIENCE, live.over()).await;
-                        Err(run::replaced())
-                    }
-                    started => started.map(|started| match started {
-                        Started::Posted(done) => Ok(done),
-                        // The page listens from here on; with no listener the
-                        // run stops by itself.
-                        Started::Live(live, _events) => {
-                            live.set_exercise(&request.exercise_id);
-                            let answer = live.answer();
-                            let before = inner
-                                .live
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .replace(live);
-                            if let Some(before) = before.filter(|live| !live.ended()) {
-                                before.stop("replaced");
+        let done = match run::build(args, true).await {
+            Err(e) => Err(e),
+            Ok(built) => {
+                say_build(built.built(), verbose);
+                match live_limit {
+                    None => {
+                        let mut built = built;
+                        match built.on_venue() {
+                            Ok(outcome) => {
+                                built.finish(outcome).await.map(|done| Ok(Box::new(done)))
                             }
-                            Err(answer)
+                            Err(e) => Err(e),
                         }
-                    }),
-                },
-                Err(e) => Err(e),
-            },
+                    }
+                    Some(_) if abort.aborted() => Err(run::replaced()),
+                    Some(limit_s) => {
+                        let ok = built.built().ok;
+                        if verbose && ok {
+                            eprintln!("Sending the program to sim86 and starting the board");
+                        }
+                        let t = std::time::Instant::now();
+                        match live::start(built, limit_s, request.action).await {
+                            // Dropped or replaced while sim86 started it.
+                            Ok(Started::Live(live, _events)) if abort.aborted() => {
+                                live.stop("replaced");
+                                let _ = tokio::time::timeout(REPLACE_PATIENCE, live.over()).await;
+                                Err(run::replaced())
+                            }
+                            started => started.map(|started| match started {
+                                Started::Posted(done) => Ok(done),
+                                // The page listens from here on; with no listener the
+                                // run stops by itself.
+                                Started::Live(live, _events) => {
+                                    eprintln!(
+                                        "Live run {} started on sim86 in {:.1} s (sim86 run {})",
+                                        live.id,
+                                        t.elapsed().as_secs_f64(),
+                                        live.sim86_run()
+                                    );
+                                    if verbose {
+                                        watch(&live);
+                                    }
+                                    live.set_exercise(&request.exercise_id);
+                                    let answer = live.answer();
+                                    let before = inner
+                                        .live
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .replace(live);
+                                    if let Some(before) = before.filter(|live| !live.ended()) {
+                                        before.stop("replaced");
+                                    }
+                                    Err(answer)
+                                }
+                            }),
+                        }
+                    }
+                }
+            }
         };
         drop(turn);
         done
@@ -445,13 +492,21 @@ async fn handle(
             if let Some(backup) = &backup {
                 live["backup"] = json!(backup);
             }
-            eprintln!(
-                "Live run {} started on sim86",
-                live["live"].as_str().unwrap_or("?")
-            );
             return Ok(live);
         }
     };
+    if verbose {
+        let printed = run::printed(&done, 40);
+        if !printed.is_empty() {
+            eprintln!("The board printed (last {} lines):", printed.len());
+            for line in printed {
+                eprintln!("  | {line}");
+            }
+        }
+        for line in run::verdict_lines(&done.answer) {
+            eprintln!("{line}");
+        }
+    }
     let mut answer = done.answer;
     if !not_written.is_empty() {
         answer["not_written"] = json!(not_written);
@@ -473,6 +528,53 @@ async fn handle(
         );
     }
     Ok(answer)
+}
+
+/// Say how the build went: one line, and cargo's errors when it failed.
+/// With `verbose`, cargo's output went by as it came and the build said
+/// its own result.
+fn say_build(build: &crate::build::Build, verbose: bool) {
+    if verbose {
+        return;
+    }
+    eprintln!("{}", run::build_line(build));
+    if !build.ok {
+        let errors = run::cargo_errors(&build.log);
+        if !errors.trim().is_empty() {
+            eprintln!("{}", errors.trim_end());
+        }
+    }
+}
+
+/// Say on stderr what the board of `live` prints and how the run goes,
+/// until it ends.
+fn watch(live: &Live) {
+    let mut events = live.watch();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                // The run's end is said by the run itself; only what went
+                // wrong is added here.
+                Ok(event) if event.name == "ended" => {
+                    if event.data["detail"].as_str().is_some_and(|d| !d.is_empty()) {
+                        for line in live::verbose_lines(&event) {
+                            eprintln!("{line}");
+                        }
+                    }
+                    break;
+                }
+                Ok(event) => {
+                    for line in live::verbose_lines(&event) {
+                        eprintln!("{line}");
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    eprintln!("({missed} events went by too fast to print)");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 /// Before the page's files replace code edited in `dir` since ter last
@@ -497,17 +599,27 @@ fn backup_page_run(dir: &Path, request: &RunRequest) -> Result<Option<String>, C
     Ok(Some(shown))
 }
 
-/// Write the page's `src/` files into `dir`, and return the other files
-/// the page sent that differ from the folder's: those are never taken from
-/// the browser (they build on this machine, or judge the run).
-fn write_files(dir: &Path, request: &RunRequest) -> Result<Vec<String>, CliError> {
+/// What [`write_files`] did with the page's files.
+#[derive(Debug, Default)]
+struct Written {
+    /// The page's files written into the folder.
+    wrote: Vec<String>,
+    /// The other files the page sent that differ from the folder's: those
+    /// are never taken from the browser (they build on this machine, or
+    /// judge the run).
+    not_written: Vec<String>,
+}
+
+/// Write the page's `src/` files into `dir`, and name the others that
+/// differ from the folder's.
+fn write_files(dir: &Path, request: &RunRequest) -> Result<Written, CliError> {
     let io = |path: &Path, e: std::io::Error| {
         CliError::new(
             "io_error",
             format!("Could not write {}: {e}", path.display()),
         )
     };
-    let mut not_written = Vec::new();
+    let mut written = Written::default();
     for file in &request.files {
         let path = dir.join(&file.path);
         let on_disk = std::fs::read(&path).ok();
@@ -520,7 +632,7 @@ fn write_files(dir: &Path, request: &RunRequest) -> Result<Vec<String>, CliError
             continue;
         }
         if !editable(&file.path) {
-            not_written.push(file.path.clone());
+            written.not_written.push(file.path.clone());
             continue;
         }
         // Every part below the exercise must be a real folder, not a link
@@ -542,8 +654,9 @@ fn write_files(dir: &Path, request: &RunRequest) -> Result<Vec<String>, CliError
             std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
         std::fs::write(&path, &file.content).map_err(|e| io(&path, e))?;
+        written.wrote.push(file.path.clone());
     }
-    Ok(not_written)
+    Ok(written)
 }
 
 /// How long a bench run waits for another driver: [`BENCH_QUEUE`], or
@@ -638,6 +751,7 @@ pub async fn serve(
     dev: bool,
     share: Option<ShareFlags>,
     json: bool,
+    verbose: bool,
 ) -> Result<(), CliError> {
     let config = Config::load()?;
     let port = port.unwrap_or(config.serve_port);
@@ -747,6 +861,7 @@ pub async fn serve(
         simulators: std::sync::Mutex::new(None),
         live: std::sync::Mutex::new(None),
         newest: std::sync::Mutex::new(None),
+        verbose,
     });
     let service = Arc::new(Serve(inner.clone()));
     tokio::select! {
@@ -831,7 +946,12 @@ mod tests {
             std::fs::read_to_string(d.join("src/bin/main.rs")).unwrap(),
             "fn main() {}\n"
         );
-        assert_eq!(not, ["check.yaml", "build.rs"], "Cargo.toml is unchanged");
+        assert_eq!(not.wrote, ["src/bin/main.rs"]);
+        assert_eq!(
+            not.not_written,
+            ["check.yaml", "build.rs"],
+            "Cargo.toml is unchanged"
+        );
         assert_eq!(
             std::fs::read_to_string(d.join("check.yaml")).unwrap(),
             "timeout_ms: 1\n"

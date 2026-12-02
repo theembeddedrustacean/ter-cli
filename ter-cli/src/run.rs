@@ -42,6 +42,10 @@ pub struct RunArgs {
     /// dropped or replaced): the run then ends as `replaced`, before
     /// anything ran.
     pub abort: Option<Abort>,
+    /// `--verbose`: say each step and stream cargo's output, also with
+    /// `--json` or under `ter serve`, and say the cargo command and the
+    /// build's result and time.
+    pub verbose: bool,
 }
 
 /// A run that was posted, for printing or for `ter serve` to return.
@@ -180,7 +184,8 @@ pub struct Built {
     log_path: PathBuf,
     previous: Option<LastRun>,
     elf_sha256: Option<String>,
-    quiet: bool,
+    /// Whether the steps of the run are said on stderr.
+    say: bool,
     ran_in: Option<(Duration, &'static str)>,
 }
 
@@ -188,6 +193,7 @@ pub struct Built {
 /// account, the run folder, cargo.
 pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
     let json = quiet;
+    let say = !json || args.verbose;
     let dir = exercise_dir(args.dir)?;
     let ter = TerToml::load(&dir)?;
     let mode = args.mode.unwrap_or(&ter.mode).to_string();
@@ -268,7 +274,7 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
     };
 
     let (number, recording) = new_recording(&dir)?;
-    if !json {
+    if say {
         let how = match &plan {
             Plan::BuildOnly => "build only".to_string(),
             Plan::NoCheck => "build only, no check.yaml".to_string(),
@@ -309,14 +315,28 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
     if stopped(&abort) {
         return Err(replaced());
     }
+    let target = layout.course_target_dir(&ter.course);
+    if args.verbose {
+        eprintln!(
+            "cargo build --message-format=json-render-diagnostics in {} (build output in {})",
+            dir.display(),
+            target.display()
+        );
+    }
     let build = cargo_build(
         &dir,
         layout.cargo_env(&ter, &dir),
-        &layout.course_target_dir(&ter.course),
+        &target,
         &recording.join(PROGRAM_DIR),
-        !json,
+        say,
         abort.as_ref(),
     )?;
+    if args.verbose {
+        eprintln!("{}", build_line(&build));
+        if let Some(elf) = &build.elf {
+            eprintln!("The program: {}", elf.display());
+        }
+    }
     let log_path = recording.join("build.log");
     write(&log_path, build.log.as_bytes())?;
     if stopped(&abort) {
@@ -343,9 +363,47 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
         log_path,
         previous,
         elf_sha256,
-        quiet,
+        say,
         ran_in: None,
     })
+}
+
+/// The build's result and how long it took, in one line.
+pub fn build_line(build: &crate::build::Build) -> String {
+    let word = if build.ok { "ok" } else { "failed" };
+    format!("Build {word} in {:.1} s", build.duration.as_secs_f64())
+}
+
+/// cargo's diagnostics in a build log: from its first error on, without
+/// the progress lines (`Compiling ...`); the whole log when it names no
+/// error.
+pub fn cargo_errors(log: &str) -> String {
+    let progress = |line: &str| {
+        let word = line.trim_start().split(' ').next().unwrap_or_default();
+        line.starts_with("  ")
+            && matches!(
+                word,
+                "Compiling"
+                    | "Checking"
+                    | "Building"
+                    | "Fresh"
+                    | "Downloaded"
+                    | "Downloading"
+                    | "Updating"
+                    | "Locking"
+                    | "Adding"
+                    | "Blocking"
+            )
+    };
+    let from = log
+        .lines()
+        .position(|line| line.starts_with("error"))
+        .unwrap_or(0);
+    log.lines()
+        .skip(from)
+        .filter(|line| !progress(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A run whose build was stopped: nothing ran, nothing is posted.
@@ -368,6 +426,11 @@ pub struct LiveParts<'a> {
 }
 
 impl Built {
+    /// The build, failed or not.
+    pub fn built(&self) -> &crate::build::Build {
+        &self.build
+    }
+
     /// What a live run needs, when this one is a checked run on sim86
     /// whose build gave a program. Any other run goes [`Self::on_venue`].
     pub fn live_parts(&self) -> Option<LiveParts<'_>> {
@@ -437,7 +500,7 @@ impl Built {
             log_path: self.log_path.clone(),
             previous: self.previous.clone(),
             elf_sha256: self.elf_sha256.clone(),
-            quiet: self.quiet,
+            say: self.say,
             ran_in: None,
         })
     }
@@ -469,7 +532,7 @@ impl Built {
     /// failed build, or a run with nothing to check, is its own outcome.
     pub fn on_venue(&mut self) -> Result<Outcome, CliError> {
         let bench = self.bench.take();
-        let json = self.quiet;
+        let json = !self.say;
         let (plan, build, recording, ter, elf_sha256) = (
             &self.plan,
             &self.build,
@@ -900,6 +963,40 @@ fn answer_json(
 
 /// `point_at_sim`: end the partial line with what completes the exercise
 /// (not when the board-pass line will say it).
+/// The verdicts in an answer as `ter run` prints them, without colour,
+/// for `ter serve --verbose`: one entry per check, each one or more
+/// lines.
+pub fn verdict_lines(answer: &Value) -> Vec<String> {
+    let verdicts: Vec<CheckVerdict> =
+        serde_json::from_value(answer["verdicts"].clone()).unwrap_or_default();
+    let width = verdicts
+        .iter()
+        .map(|v| name(v).chars().count())
+        .max()
+        .unwrap_or(0);
+    let req_width = verdicts
+        .iter()
+        .filter_map(|v| req_column(v).map(str::len))
+        .max()
+        .unwrap_or(0);
+    verdicts
+        .iter()
+        .map(|v| verdict_line(v, req_width, width, false))
+        .collect()
+}
+
+/// What the board printed in a checked run, its last `n` lines, for
+/// `ter serve --verbose`.
+pub fn printed(done: &Done, n: usize) -> Vec<String> {
+    match &done.outcome {
+        Outcome::Checked { transcript, .. } => serial_tail(transcript, n)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bool) {
     let width = verdicts
         .iter()
@@ -1153,6 +1250,19 @@ pub fn exercise_dir(dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargos_errors_are_its_diagnostics_without_the_progress() {
+        let log = "   Compiling esp-hal v1.0.0\n   Compiling exercise v0.1.0 (/c/e)\n\
+                   error[E0425]: cannot find value `led` in this scope\n --> src/main.rs:2:13\n\
+                   \n   Compiling never-mind v0.1.0\nerror: could not compile `exercise`\n";
+        assert_eq!(
+            cargo_errors(log),
+            "error[E0425]: cannot find value `led` in this scope\n --> src/main.rs:2:13\n\n\
+             error: could not compile `exercise`"
+        );
+        assert_eq!(cargo_errors("linker said no\n"), "linker said no");
+    }
 
     #[test]
     fn what_the_venue_said_ends_before_the_run_is_called_not_run() {

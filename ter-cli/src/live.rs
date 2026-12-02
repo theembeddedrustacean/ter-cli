@@ -367,6 +367,13 @@ impl Live {
         let _ = self.events.send(LiveEvent { name, data });
     }
 
+    /// Every event of the run from now on, for the terminal: not a page
+    /// listening, so the run still stops once no page follows it. It
+    /// closes when the run is dropped; a reader stops at `ended`.
+    pub fn watch(&self) -> broadcast::Receiver<LiveEvent> {
+        self.events.subscribe()
+    }
+
     /// The run's events from now on; nothing from before is sent again.
     /// `None` once the run is over: a browser reconnects a closed stream
     /// by itself, and must then be told there is nothing left to follow.
@@ -1935,64 +1942,125 @@ fn ended_as(
     }
 }
 
-fn print_event(event: &LiveEvent) {
+/// Where a line of a live event goes: the board's own output to stdout,
+/// what ter says about the run to stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Out,
+    Err,
+}
+
+/// The lines `ter run --live` prints for `event`, each with its stream.
+fn event_text(event: &LiveEvent) -> Vec<(Stream, String)> {
     let t_ms = event.data["t_ms"].as_f64().unwrap_or(0.0);
+    let one = |stream, line| vec![(stream, line)];
     match event.name {
-        "pin" => println!(
-            "{t_ms:>11.3} ms  {} {}{}",
-            event.data["pin"].as_str().unwrap_or("?"),
-            if event.data["level"] == 1 {
-                "high"
-            } else {
-                "low"
-            },
-            event.data["volts"]
-                .as_f64()
-                .map(|v| format!(" {v:.3} V"))
-                .unwrap_or_default()
+        "pin" => one(
+            Stream::Out,
+            format!(
+                "{t_ms:>11.3} ms  {} {}{}",
+                event.data["pin"].as_str().unwrap_or("?"),
+                if event.data["level"] == 1 {
+                    "high"
+                } else {
+                    "low"
+                },
+                event.data["volts"]
+                    .as_f64()
+                    .map(|v| format!(" {v:.3} V"))
+                    .unwrap_or_default()
+            ),
         ),
-        "serial" => println!(
-            "{t_ms:>11.3} ms  | {}",
-            event.data["line"].as_str().unwrap_or("")
+        "serial" => one(
+            Stream::Out,
+            format!(
+                "{t_ms:>11.3} ms  | {}",
+                event.data["line"].as_str().unwrap_or("")
+            ),
         ),
-        "checks" => eprintln!("The check's time is up and the run is judged."),
-        "input" | "action" if event.data["by"] == "check" => eprintln!(
-            "{t_ms:>11.3} ms  check: {} {}",
-            event.data["part"].as_str().unwrap_or("?"),
-            match event.name {
-                "input" => format!(
-                    "{} = {}",
-                    event.data["name"].as_str().unwrap_or("?"),
-                    event.data["value"]
-                ),
-                _ => event.data["action"].as_str().unwrap_or("?").to_string(),
-            }
+        "checks" => one(
+            Stream::Err,
+            "The check's time is up and the run is judged.".into(),
+        ),
+        "input" | "action" if event.data["by"] == "check" => one(
+            Stream::Err,
+            format!(
+                "{t_ms:>11.3} ms  check: {} {}",
+                event.data["part"].as_str().unwrap_or("?"),
+                match event.name {
+                    "input" => format!(
+                        "{} = {}",
+                        event.data["name"].as_str().unwrap_or("?"),
+                        event.data["value"]
+                    ),
+                    _ => event.data["action"].as_str().unwrap_or("?").to_string(),
+                }
+            ),
         ),
         "display" => {
-            println!(
-                "{:>11.3} ms  {} shows:",
-                event.data["t"].as_f64().unwrap_or(0.0),
-                event.data["part"].as_str().unwrap_or("?")
-            );
+            let mut lines = vec![(
+                Stream::Out,
+                format!(
+                    "{:>11.3} ms  {} shows:",
+                    event.data["t"].as_f64().unwrap_or(0.0),
+                    event.data["part"].as_str().unwrap_or("?")
+                ),
+            )];
             for row in event.data["rows"].as_array().into_iter().flatten() {
                 let row = row.as_str().unwrap_or_default();
-                println!("{:>17}{}", "", row.replace('1', "#").replace('0', "."));
+                lines.push((
+                    Stream::Out,
+                    format!("{:>17}{}", "", row.replace('1', "#").replace('0', ".")),
+                ));
             }
+            lines
         }
-        "reset" => eprintln!(
-            "The board starts again from 0 (sim86 run {}).",
-            event.data["run"].as_str().unwrap_or("?")
+        "reset" => one(
+            Stream::Err,
+            format!(
+                "The board starts again from 0 (sim86 run {}).",
+                event.data["run"].as_str().unwrap_or("?")
+            ),
         ),
         "ended" => {
             let detail = event.data["detail"].as_str().unwrap_or("");
             let sep = if detail.is_empty() { "" } else { ": " };
-            eprintln!(
-                "The run ended ({}{sep}{detail}).",
-                event.data["reason"].as_str().unwrap_or("?")
-            );
+            one(
+                Stream::Err,
+                format!(
+                    "The run ended ({}{sep}{detail}).",
+                    event.data["reason"].as_str().unwrap_or("?")
+                ),
+            )
         }
-        _ => {}
+        _ => Vec::new(),
     }
+}
+
+fn print_event(event: &LiveEvent) {
+    for (stream, line) in event_text(event) {
+        match stream {
+            Stream::Out => println!("{line}"),
+            Stream::Err => eprintln!("{line}"),
+        }
+    }
+}
+
+/// What `ter serve --verbose` says of a live run's `event`, all on
+/// stderr: what `ter run --live` prints, less the pin changes (a busy pin
+/// changes thousands of times a second), and the verdicts once judged.
+pub fn verbose_lines(event: &LiveEvent) -> Vec<String> {
+    if event.name == "pin" {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = event_text(event).into_iter().map(|(_, l)| l).collect();
+    if event.name == "checks" {
+        lines.extend(run::verdict_lines(&event.data));
+        if let Some(message) = event.data["error"]["message"].as_str() {
+            lines.push(message.to_string());
+        }
+    }
+    lines
 }
 
 /// `ter run --sim sim86 --live`: print what the board does until Ctrl-C
