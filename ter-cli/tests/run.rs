@@ -5266,6 +5266,64 @@ async fn a_live_run_too_fast_to_read_is_judged_as_soon_as_it_is_decided() {
     assert!(m.sim86_saw("stopped").contains("fake-run-1"));
 }
 
+/// A live run's pin that changes more often than sim86 gives back edge by
+/// edge in one look (a 1 kHz square wave, thousands of changes a second)
+/// is read in slices: the model sums it up every 100 ms bucket for as
+/// long as it runs, not only for the first thousand changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_runs_busy_pin_is_summed_up_for_the_whole_run() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    // A change every 500 us from 1 s to 4 s: 2000 a second.
+    std::fs::write(
+        m.sim86_bin().join("flood"),
+        "[1000000000, 4000000000, 500000]",
+    )
+    .unwrap();
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut model = LiveStream::open_model(&served, &id).await;
+    // Each bucket's summary of user_led: (from_ms, duty, hz).
+    let mut summed: Vec<(f64, f64, f64)> = Vec::new();
+    while summed.last().is_none_or(|s| s.0 < 3800.0) {
+        let (name, data) = tokio::time::timeout(Duration::from_secs(30), model.next())
+            .await
+            .unwrap_or_else(|_| panic!("no summary past {:?}", summed.last()))
+            .unwrap();
+        if name != "diff" {
+            continue;
+        }
+        for op in data["ops"].as_array().unwrap() {
+            if op[0] == "summary" && op[1] == "user_led" {
+                summed.push((
+                    op[2].as_f64().unwrap(),
+                    op[4].as_f64().unwrap(),
+                    op[5].as_f64().unwrap(),
+                ));
+            }
+        }
+    }
+    served.live_post(&id, "stop", json!({})).await;
+    let full: Vec<&(f64, f64, f64)> = summed
+        .iter()
+        .filter(|s| (1100.0..3900.0).contains(&s.0))
+        .collect();
+    // Every bucket from 1.1 s to 3.9 s, each a 1 kHz square wave.
+    assert_eq!(full.len(), 28, "{summed:?}");
+    for (i, (from, duty, hz)) in full.iter().enumerate() {
+        assert_eq!(*from, 1100.0 + 100.0 * i as f64, "{summed:?}");
+        assert!(
+            (duty - 0.5).abs() < 0.02 && (hz - 1000.0).abs() <= 10.0,
+            "{summed:?}"
+        );
+    }
+}
+
 /// A live run's analog net (a potentiometer's wiper on A0) carries its
 /// volts on each pin event: said when they change, at most once per 50 ms
 /// of board time, with the level they read as. A digital net has none.

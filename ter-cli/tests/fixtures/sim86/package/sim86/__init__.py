@@ -20,9 +20,11 @@ change what it does:
                   its level follows them (high from 2.31 V, low to 0.99 V),
                   and every other net reads 0 V
     flood         [from_ns, to_ns]: mcu.D1 changes every 4 us in that
-                  stretch, as a pin toggled in a loop with no delay does;
-                  a window of more than 1000 changes comes back as a
-                  summary of buckets, as sim86's does
+                  stretch, as a pin toggled in a loop with no delay does,
+                  or every third number of ns when there is one
+                  ([from_ns, to_ns, every_ns]); a window of more than 1000
+                  changes comes back as a summary of buckets, as sim86's
+                  does
     lag           how many ms after the board's time as it is sent an event
                   sent to a running board takes hold, as sim86 runs ahead
                   of the time it says (0); one sent to a paused board takes
@@ -268,10 +270,14 @@ def _flood():
     return json.loads(flood) if flood else None
 
 
+def _every(flood):
+    return flood[2] if len(flood) > 2 else FLOOD_EVERY_NS
+
+
 def _beat_level(t, flood):
     """The LED's level just after time t, with the flood."""
     if flood and flood[0] <= t < flood[1]:
-        k = (t - flood[0]) // FLOOD_EVERY_NS
+        k = (t - flood[0]) // _every(flood)
         return _level(flood[0]) ^ (k % 2)
     return _level(t)
 
@@ -281,11 +287,12 @@ def _beat_edges(a, b, flood, limit=None):
     once there are more than `limit`."""
     if not flood:
         return [(e["timeNs"], 1 if e["state"] == HIGH else 0) for e in _edges(a, b)]
-    f0, f1 = flood
+    f0, f1 = flood[:2]
+    every = _every(flood)
     out = [(e["timeNs"], 1 if e["state"] == HIGH else 0) for e in _edges(a, b) if not f0 <= e["timeNs"] <= f1]
-    k = max(1, (a - f0) // FLOOD_EVERY_NS)
+    k = max(1, (a - f0) // every)
     while True:
-        t = f0 + k * FLOOD_EVERY_NS
+        t = f0 + k * every
         if t >= f1 or t > b:
             break
         if t > a:
@@ -303,11 +310,12 @@ def _beat_count(a, b, flood):
     """How many times the LED changes in (a, b]."""
     if not flood:
         return len(_edges(a, b))
-    f0, f1 = flood
+    f0, f1 = flood[:2]
+    every = _every(flood)
     count = sum(1 for e in _edges(a, b) if not f0 <= e["timeNs"] <= f1)
-    # The flood's changes are at f0 + k * 4 us, k from 1, before f1.
-    k_min = max(1, (a - f0) // FLOOD_EVERY_NS + 1)
-    k_max = min((b - f0) // FLOOD_EVERY_NS, (f1 - 1 - f0) // FLOOD_EVERY_NS)
+    # The flood's changes are at f0 + k * every, k from 1, before f1.
+    k_min = max(1, (a - f0) // every + 1)
+    k_max = min((b - f0) // every, (f1 - 1 - f0) // every)
     count += max(0, k_max - k_min + 1)
     if a < f1 <= b and _beat_level(f1 - 1, flood) != _level(f1):
         count += 1

@@ -124,6 +124,16 @@ OVERLAP_NS = 300_000_000
 # 0.2): this many are out at once, so one still leaves every POLL_S.
 LOOKS = 2
 TAIL_NS = 300_000_000
+# A look at a busy net comes back as a summary once its window holds more
+# than sim86 gives edge by edge (a pin toggled at 1 kHz does within half a
+# second): the net is then read on in slices of its own, each cut to hold
+# about EDGES_PER_SLICE edges and at most CATCH_UP_NS long, for at most
+# CATCH_UP_S of wall clock between two looks and CATCH_UP_READS reads a
+# slice. A net more than BEHIND_NS behind the looks skips on to there.
+CATCH_UP_NS = 1_000_000_000
+CATCH_UP_S = 0.3
+CATCH_UP_READS = 16
+BEHIND_NS = 3_000_000_000
 
 # How long what sim86's catalog says of a part is kept beside the helper.
 CATALOG_S = 24 * 3600
@@ -212,9 +222,10 @@ class Reader:
     edge by edge, or that sim86 no longer holds, is kept as lost: its
     span and how many changes sim86 counted in it, when it says."""
 
-    def __init__(self, run, pin, end_ns):
+    def __init__(self, run, pin, end_ns, max_reads=MAX_READS):
         self.run, self.pin, self.end_ns = run, pin, end_ns
         self.reads = 0
+        self.max_reads = max_reads
         # In time order: ("edges", a, b, trace) or ("lost", a, b, changes).
         self.pieces = []
         # Read in full up to here.
@@ -302,7 +313,7 @@ class Reader:
     def read(self, a, b):
         if b <= a:
             return
-        if self.reads >= MAX_READS:
+        if self.reads >= self.max_reads:
             self.lose(a, b, None)
             return
         trace = self.window(a, b)
@@ -1298,13 +1309,21 @@ class Looks:
 
 class Tail:
     """One net of a running board: each look says what changed since the
-    last one. A stretch too busy to come back edge by edge is not shown;
-    the recording reads it in slices. A quiet tail says nothing: it keeps
-    the levels for the net's volts to carry."""
+    last one. A stretch too busy to come back edge by edge in a look is
+    read on in slices (catch_up), so every change is said, in time order.
+    A quiet tail says nothing: it keeps the levels for the net's volts to
+    carry."""
 
-    def __init__(self, pin, quiet=False):
+    def __init__(self, pin, quiet=False, run=None):
         self.pin = pin
+        self.run = run
+        # Said up to here.
         self.to_ns = 0
+        # How far the looks say the net is recorded: what is past to_ns
+        # is read in slices.
+        self.want = 0
+        # The net's changes a ns in the last slice read; None before one.
+        self.rate = None
         self.last_ns = -1
         self.level = None
         self.begun = False
@@ -1346,10 +1365,9 @@ class Tail:
             and int(trace.get("exactFromNs") or 0) <= need
             and int(trace.get("availableFromNs") or 0) <= need
         )
+        self.want = max(self.want, to_ns)
         if not exact:
-            # What comes next starts from a level the next look gives.
-            self.level = None
-            self.to_ns = max(self.to_ns, to_ns)
+            # Read in slices from to_ns on.
             return
         if not self.begun:
             self.begun = True
@@ -1366,6 +1384,52 @@ class Tail:
                 self.level = new
                 self.said(t, new)
         self.to_ns = max(self.to_ns, to_ns)
+
+    def behind(self):
+        return self.to_ns < self.want
+
+    def catch_up(self, until):
+        """Read on from to_ns towards what the looks reached, a slice at a
+        time, until it is all said or the wall clock is at `until`."""
+        if self.want - self.to_ns > BEHIND_NS:
+            # Too far behind to catch up: on from close to the looks, the
+            # level there read with the next slice.
+            self.to_ns = self.last_ns = self.want - CATCH_UP_NS
+            self.level = None
+        while self.behind() and time.monotonic() < until:
+            a = self.to_ns
+            span = CATCH_UP_NS
+            if self.rate:
+                span = min(span, max(MIN_SLICE_NS, int(EDGES_PER_SLICE / self.rate)))
+            b = min(self.want, a + span)
+            reader = Reader(self.run, self.pin, b, CATCH_UP_READS)
+            try:
+                reader.read(a, b)
+                got = reader.joined()
+            except Exception:  # noqa: BLE001 - a slice not read is skipped
+                self.to_ns = b
+                self.level = None
+                continue
+            level = got.get("initial")
+            if not self.begun and level is not None:
+                self.begun = True
+                self.said(a, level)
+                self.level = level
+            elif level is not None and self.level is None:
+                self.level = level
+                self.said(a, level)
+            changes = 0
+            for t, new in got.get("edges") or []:
+                changes += 1
+                if t <= self.last_ns:
+                    continue
+                self.last_ns = t
+                if new != self.level:
+                    self.level = new
+                    self.said(t, new)
+            changes += sum(c or 0 for _, _, c in got.get("lost") or [])
+            self.rate = changes / (b - a) if changes else None
+            self.to_ns = b
 
 
 class Volts:
@@ -1568,7 +1632,7 @@ def live(request):
         run.resume()
 
         def fresh():
-            tails = {pin: Tail(pin, quiet=pin in analog) for pin in observed}
+            tails = {pin: Tail(pin, quiet=pin in analog, run=run) for pin in observed}
             volts = {pin: Volts(tails[pin]) for pin in observed if pin in analog}
             return tails, volts, {pin: Reader(run, pin, end_ns) for pin in watch}
 
@@ -1642,6 +1706,11 @@ def live(request):
                                 net = volts.get(wire.get("id"))
                                 if net is not None and isinstance(wire.get("analog"), dict):
                                     net.take(wire["analog"])
+                        # The nets too busy for a look, most behind first.
+                        until = time.monotonic() + CATCH_UP_S
+                        for tail in sorted(tails.values(), key=lambda t: t.to_ns):
+                            if tail.behind():
+                                tail.catch_up(until)
                     # How far the board is: the watched nets' looks, so a
                     # shown net that never comes back holds nothing up.
                     if watch:
@@ -1652,6 +1721,9 @@ def live(request):
                             now_ns = board_ns
                     else:
                         now_ns = run.status().time_ns
+                    # Not past a net still being read in slices, so no
+                    # change is said after a time later than it.
+                    now_ns = min([now_ns] + [t.to_ns for t in tails.values() if t.behind()])
                     looked = wall
                     if now_ns > time_said:
                         say({"ev": "time", "t_ns": now_ns})
