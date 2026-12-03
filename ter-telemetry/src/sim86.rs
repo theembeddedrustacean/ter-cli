@@ -1509,17 +1509,23 @@ impl Sim86 {
     /// What the helper is asked to run.
     pub fn request(&self, stimuli: &[Stimulus], program: &Path) -> Value {
         let nets: Vec<&str> = self.plan.watch.iter().map(|w| w.net.as_str()).collect();
-        json!({
+        let mut request = json!({
             "board": absolute(&self.board),
             "firmware": {self.plan.mcu.as_str(): absolute(program)},
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
-            "type": typed(stimuli, &self.plan.ports),
             "display_parts": self.plan.displays,
             "timeout_ms": self.timeout_ms,
             "realtime_ms": Self::realtime_ms(self.timeout_ms),
-        })
+        });
+        // Only a run that types sends "type", so every other request is
+        // the one it was before.
+        let typing = typed(stimuli, &self.plan.ports);
+        if !typing.is_empty() {
+            request["type"] = json!(typing);
+        }
+        request
     }
 
     /// What the helper's `live` mode is asked to run: no simulated-time
@@ -2405,7 +2411,7 @@ mod tests {
 
     #[test]
     fn the_request_names_the_board_the_program_and_the_nets() {
-        let venue = Sim86 {
+        let mut venue = Sim86 {
             helper: Helper {
                 python: "python".into(),
                 script: "ter_sim86.py".into(),
@@ -2435,6 +2441,12 @@ mod tests {
                 "realtime_ms": 150_000,
             })
         );
+        // A run that types sends what it types; one that does not, nothing.
+        venue.plan.ports = typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["console_rx"])).unwrap();
+        let typing_a = [typed_at(1000, "console_rx", "a")];
+        let request = venue.request(&typing_a, Path::new("t/exercise"));
+        assert_eq!(request["type"], json!(typed(&typing_a, &venue.plan.ports)));
+        assert_eq!(request["type"][0]["net"], "mcu.D0");
         assert_eq!(venue.name(), "sim86");
         assert!(venue.provides().contains(&Kind::Stimulus));
     }
