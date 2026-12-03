@@ -18,7 +18,8 @@
 //! `pulse_width_ms`, `off_time_ms` and `duty_pct` take `{min, max}`
 //! (either or both) and `window_ms`; `period_ms` takes `{min, max}` (max always) and a
 //! `window_ms` at least twice max long; `serial_number` takes a regex whose first group is the
-//! number, `min` and `max` (either or both) and `window_ms`.
+//! number, `min` and `max` (either or both) and `window_ms`; `serial_count` takes a regex,
+//! `count: {min, max}` (either or both) and `window_ms`.
 //!
 //! `period_ms` may take `rises: n`, to time a beat of n flashes: each
 //! period is then from one turn-on to the nth after it. `edge_count` may
@@ -37,6 +38,24 @@
 //!     period_ms: { min: 800, max: 2000 }
 //!     rises: 2
 //!     window_ms: [1000, 7000]
+//! ```
+//!
+//! `serial_count` counts the serial lines in the window the regex
+//! matches, the serial twin of `edge_count`: a line is the text up to its
+//! `\n`, without the line end (`\r\n` or `\n`), and counts when the whole of
+//! it is in the window. An empty line is `'^$'`. "Once every second" and
+//! "a blank line after each round of four":
+//!
+//! ```yaml
+//! assert:
+//!   - id: a-reading-every-second
+//!     serial_count: '^Pressure *= *-?\d+ Pa'
+//!     count: { min: 3, max: 3 }
+//!     window_ms: [500, 3500]
+//!   - id: blank-line-after-the-round
+//!     serial_count: '^$'
+//!     count: { min: 1, max: 1 }
+//!     window_ms: [0, 4300]
 //! ```
 //!
 //! A setup step may also `set` an input to a `value` (a dial's position, a
@@ -276,6 +295,13 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// The count of serial lines in the window that `pattern` matches is
+    /// inside `bounds`.
+    SerialCount {
+        pattern: String,
+        bounds: Bounds,
+        window: Window,
+    },
     /// The display part `part` shows `rows` at some moment in the window
     /// (with `not`, any picture but `rows`). `of`: the check the picture
     /// comes from, for `inverted_of` and `not`.
@@ -318,7 +344,10 @@ impl Check {
     /// The pin the check watches, if it watches one.
     pub fn pin(&self) -> Option<&str> {
         match &self.what {
-            What::SerialContains { .. } | What::SerialNumber { .. } | What::Display { .. } => None,
+            What::SerialContains { .. }
+            | What::SerialNumber { .. }
+            | What::SerialCount { .. }
+            | What::Display { .. } => None,
             What::Is { pin, .. }
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
@@ -341,6 +370,7 @@ impl Check {
             What::PeriodMs { .. } => "period_ms",
             What::DutyPct { .. } => "duty_pct",
             What::SerialNumber { .. } => "serial_number",
+            What::SerialCount { .. } => "serial_count",
             What::Display { .. } => "display",
         }
     }
@@ -367,6 +397,7 @@ impl Check {
             | What::PeriodMs { window, .. }
             | What::DutyPct { window, .. }
             | What::SerialNumber { window, .. }
+            | What::SerialCount { window, .. }
             | What::Display { window, .. } => Some(window.1),
         }
     }
@@ -387,7 +418,9 @@ impl CheckFile {
     pub fn needs(&self, check: &Check) -> BTreeSet<Kind> {
         let mut kinds = BTreeSet::new();
         kinds.insert(match check.what {
-            What::SerialContains { .. } | What::SerialNumber { .. } => Kind::Serial,
+            What::SerialContains { .. } | What::SerialNumber { .. } | What::SerialCount { .. } => {
+                Kind::Serial
+            }
             What::Display { .. } => Kind::Display,
             _ => Kind::Pins,
         });
@@ -623,6 +656,8 @@ struct RawCheck {
     from_first_rise: Option<bool>,
     duty_pct: Option<Bounds>,
     serial_number: Option<String>,
+    serial_count: Option<String>,
+    count: Option<Bounds>,
     display: Option<String>,
     rows: Option<Vec<String>>,
     inverted_of: Option<String>,
@@ -954,11 +989,12 @@ impl RawCheck {
             self.period_ms.is_some(),
             self.duty_pct.is_some(),
             self.serial_number.is_some(),
+            self.serial_count.is_some(),
             self.display.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, display"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, serial_count, display"
                     .into(),
             ));
         }
@@ -975,6 +1011,9 @@ impl RawCheck {
         }
         if self.from_first_rise.is_some() && self.edge_count.is_none() {
             return Err(err("from_first_rise is for edge_count".into()));
+        }
+        if self.count.is_some() && self.serial_count.is_none() {
+            return Err(err("count is for serial_count".into()));
         }
         if self.serial_number.is_none() && (self.min.is_some() || self.max.is_some()) {
             return Err(err(
@@ -1092,6 +1131,22 @@ impl RawCheck {
                     min: self.min,
                     max: self.max,
                 },
+                window: window()?,
+            }
+        } else if let Some(pattern) = self.serial_count.clone() {
+            if self.pin.is_some() {
+                return Err(err("serial_count takes no pin".into()));
+            }
+            regex::Regex::new(&pattern)
+                .map_err(|e| err(format!("serial_count is not a regex: {e}")))?;
+            let Some(b) = self.count else {
+                return Err(err(
+                    "serial_count needs count: {min, max}, the number of matching lines".into(),
+                ));
+            };
+            What::SerialCount {
+                pattern,
+                bounds: bounds(b)?,
                 window: window()?,
             }
         } else if let Some(b) = self.period_ms {
@@ -1919,5 +1974,69 @@ assert:
             "timeout_ms: 5000\nsetup:\n  - type: abcdefghij\n    at_ms: 1\n  - type: k\n    at_ms: 2\n  - type: k\n    port: other\n    at_ms: 2\nassert:\n  - id: a\n    serial_contains: x\n    within_ms: 1\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn serial_count_parses_and_refuses_what_it_cannot_judge() {
+        let f = CheckFile::parse(
+            "timeout_ms: 4300\nassert:\n  - id: rate\n    serial_count: '^Pressure *= *-?\\d+ Pa'\n    count: { min: 3, max: 4 }\n    window_ms: [500, 4300]\n  - id: gap\n    serial_count: '^$'\n    count: { min: 1, max: 1 }\n    window_ms: [0, 4300]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.checks[0].what,
+            What::SerialCount {
+                pattern: "^Pressure *= *-?\\d+ Pa".into(),
+                bounds: Bounds {
+                    min: Some(3.0),
+                    max: Some(4.0)
+                },
+                window: Window(500, 4300),
+            }
+        );
+        assert_eq!(f.checks[0].kind_name(), "serial_count");
+        assert_eq!(f.needs(&f.checks[1]), [Kind::Serial].into());
+        assert!(f.checks.iter().all(|c| f.board_grades(c)));
+        assert!(!f.needs_sim());
+
+        let bad = |body: &str| {
+            CheckFile::parse(&format!("timeout_ms: 5000\nassert:\n  - id: a\n{body}")).unwrap_err()
+        };
+        assert!(
+            bad("    serial_count: '(x'\n    count: {min: 1}\n    window_ms: [0, 1000]\n")
+                .contains("serial_count is not a regex")
+        );
+        assert!(
+            bad("    serial_count: x\n    window_ms: [0, 1000]\n")
+                .contains("serial_count needs count")
+        );
+        assert!(
+            bad("    serial_count: x\n    count: {min: 4, max: 3}\n    window_ms: [0, 1000]\n")
+                .contains("min is above max")
+        );
+        assert!(
+            bad("    serial_count: x\n    count: {min: -1}\n    window_ms: [0, 1000]\n")
+                .contains("non-negative")
+        );
+        assert!(
+            bad("    serial_count: x\n    count: {min: 1}\n    window_ms: [1000, 1000]\n")
+                .contains("start < end")
+        );
+        assert!(
+            bad("    serial_count: x\n    count: {min: 1}\n    window_ms: [2000, 1000]\n")
+                .contains("start < end")
+        );
+        assert!(bad("    serial_count: x\n    count: {min: 1}\n").contains("needs window_ms"));
+        assert!(
+            bad("    serial_count: x\n    pin: p\n    count: {min: 1}\n    window_ms: [0, 1000]\n")
+                .contains("serial_count takes no pin")
+        );
+        assert!(
+            bad("    serial_number: '(\\d+)'\n    min: 1\n    count: {min: 1}\n    window_ms: [0, 1000]\n")
+                .contains("count is for serial_count")
+        );
+        assert!(
+            bad("    serial_count: x\n    serial_contains: y\n    count: {min: 1}\n    window_ms: [0, 1000]\n")
+                .contains("exactly one of")
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! `ter telemetry check`, which works with no account.
 
 use crate::spec::{Check, CheckFile, What};
+use crate::words::blank;
 use crate::{CheckStatus, CheckVerdict};
 
 /// A hint for a failed check: the evidence, then the author's hint, or
@@ -66,6 +67,8 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
             "This is the share of the time {pin} is on. Which value in your program sets it, and does it follow the input the check changes?"
         ),
         What::SerialNumber { .. } => "The check reads the number your program prints in that time. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
+        What::SerialCount { pattern, .. } if blank(pattern) => "The check counts the empty lines your program prints in that time: a line end with nothing before it. Where in your loop does that line go, and does it come once per round?".to_string(),
+        What::SerialCount { .. } => "The check counts the lines your program prints in that time that match the pattern. How often does your loop print one, and which wait sets how far apart they are?".to_string(),
         What::Display { .. } => "The check reads the rows the display shows: row 0 at the top, the left pixel first. Which bytes does your program send for each row, and in which order are the bits?".to_string(),
     }
 }
@@ -146,6 +149,31 @@ mod tests {
         assert_eq!(
             advice(&f, &f.checks[0]),
             "Each wait is half a blink. Wait 125 ms, not 500."
+        );
+    }
+
+    #[test]
+    fn a_line_count_asks_about_the_loop() {
+        let f = CheckFile::parse(
+            "timeout_ms: 4300\nassert:\n  - id: gap\n    serial_count: '^$'\n    count: {min: 1, max: 1}\n    window_ms: [0, 4300]\n  - id: rate\n    serial_count: '^P'\n    count: {min: 3, max: 3}\n    window_ms: [500, 3500]\n",
+        )
+        .unwrap();
+        let r = Recording {
+            capture: Capture {
+                venue: "sim86".into(),
+                provides: [Kind::Serial, Kind::Reset].into(),
+                end_us: 4_300_000,
+                ..Capture::default()
+            },
+            events: vec![Event::reset(0), Event::serial(10_000, "P = 1\r\n")],
+        };
+        let v = evaluate(&f, &r);
+        let gap = hint(&f, &f.checks[0], &v[0]).unwrap();
+        assert!(gap.contains("counts the empty lines"), "{gap}");
+        let rate = hint(&f, &f.checks[1], &v[1]).unwrap();
+        assert!(
+            rate.contains("How often does your loop print one"),
+            "{rate}"
         );
     }
 }

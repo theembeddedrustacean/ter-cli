@@ -416,6 +416,19 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             let observed = rec.map(|r| number_seen(r, pattern, bounds, *window, &unit));
             (expected, observed)
         }
+        What::SerialCount {
+            pattern,
+            bounds,
+            window,
+        } => {
+            let expected = format!(
+                "prints {}, {}",
+                lines_wanted(pattern, bounds),
+                span(file, *window, false)
+            );
+            let observed = rec.map(|r| lines_seen(r, pattern, *window));
+            (expected, observed)
+        }
         What::Display {
             part,
             rows,
@@ -973,6 +986,57 @@ fn serial_seen(rec: &Recording, text: &str, when: When) -> String {
         (_, Some(first), _) => format!(
             "the program first printed {text:?} at {} s",
             moment(first.0, window)
+        ),
+    }
+}
+
+/// Whether a `serial_count` pattern matches only an empty line.
+pub(crate) fn blank(pattern: &str) -> bool {
+    matches!(pattern, "^$" | "^\\s*$" | "^ *$")
+}
+
+/// What a `serial_count` asks for: "3 lines that match "^Pressure"",
+/// "one blank line", "no blank line".
+fn lines_wanted(pattern: &str, b: &Bounds) -> String {
+    let n = match (b.min, b.max) {
+        (_, Some(0.0)) => "no".to_string(),
+        (Some(lo), Some(hi)) if lo == hi && lo == 1.0 => "one".to_string(),
+        (Some(lo), Some(hi)) if lo == hi => num(lo),
+        (Some(0.0), Some(hi)) | (None, Some(hi)) => format!("at most {}", num(hi)),
+        (Some(lo), Some(hi)) => format!("{} to {}", num(lo), num(hi)),
+        (Some(lo), None) => format!("at least {}", num(lo)),
+        (None, None) => "any number of".to_string(),
+    };
+    let one = matches!(n.as_str(), "no" | "one" | "at most 1" | "at least 1");
+    match (blank(pattern), one) {
+        (true, true) => format!("{n} blank line"),
+        (true, false) => format!("{n} blank lines"),
+        (false, true) => format!("{n} line that matches {pattern:?}"),
+        (false, false) => format!("{n} lines that match {pattern:?}"),
+    }
+}
+
+/// What a `serial_count` saw: how many lines matched, and when the first
+/// and the last began.
+fn lines_seen(rec: &Recording, pattern: &str, window: Window) -> String {
+    let (found, any) = readings(rec, pattern, window);
+    let what = if blank(pattern) {
+        "blank line"
+    } else {
+        "matching line"
+    };
+    match &found[..] {
+        [] if !any => "the program printed nothing".into(),
+        [] => format!("the program printed no {what} in that time"),
+        [(_, _, at)] => format!(
+            "the program printed one {what}, at {} s",
+            moment(*at, window)
+        ),
+        [(_, _, first), .., (_, _, last)] => format!(
+            "the program printed {} {what}s, the first at {} s and the last at {} s",
+            found.len(),
+            moment(*first, window),
+            moment(*last, window)
         ),
     }
 }
@@ -2061,6 +2125,75 @@ mod tests {
         assert_eq!(
             expected(&exact, &exact.checks[0]),
             "prints the number 3, in the first 1 s"
+        );
+    }
+
+    #[test]
+    fn a_line_count_says_how_many_and_when() {
+        let lines = |texts: &[(u64, &str)]| {
+            let mut e = vec![Event::reset(0)];
+            e.extend(texts.iter().map(|(t, s)| Event::serial(t * 1000, s)));
+            rec(e, 5000)
+        };
+        let rate = file(
+            "",
+            "  - id: r\n    serial_count: '^Pressure'\n    count: { min: 3, max: 3 }\n    window_ms: [500, 3500]\n",
+        );
+        assert_eq!(
+            expected(&rate, &rate.checks[0]),
+            "prints 3 lines that match \"^Pressure\", from 0.5 to 3.5 s after reset"
+        );
+        let readings = lines(&[
+            (10, "Pressure = 1 Pa\r\n"),
+            (1020, "Pressure = 2 Pa\r\n"),
+            (2030, "Pressure = 3 Pa\r\n"),
+            (3040, "Pressure = 4 Pa\r\n"),
+        ]);
+        assert_eq!(
+            words(&rate, &readings).1,
+            "the program printed 3 matching lines, the first at 1.02 s and the last at 3.04 s"
+        );
+        assert_eq!(
+            words(&rate, &lines(&[(10, "Pressure = 1 Pa\r\n")])).1,
+            "the program printed no matching line in that time"
+        );
+        assert_eq!(words(&rate, &lines(&[])).1, "the program printed nothing");
+        let gap = file(
+            "",
+            "  - id: g\n    serial_count: '^$'\n    count: { min: 1, max: 1 }\n    window_ms: [0, 4300]\n",
+        );
+        assert_eq!(
+            expected(&gap, &gap.checks[0]),
+            "prints one blank line, in the first 4.3 s"
+        );
+        assert_eq!(
+            words(&gap, &lines(&[(10, "Pressure = 1 Pa\r\n"), (4070, "\r\n")])).1,
+            "the program printed one blank line, at 4.07 s"
+        );
+        let wanted = |b: &str| {
+            let f = file(
+                "",
+                &format!(
+                    "  - id: g\n    serial_count: '^$'\n    count: {b}\n    window_ms: [0, 1000]\n"
+                ),
+            );
+            expected(&f, &f.checks[0])
+        };
+        assert_eq!(
+            wanted("{ max: 0 }"),
+            "prints no blank line, in the first 1 s"
+        );
+        assert_eq!(
+            wanted("{ min: 2 }"),
+            "prints at least 2 blank lines, in the first 1 s"
+        );
+        assert_eq!(
+            wanted("{ max: 4 }"),
+            "prints at most 4 blank lines, in the first 1 s"
+        );
+        assert_eq!(
+            wanted("{ min: 2, max: 4 }"),
+            "prints 2 to 4 blank lines, in the first 1 s"
         );
     }
 

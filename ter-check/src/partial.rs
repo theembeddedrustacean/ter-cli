@@ -16,7 +16,7 @@
 
 use ter_telemetry::{Decision, Lost, Recording};
 
-use crate::eval::{MS, Periods, Pin, counted, judge, num, periods, verdicts};
+use crate::eval::{MS, Periods, Pin, counted, judge, num, periods, readings, verdicts};
 use crate::spec::{Check, CheckFile, What, When, Window};
 use crate::{CheckStatus, words};
 
@@ -109,6 +109,7 @@ fn span_us(file: &CheckFile, check: &Check, rec: &Recording) -> (u64, u64) {
         | What::PeriodMs { window: w, .. }
         | What::DutyPct { window: w, .. }
         | What::SerialNumber { window: w, .. }
+        | What::SerialCount { window: w, .. }
         | What::Display { window: w, .. } => window(*w),
     }
 }
@@ -304,6 +305,22 @@ fn decisive(
                 None
             }
         }
+        // Lines recorded by the cut are lines in the window: a count
+        // already above max fails, and one at a min with no max passes.
+        What::SerialCount {
+            pattern, bounds, ..
+        } => {
+            let n = readings(rec, pattern, Window(a / MS, b.min(end) / MS))
+                .0
+                .len() as f64;
+            if bounds.max.is_some_and(|m| n > m) {
+                normal(CheckStatus::Fail)
+            } else if bounds.max.is_none() && bounds.min.is_some_and(|m| n >= m) {
+                normal(CheckStatus::Pass)
+            } else {
+                None
+            }
+        }
         What::SerialContains { .. } | What::Display { .. } => {
             let (pass, _) = judge(check, rec);
             if pass && open {
@@ -389,6 +406,7 @@ fn check_span(file: &CheckFile, check: &Check) -> String {
         | What::PeriodMs { window, .. }
         | What::DutyPct { window, .. }
         | What::SerialNumber { window, .. }
+        | What::SerialCount { window, .. }
         | What::Display { window, .. } => words::span(file, *window, false),
     }
 }
@@ -775,6 +793,41 @@ assert:
             "not judged: sim86 ended the run at 4.5 s (its time limit), before this check's time"
         );
         assert_eq!(by_id(&v, "no-flip-while-held").status, Pass);
+    }
+
+    #[test]
+    fn a_line_count_cut_short_fails_only_once_it_is_over_its_max() {
+        let f = CheckFile::parse(
+            "timeout_ms: 4300\nassert:\n  - id: rate\n    serial_count: '^P'\n    count: { min: 3, max: 3 }\n    window_ms: [500, 3500]\n  - id: some\n    serial_count: '^P'\n    count: { min: 2 }\n    window_ms: [500, 3500]\n",
+        )
+        .unwrap();
+        let cut = |lines: &[u64], end_ms: u64| {
+            let mut events = vec![Event::reset(0)];
+            events.extend(lines.iter().map(|t| Event::serial(t * MS, "P = 1\r\n")));
+            Recording {
+                capture: Capture {
+                    venue: "sim86".into(),
+                    provides: [Kind::Serial, Kind::Reset].into(),
+                    end_us: end_ms * MS,
+                    cut: Some(ter_telemetry::sim86::CUT_CHECKED.into()),
+                    ..Capture::default()
+                },
+                events,
+            }
+        };
+        // Two lines by 2 s: the exact count is still open, the minimum met.
+        let v = evaluate(&f, &cut(&[1020, 2030], 2100));
+        assert_eq!(v[0].status, NotObservable);
+        assert_eq!(v[1].status, Pass);
+        // Four lines by 2 s: over the max whatever comes next.
+        let fast = cut(&[600, 900, 1200, 1500], 2100);
+        let v = evaluate(&f, &fast);
+        assert_eq!(v[0].status, Fail);
+        assert_eq!(
+            v[0].observed,
+            "the program printed 4 matching lines, the first at 0.6 s and the last at 1.5 s"
+        );
+        assert_eq!(decided(&f, &fast), Decision::Done);
     }
 
     #[test]

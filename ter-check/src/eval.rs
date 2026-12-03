@@ -20,7 +20,9 @@
 //! strictly: they count as `within` a limit only if the whole span is, and
 //! as `after` a time only if the whole span is. A serial line is in a
 //! window when the whole of it is; a line that crosses an end is in
-//! neither. The duty cycle is the time high over the window's length.
+//! neither. A serial line is the text up to its `\n`, judged without its
+//! line end, so an empty line is the empty text. The duty cycle is the
+//! time high over the window's length.
 
 use ter_telemetry::{EventKind, Kind, Level, Recording};
 
@@ -227,6 +229,16 @@ pub fn expected(check: &Check) -> String {
                 None => format!("{range} on serial {}", window_text(*window)),
             }
         }
+        What::SerialCount {
+            pattern,
+            bounds,
+            window,
+        } => format!(
+            "{} {} matching {pattern:?} {}",
+            bounds_text(bounds),
+            if single(bounds) { "line" } else { "lines" },
+            window_text(*window)
+        ),
         What::Display {
             part,
             rows,
@@ -482,6 +494,25 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             bounds,
             window,
         } => serial_number(rec, pattern, bounds, *window),
+        What::SerialCount {
+            pattern,
+            bounds,
+            window,
+        } => {
+            let (found, any) = readings(rec, pattern, *window);
+            let observed = match &found[..] {
+                [] if !any => "nothing on serial".to_string(),
+                [] => "no matching line".to_string(),
+                [(_, _, at)] => format!("1 matching line, at {} ms", ms(*at)),
+                [(_, _, first), .., (_, _, last)] => format!(
+                    "{} matching lines, the first at {} ms, the last at {} ms",
+                    found.len(),
+                    ms(*first),
+                    ms(*last)
+                ),
+            };
+            (bounds.contains(found.len() as f64), observed)
+        }
         What::Display {
             part,
             rows,
@@ -1438,6 +1469,111 @@ mod tests {
         // A line still open at the end of the run counts once inside.
         let open = serial_rec(&[(1000, "Reading: 3000 mV", 0)]);
         assert_eq!(one(&f, &open).status, Pass);
+    }
+
+    #[test]
+    fn serial_count_counts_the_matching_lines_wholly_in_the_window() {
+        let f = |bounds: &str| {
+            check(&format!(
+                "  - id: rate\n    serial_count: '^Pressure *= *-?\\d+ Pa'\n    count: {bounds}\n    window_ms: [500, 3500]\n"
+            ))
+        };
+        // A reading a second; the 3.49 s one ends after the window does.
+        let r = serial_rec(&[
+            (10, "Pressure = 101325 Pa\r\n", 1),
+            (1020, "Pressure = 101326 Pa\r\n", 1),
+            (1500, "Temperature = 21 C\r\n", 1),
+            (2030, "Pressure = -5 Pa\r\n", 1),
+            (3040, "Pressure = 101327 Pa\r\n", 1),
+            (3499, "Pressure = 101328 Pa\r\n", 2),
+        ]);
+        assert_eq!(
+            got(one(&f("{ min: 3, max: 3 }"), &r)),
+            verdict(
+                Pass,
+                "exactly 3 lines matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "3 matching lines, the first at 1020 ms, the last at 3040 ms"
+            )
+        );
+        assert_eq!(one(&f("{ min: 4 }"), &r).status, Fail);
+        assert_eq!(one(&f("{ max: 2 }"), &r).status, Fail);
+        assert_eq!(one(&f("{ min: 2, max: 4 }"), &r).status, Pass);
+        // No pause: many more than the bounds allow.
+        let fast: Vec<(u64, String, u64)> = (0..300)
+            .map(|i| (i * 10, format!("Pressure = {i} Pa\r\n"), 1))
+            .collect();
+        let fast: Vec<(u64, &str, u64)> =
+            fast.iter().map(|(t, s, d)| (*t, s.as_str(), *d)).collect();
+        assert_eq!(
+            got(one(&f("{ min: 3, max: 3 }"), &serial_rec(&fast))),
+            verdict(
+                Fail,
+                "exactly 3 lines matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "250 matching lines, the first at 500 ms, the last at 2990 ms"
+            )
+        );
+        // Once and stopped.
+        let once = serial_rec(&[(10, "Pressure = 101325 Pa\r\n", 1)]);
+        assert_eq!(
+            one(&f("{ min: 3, max: 3 }"), &once).observed_raw,
+            "no matching line"
+        );
+        assert_eq!(
+            one(&f("{ min: 3, max: 3 }"), &serial_rec(&[])).observed_raw,
+            "nothing on serial"
+        );
+        let single = serial_rec(&[(1000, "Pressure = 1 Pa\n", 1)]);
+        assert_eq!(
+            got(one(&f("{ min: 1, max: 1 }"), &single)),
+            verdict(
+                Pass,
+                "exactly 1 line matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "1 matching line, at 1000 ms"
+            )
+        );
+    }
+
+    #[test]
+    fn serial_count_sees_a_blank_line_with_or_without_its_carriage_return() {
+        let f = check(
+            "  - id: gap\n    serial_count: '^$'\n    count: { min: 1, max: 1 }\n    window_ms: [0, 4300]\n",
+        );
+        let round = |blank: &str| {
+            serial_rec(&[
+                (10, "Pressure = 1 Pa\r\n", 1),
+                (1020, "Pressure = 2 Pa\r\n", 1),
+                (4070, blank, 1),
+                (4090, "Pressure = 3 Pa\r\n", 1),
+            ])
+        };
+        assert_eq!(
+            got(one(&f, &round("\r\n"))),
+            verdict(
+                Pass,
+                "exactly 1 line matching \"^$\" between 0 and 4300 ms",
+                "1 matching line, at 4070 ms"
+            )
+        );
+        assert_eq!(one(&f, &round("\n")).status, Pass);
+        // Split across chunks, as a venue may hand it over.
+        let split = serial_rec(&[
+            (10, "Pressure = 1 Pa\r\n\r", 1),
+            (11, "\nPressure", 1),
+            (12, " = 2 Pa\r\n", 1),
+        ]);
+        assert_eq!(one(&f, &split).observed_raw, "1 matching line, at 10 ms");
+        // No blank line, or one after every reading.
+        assert_eq!(
+            one(&f, &round("Pressure = 9 Pa\r\n")).observed_raw,
+            "no matching line"
+        );
+        let every = serial_rec(&[
+            (10, "Pressure = 1 Pa\r\n\r\n", 1),
+            (1020, "Pressure = 2 Pa\r\n\r\n", 1),
+        ]);
+        assert_eq!(one(&f, &every).status, Fail);
+        // A line with text is not blank, spaces included.
+        assert_eq!(one(&f, &round(" \r\n")).status, Fail);
     }
 
     #[test]
