@@ -234,7 +234,7 @@ pub fn expected(check: &Check) -> String {
             bounds,
             window,
         } => format!(
-            "{} {} matching {pattern:?} {}",
+            "{} {} matching \"{pattern}\" {}",
             bounds_text(bounds),
             if single(bounds) { "line" } else { "lines" },
             window_text(*window)
@@ -1491,7 +1491,7 @@ mod tests {
             got(one(&f("{ min: 3, max: 3 }"), &r)),
             verdict(
                 Pass,
-                "exactly 3 lines matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "exactly 3 lines matching \"^Pressure *= *-?\\d+ Pa\" between 500 and 3500 ms",
                 "3 matching lines, the first at 1020 ms, the last at 3040 ms"
             )
         );
@@ -1508,7 +1508,7 @@ mod tests {
             got(one(&f("{ min: 3, max: 3 }"), &serial_rec(&fast))),
             verdict(
                 Fail,
-                "exactly 3 lines matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "exactly 3 lines matching \"^Pressure *= *-?\\d+ Pa\" between 500 and 3500 ms",
                 "250 matching lines, the first at 500 ms, the last at 2990 ms"
             )
         );
@@ -1527,7 +1527,7 @@ mod tests {
             got(one(&f("{ min: 1, max: 1 }"), &single)),
             verdict(
                 Pass,
-                "exactly 1 line matching \"^Pressure *= *-?\\\\d+ Pa\" between 500 and 3500 ms",
+                "exactly 1 line matching \"^Pressure *= *-?\\d+ Pa\" between 500 and 3500 ms",
                 "1 matching line, at 1000 ms"
             )
         );

@@ -1011,8 +1011,8 @@ fn lines_wanted(pattern: &str, b: &Bounds) -> String {
     match (blank(pattern), one) {
         (true, true) => format!("{n} blank line"),
         (true, false) => format!("{n} blank lines"),
-        (false, true) => format!("{n} line that matches {pattern:?}"),
-        (false, false) => format!("{n} lines that match {pattern:?}"),
+        (false, true) => format!("{n} line that matches \"{pattern}\""),
+        (false, false) => format!("{n} lines that match \"{pattern}\""),
     }
 }
 
