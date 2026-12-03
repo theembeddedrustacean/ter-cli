@@ -119,6 +119,13 @@ pub enum StimulusKind {
         /// `None`: nothing to sense (`null`), for an input that has that.
         value: Option<f64>,
     },
+    /// `text` typed into a serial input: its bytes sent on the receive
+    /// line `name` as 8N1 frames at `baud`.
+    Type {
+        name: String,
+        text: String,
+        baud: u32,
+    },
     Reset,
     Power {
         on: bool,

@@ -102,6 +102,9 @@ pub fn plan(dir: &Path, ter: &TerToml, file: &CheckFile) -> Result<Plan, CliErro
         let pins = std::fs::read_to_string(dir.join(wokwi::PINS_FILE)).ok();
         plan.controls = wokwi::controls(pins.as_deref(), &plan.diagram, &set).map_err(wiring)?;
     }
+    if let Some(port) = file.typed_ports().into_iter().next() {
+        return Err(wiring(WiringError::CannotType(port)));
+    }
     plan.chips = chips(dir, ter)?;
     if let Some(part) = chip_parts(&plan.diagram)
         .into_iter()
@@ -268,9 +271,10 @@ fn checks_for(file: &CheckFile, e: &WiringError) -> Vec<String> {
             on(std::slice::from_ref(pin))
         }
         // A stimulus nobody can apply leaves every check unjudged.
-        WiringError::NoButton { .. } | WiringError::NotAControl(_) | WiringError::NoPart { .. } => {
-            file.checks.iter().map(|c| c.id.clone()).collect()
-        }
+        WiringError::NoButton { .. }
+        | WiringError::NotAControl(_)
+        | WiringError::NoPart { .. }
+        | WiringError::CannotType(_) => file.checks.iter().map(|c| c.id.clone()).collect(),
         WiringError::BadDiagram(_)
         | WiringError::NoBoard
         | WiringError::UnknownBoard(_)

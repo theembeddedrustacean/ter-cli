@@ -87,7 +87,7 @@ use ter_telemetry::sim86::{
     self, Answer, ERROR_LOG, FIRMWARE, Failure, FailureKind, LiveLine, OUTPUT_LOG, PINS_FILE, Plan,
     ProgramLines, REQUEST_FILE, SetupControl, Sim86,
 };
-use ter_telemetry::{Decision, Venue};
+use ter_telemetry::{Decision, Venue, uart};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -311,6 +311,8 @@ pub struct Live {
     commands: AtomicU64,
     /// What the run is for; `None` for a page that did not say.
     pub action: Option<RunAction>,
+    /// board.json and pins.json, which name the net a typed port is.
+    wiring: (String, String),
 }
 
 /// Why a learner's input is refused while the check drives the board.
@@ -324,6 +326,15 @@ impl Live {
 
     pub fn ends_at(&self) -> u64 {
         self.state().ends_at
+    }
+
+    fn typed_line(
+        &self,
+        text: &str,
+        port: Option<&str>,
+        baud: Option<u32>,
+    ) -> Result<Value, String> {
+        type_line(&self.wiring.0, &self.wiring.1, text, port, baud)
     }
 
     pub fn ended(&self) -> bool {
@@ -479,7 +490,7 @@ impl Live {
         if self.action == Some(RunAction::Check)
             && matches!(
                 control,
-                LiveControl::Input { .. } | LiveControl::Action { .. }
+                LiveControl::Input { .. } | LiveControl::Action { .. } | LiveControl::Type { .. }
             )
         {
             return Err(CliError::new("checking", CHECKING));
@@ -487,6 +498,10 @@ impl Live {
         let control = named(&self.state().controls, control);
         if let Some(why) = refused(&self.state().controls, &control) {
             return Err(CliError::new("bad_request", why));
+        }
+        if let LiveControl::Type { text, port, baud } = &control {
+            self.typed_line(text, port.as_deref(), *baud)
+                .map_err(|why| CliError::new("bad_request", why))?;
         }
         // A reset makes a new sim86 run, which may wait for a simulator.
         let patience = match control {
@@ -972,6 +987,7 @@ pub async fn start(
         exercise: OnceLock::new(),
         commands: AtomicU64::new(0),
         action,
+        wiring: (board_json.clone(), pins_json.clone()),
     });
     live.model().set_action(action.map(RunAction::as_str));
     let first = live.listen().expect("a run that has just started");
@@ -1080,6 +1096,39 @@ fn input_named(controls: &[Value], part: &str, name: &str) -> String {
         .and_then(|c| c["name"].as_str())
         .unwrap_or(name)
         .to_string()
+}
+
+/// The helper's line that types `text` into `port` (the console's receive
+/// pin when none) at `baud` (115200 when none), on the board of
+/// `board_json` and `pins_json`, or why it cannot.
+fn type_line(
+    board_json: &str,
+    pins_json: &str,
+    text: &str,
+    port: Option<&str>,
+    baud: Option<u32>,
+) -> Result<Value, String> {
+    let port = port.unwrap_or(ter_check::spec::CONSOLE_RX);
+    let names: Vec<String> = serde_json::from_str::<BTreeMap<String, Value>>(pins_json)
+        .unwrap_or_default()
+        .into_keys()
+        .collect();
+    if !names.iter().any(|n| n == port) {
+        return Err(format!(
+            "This exercise has no pin named {port} to type into (its pins: {}).",
+            names.join(", ")
+        ));
+    }
+    let ports =
+        sim86::typing(board_json, pins_json, &[port.to_string()]).map_err(|e| e.to_string())?;
+    let net = ports
+        .get(port)
+        .ok_or_else(|| format!("{port} is not wired to the board."))?;
+    let steps: Vec<Value> = uart::steps(&uart::unescape(text), baud.unwrap_or(uart::DEFAULT_BAUD))
+        .into_iter()
+        .map(|(ns, level)| json!([ns, level.as_str()]))
+        .collect();
+    Ok(json!({"do": "type", "pin": port, "net": net, "steps": steps}))
 }
 
 /// `control` with an input set by its old name set by its new one.
@@ -1357,6 +1406,12 @@ impl Drive {
                                 LiveControl::Action { part, action } => {
                                     json!({"do": "action", "part": part, "action": action})
                                 }
+                                // Checked when it was asked, against the
+                                // same wiring.
+                                LiveControl::Type { text, port, baud } => self
+                                    .live
+                                    .typed_line(text, port.as_deref(), *baud)
+                                    .unwrap_or_else(|why| json!({"do": "type", "refused": why})),
                             };
                             let mut line = what;
                             line["id"] = json!(next_id);
@@ -1371,6 +1426,11 @@ impl Drive {
                                     LiveControl::Action { part, action } => {
                                         let _ = reply.send(Ok(json!({"ok": true, "accepted": next_id,
                                             "part": part, "action": action})));
+                                        None
+                                    }
+                                    LiveControl::Type { text, port, baud } => {
+                                        let _ = reply.send(Ok(json!({"ok": true, "accepted": next_id,
+                                            "text": text, "port": port, "baud": baud})));
                                         None
                                     }
                                     LiveControl::Reset => {
@@ -1616,6 +1676,16 @@ impl Drive {
                         self.live.model().heard_control(&done, t_ms, cmd.clone());
                         let data = json!({"id": id, "part": part, "action": action, "t_ms": t_ms});
                         self.live.send("action", data.clone());
+                        let mut answer = data;
+                        answer["ok"] = json!(true);
+                        Ok(answer)
+                    }
+                    LiveControl::Type { text, port, baud } => {
+                        drop(state);
+                        let port = port.unwrap_or_else(|| ter_check::spec::CONSOLE_RX.to_string());
+                        let baud = baud.unwrap_or(uart::DEFAULT_BAUD);
+                        let data = json!({"id": id, "text": text, "port": port, "baud": baud, "t_ms": t_ms});
+                        self.live.send("type", data.clone());
                         let mut answer = data;
                         answer["ok"] = json!(true);
                         Ok(answer)
@@ -2154,6 +2224,7 @@ mod tests {
                 })
                 .collect(),
             buttons: BTreeMap::new(),
+            ports: BTreeMap::new(),
             displays: Vec::new(),
         }
     }
@@ -2451,6 +2522,36 @@ mod tests {
         assert_eq!(board.last(at(1_910)), Some(json!({"t_ms": 320.0})));
     }
 
+    #[test]
+    fn the_page_types_into_a_port_as_a_drive_of_its_net() {
+        let board = r#"{"parts": [{"id": "mcu", "type": "NucleoF401RE", "firmware": "fw.elf"},
+                    {"id": "tp", "type": "TestPoint"}],
+          "wires": [{"from": "mcu.D0", "to": "tp.1"}]}"#;
+        let pins = r#"{"console_rx": "mcu.D0", "user_led": "mcu.D13"}"#;
+        let line = type_line(board, pins, r"go\r", None, None).unwrap();
+        assert_eq!(line["do"], "type");
+        assert_eq!(line["net"], "mcu.D0");
+        let steps = line["steps"].as_array().unwrap();
+        // Idle, then 'g', 'o' and CR: three frames of 10 bits, then release.
+        assert_eq!(steps[0], json!([0, "high"]));
+        assert_eq!(steps[1], json!([86_806, "low"]));
+        assert_eq!(
+            steps.last().unwrap(),
+            &json!([uart::span_ns(3, 115_200), "release"])
+        );
+        let slow = type_line(board, pins, "a", Some("console_rx"), Some(9600)).unwrap();
+        assert_eq!(slow["steps"][1], json!([1_041_667, "low"]));
+
+        let unknown = type_line(board, pins, "a", Some("cmd_rx"), None).unwrap_err();
+        assert_eq!(
+            unknown,
+            "This exercise has no pin named cmd_rx to type into (its pins: console_rx, user_led)."
+        );
+        // A pin of the map with no wire to drive.
+        assert!(type_line(board, pins, "a", Some("user_led"), None).is_err());
+        assert!(type_line(board, r#"{"user_led": "mcu.D13"}"#, "a", None, None).is_err());
+    }
+
     #[tokio::test]
     async fn a_run_whose_task_panics_ends_as_a_sim86_error() {
         let (events, _) = broadcast::channel(16);
@@ -2472,6 +2573,7 @@ mod tests {
                 unix_ms(),
             )),
             action: None,
+            wiring: Default::default(),
             events,
             stop,
             control,

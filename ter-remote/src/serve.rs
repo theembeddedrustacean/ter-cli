@@ -13,8 +13,10 @@
 //! Events), lengthens it with `/live/<id>/extend`, pauses and resumes it
 //! with `/live/<id>/pause` and `/live/<id>/resume`, starts it again from
 //! its time 0 with `/live/<id>/reset`, sets what a part senses with
-//! `/live/<id>/input` and sends a part an event with `/live/<id>/action`,
-//! and ends it with `/live/<id>/stop`. `/health` says `"live": true` when the service does
+//! `/live/<id>/input`, sends a part an event with `/live/<id>/action`,
+//! types text into the board's serial input with `/live/<id>/type`
+//! (`{"text": "stop\\r"}`, and `port`, a pin name, and `baud` when not
+//! the console's at 115200), and ends it with `/live/<id>/stop`. `/health` says `"live": true` when the service does
 //! this.
 //!
 //! A service that keeps a live run's model (`"live_model": 1` in
@@ -273,6 +275,14 @@ pub enum LiveControl {
     },
     /// Send a part one of the events it takes (a button's `pressed`).
     Action { part: String, action: String },
+    /// Type `text` into a serial input: `port`, a pin name of the
+    /// exercise, the console's receive pin when none, at `baud`, 115200
+    /// when none, 8N1.
+    Type {
+        text: String,
+        port: Option<String>,
+        baud: Option<u32>,
+    },
 }
 
 /// A failure `ter serve` answers with, as `{"error": {code, message}}`.
@@ -632,6 +642,7 @@ pub fn router(service: Arc<dyn Service>, port: u16, site_origin: &str, dev: bool
         .route("/live/{id}/reset", post(live_reset))
         .route("/live/{id}/input", post(live_input))
         .route("/live/{id}/action", post(live_action))
+        .route("/live/{id}/type", post(live_type))
         .route("/live/{id}/view", get(live_view))
         .route("/live/current", get(live_current))
         .route("/live/{id}/model", get(live_model))
@@ -887,6 +898,35 @@ async fn live_action(State(ctx): State<Ctx>, Path(id): Path<String>, body: Bytes
         .into_response();
     };
     live_control(&ctx, &id, LiveControl::Action { part, action }).await
+}
+
+async fn live_type(State(ctx): State<Ctx>, Path(id): Path<String>, body: Bytes) -> Response {
+    let body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let port = match body.get("port") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => body_text(&body, "port").map(Some).ok_or(v),
+    };
+    let baud = match body.get("baud") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|b| u32::try_from(b).ok())
+            .filter(|b| (300..=4_000_000).contains(b))
+            .map(Some)
+            .ok_or(v),
+    };
+    let (Some(text), Ok(port), Ok(baud)) = (text, port, baud) else {
+        return ServeError::bad_request(
+            "Send {\"text\": \"stop\\r\"}: the text to type, and \"port\", a pin name, and \"baud\", 300 to 4000000, when not the console's at 115200.",
+        )
+        .into_response();
+    };
+    live_control(&ctx, &id, LiveControl::Type { text, port, baud }).await
 }
 
 /// The lesson page frames this address; the browser goes on to the
@@ -1661,6 +1701,14 @@ mod tests {
                 ("l1", LiveControl::Action { part, action }) if part == "btn1" => {
                     Ok(json!({"ok": true, "part": part, "action": action}))
                 }
+                (
+                    "l1",
+                    LiveControl::Type {
+                        text,
+                        port: None,
+                        baud,
+                    },
+                ) => Ok(json!({"ok": true, "text": text, "baud": baud})),
                 ("l1", _) => Err(ServeError::bad_request("No such part on this board.")),
                 (id, _) => Err(no_live(id)),
             };
@@ -1937,7 +1985,26 @@ mod tests {
                 json!({"ok": true, "part": "btn1", "action": "pressed"})
             )
         );
+        for (body, answer) in [
+            (
+                r#"{"text": "stop\r"}"#,
+                json!({"ok": true, "text": "stop\r", "baud": null}),
+            ),
+            (
+                r#"{"text": "a", "port": null, "baud": 9600}"#,
+                json!({"ok": true, "text": "a", "baud": 9600}),
+            ),
+        ] {
+            let (status, _, v) = send(&app, req("POST", "/live/l1/type", Some(SITE), body)).await;
+            assert_eq!((status, v), (StatusCode::OK, answer), "{body}");
+        }
         for (path, body) in [
+            ("/live/l1/type", ""),
+            ("/live/l1/type", r#"{"text": ""}"#),
+            ("/live/l1/type", r#"{"text": "a", "port": ""}"#),
+            ("/live/l1/type", r#"{"text": "a", "baud": 0}"#),
+            ("/live/l1/type", r#"{"text": "a", "baud": "fast"}"#),
+            ("/live/l1/type", r#"{"text": "a", "port": "mcu.D1"}"#),
             ("/live/l1/input", ""),
             ("/live/l1/input", r#"{"part": "ldr1", "name": "lux"}"#),
             (
@@ -2058,6 +2125,7 @@ mod tests {
                 ("POST", "/live/l1/reset"),
                 ("POST", "/live/l1/input"),
                 ("POST", "/live/l1/action"),
+                ("POST", "/live/l1/type"),
             ] {
                 let (status, _, v) = send(&app, req(method, path, origin, "")).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{origin:?} {path}");

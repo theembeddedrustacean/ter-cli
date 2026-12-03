@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::event::{Event, EventKind, EventKinds, Kind, Level, Stimulus, StimulusKind};
 use crate::recording::{Capture, Lost, Recording};
+use crate::uart;
 use crate::venue::{Decide, Decision, Recovery, Venue, VenueError};
 use crate::wokwi::{Ended, run_with_budget};
 
@@ -45,7 +46,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 20;
+pub const HELPER_VERSION: u64 = 21;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -116,6 +117,14 @@ pub enum WiringError {
     NotAButton(String),
     /// A set pin must map to a part's input.
     NotAnInput(String),
+    /// A pin the setup types into must map to a net, `"<part>.<pin>"`.
+    NotAPort(String),
+    /// The setup types into a pin `pins.json` does not name; `message`
+    /// says which step and what the pins are.
+    UnknownPort {
+        pin: String,
+        message: String,
+    },
     /// The net has no wire to another part, so sim86 records nothing.
     NoWire {
         pin: String,
@@ -151,6 +160,11 @@ impl std::fmt::Display for WiringError {
                 f,
                 "{PINS_FILE} must map {p} to a part's input ({{\"part\": ..., \"input\": ...}}) for the setup to set it"
             ),
+            WiringError::NotAPort(p) => write!(
+                f,
+                "{PINS_FILE} must map {p} to a net (\"<part>.<pin>\") for the setup to type into it"
+            ),
+            WiringError::UnknownPort { message, .. } => write!(f, "{message}"),
             WiringError::NoWire { pin, net } => write!(
                 f,
                 "{pin} is {net}, which has no wire to another part in {BOARD_FILE}, so sim86 records nothing on it"
@@ -173,6 +187,8 @@ impl WiringError {
             | WiringError::NotANet(pin)
             | WiringError::NotAButton(pin)
             | WiringError::NotAnInput(pin)
+            | WiringError::NotAPort(pin)
+            | WiringError::UnknownPort { pin, .. }
             | WiringError::NoWire { pin, .. }
             | WiringError::NoPart { pin, .. } => Some(pin),
             WiringError::BadBoard(_) | WiringError::BadPins(_) | WiringError::Programs(_) => None,
@@ -205,6 +221,9 @@ pub struct Plan {
     /// One per distinct watched pin, in check order.
     pub watch: Vec<Watch>,
     pub buttons: BTreeMap<String, Button>,
+    /// The serial inputs the setup types into, by pin name: the net each
+    /// is driven on.
+    pub ports: BTreeMap<String, String>,
     /// The display parts the checks look at, board part ids: their
     /// pictures are recorded beside the nets.
     pub displays: Vec<String>,
@@ -363,8 +382,49 @@ pub fn plan(
         mcu: mcu.to_string(),
         watch: watched,
         buttons,
+        ports: BTreeMap::new(),
         displays: Vec::new(),
     })
+}
+
+/// The nets of the serial inputs `ports` the setup types into, found as a
+/// watched pin's are: each must map to a net of a part on the board, with
+/// a wire to another part, as sim86 drives only a net in its graph.
+pub fn typing(
+    board_json: &str,
+    pins_json: &str,
+    ports: &[String],
+) -> Result<BTreeMap<String, String>, WiringError> {
+    let found = plan(board_json, pins_json, ports, &[], &[]).map_err(|e| match e {
+        WiringError::NotANet(p) => WiringError::NotAPort(p),
+        e => e,
+    })?;
+    Ok(found.watch.into_iter().map(|w| (w.pin, w.net)).collect())
+}
+
+/// The `type` steps of `stimuli` as the helper drives them: per step the
+/// pin, its net, the time and the line's levels from then on, each
+/// `[ns after at_ms, "high" | "low" | "release"]` (see [`crate::uart`]).
+pub fn typed(stimuli: &[Stimulus], ports: &BTreeMap<String, String>) -> Vec<Value> {
+    stimuli
+        .iter()
+        .filter_map(|s| {
+            let StimulusKind::Type { name, text, baud } = &s.kind else {
+                return None;
+            };
+            let net = ports.get(name)?;
+            let steps: Vec<Value> = uart::steps(text.as_bytes(), *baud)
+                .into_iter()
+                .map(|(ns, level)| json!([ns, level.as_str()]))
+                .collect();
+            Some(json!({
+                "pin": name,
+                "net": net,
+                "at_ms": s.at_ms,
+                "steps": steps,
+            }))
+        })
+        .collect()
 }
 
 /// The most nets sim86 observes in one run.
@@ -431,7 +491,9 @@ fn control_step<'a>(
         StimulusKind::Press { name } => (name, Some(1.0)),
         StimulusKind::Release { name } => (name, Some(0.0)),
         StimulusKind::Set { name, value } => (name, *value),
-        StimulusKind::Reset | StimulusKind::Power { .. } => return None,
+        StimulusKind::Type { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => {
+            return None;
+        }
     };
     Some((buttons.get(name)?, value))
 }
@@ -858,7 +920,10 @@ pub fn events(
     let pressed = |s: &Stimulus| match &s.kind {
         StimulusKind::Press { name } | StimulusKind::Release { name } => Some(name.clone()),
         StimulusKind::Set { name, .. } if s.at_ms > 0 => Some(name.clone()),
-        StimulusKind::Set { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => None,
+        StimulusKind::Set { .. }
+        | StimulusKind::Type { .. }
+        | StimulusKind::Reset
+        | StimulusKind::Power { .. } => None,
     };
     // In a recording cut short, the stimuli that had time to take hold.
     let due = |s: &&Stimulus| {
@@ -877,6 +942,31 @@ pub fn events(
             .count();
         if !plan.buttons.contains_key(&name) || acted < wanted {
             return fail(FailureKind::NotApplied, format!("{name} at {} ms", s.at_ms));
+        }
+    }
+    // Each typed text is a drive of its net that sim86 says it applied.
+    let typing = |s: &Stimulus| match &s.kind {
+        StimulusKind::Type { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    for s in stimuli.iter().filter(due) {
+        let Some(name) = typing(s) else { continue };
+        let wanted = stimuli
+            .iter()
+            .filter(|x| x.at_ms == s.at_ms && typing(x).is_some())
+            .count();
+        let applied = answer
+            .applied
+            .iter()
+            .filter(|a| {
+                a.at_ns == Some(s.at_ms * 1_000_000) && a.event.as_deref() == Some("applied")
+            })
+            .count();
+        if !plan.ports.contains_key(&name) || applied < wanted {
+            return fail(
+                FailureKind::NotApplied,
+                format!("typing into {name} at {} ms", s.at_ms),
+            );
         }
     }
 
@@ -1425,6 +1515,7 @@ impl Sim86 {
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
+            "type": typed(stimuli, &self.plan.ports),
             "display_parts": self.plan.displays,
             "timeout_ms": self.timeout_ms,
             "realtime_ms": Self::realtime_ms(self.timeout_ms),
@@ -2051,6 +2142,81 @@ mod tests {
         // A start value is the helper's to make before the run: not in the
         // scenario, so not looked for among the acted events.
         assert!(events(&answer, &p, &[set(0, 1.0)], 3000).is_ok());
+    }
+
+    /// A Nucleo whose D0 (the console's RX, PA3 with SB62 made) is wired
+    /// to a test point, so ter can drive it.
+    const NUCLEO_RX: &str = r#"{"parts": [{"id": "mcu", "type": "NucleoF401RE", "firmware": "fw.elf", "config": {"inputs": {"sb62": 1}}},
+                {"id": "tp", "type": "TestPoint"}],
+      "wires": [{"from": "mcu.D0", "to": "tp.1"}]}"#;
+    const NUCLEO_RX_PINS: &str = r#"{"console_rx": "mcu.D0", "user_led": "mcu.D13", "loose": "mcu.D7",
+      "user_button": {"part": "mcu", "input": "button"}}"#;
+
+    fn typed_at(at_ms: u64, name: &str, text: &str) -> Stimulus {
+        Stimulus {
+            at_ms,
+            kind: StimulusKind::Type {
+                name: name.into(),
+                text: text.into(),
+                baud: 115_200,
+            },
+        }
+    }
+
+    #[test]
+    fn a_type_step_goes_to_sim86_as_a_drive_of_its_net_bit_by_bit() {
+        let ports = typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["console_rx"])).unwrap();
+        assert_eq!(ports["console_rx"], "mcu.D0");
+        let stimuli = [press(500, "user_button"), typed_at(1000, "console_rx", "a")];
+        assert_eq!(
+            typed(&stimuli, &ports),
+            vec![json!({
+                "pin": "console_rx",
+                "net": "mcu.D0",
+                "at_ms": 1000,
+                "steps": [[0, "high"], [86_806, "low"], [95_486, "high"], [104_167, "low"],
+                          [138_889, "high"], [156_250, "low"], [164_931, "high"],
+                          [173_611, "release"]],
+            })]
+        );
+        // A typed port is not a button: no scenario event, no start value.
+        assert_eq!(scenario(&stimuli[1..], &BTreeMap::new()), None);
+
+        // A port with no wire, one that is a part, one not in the map.
+        assert_eq!(
+            typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["loose"])).unwrap_err(),
+            WiringError::NoWire {
+                pin: "loose".into(),
+                net: "mcu.D7".into()
+            }
+        );
+        let part = typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["user_button"])).unwrap_err();
+        assert_eq!(part, WiringError::NotAPort("user_button".into()));
+        assert_eq!(part.pin(), Some("user_button"));
+        assert!(part.to_string().contains("user_button"), "{part}");
+        assert!(typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["cmd_rx"])).is_err());
+    }
+
+    #[test]
+    fn typing_sim86_did_not_apply_is_never_judged() {
+        let mut p = nucleo_plan();
+        p.ports = typing(NUCLEO_RX, NUCLEO_RX_PINS, &names(&["console_rx"])).unwrap();
+        let run = |applied: &str| {
+            parse(&NUCLEO_RUN.replace(r#""applied": ["#, &format!(r#""applied": [{applied}"#)))
+                .unwrap()
+        };
+        let typed_a = [typed_at(1500, "console_rx", "a")];
+        let err = events(&run(""), &p, &typed_a, 3000).unwrap_err();
+        assert_eq!(err.kind, FailureKind::NotApplied);
+        assert!(
+            err.message.contains("typing into console_rx at 1500 ms"),
+            "{}",
+            err.message
+        );
+        let applied = r#"{"atNs": 1500000000, "event": "applied", "plan": 3}, "#;
+        assert!(events(&run(applied), &p, &typed_a, 3000).is_ok());
+        // Past the run's end it was never due.
+        assert!(events(&run(""), &p, &[typed_at(4000, "console_rx", "a")], 3000).is_ok());
     }
 
     /// What the helper printed for the pilot's Nucleo button toggle

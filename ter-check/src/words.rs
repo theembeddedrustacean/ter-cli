@@ -745,10 +745,29 @@ fn moments(file: &CheckFile) -> Vec<Moment> {
                 let_go_ms: None,
                 release: false,
             }),
+            Setup::Type { text, at_ms, .. } => out.push(Moment {
+                at_ms: *at_ms,
+                clause: typed(text),
+                tap_end: false,
+                let_go_ms: None,
+                release: false,
+            }),
         }
     }
     out.sort_by_key(|m| m.at_ms);
     out
+}
+
+/// "`stop` and Enter are typed", "`a` is typed": a line end at the end
+/// of the text is Enter, any other control byte is written as its escape.
+fn typed(text: &str) -> String {
+    let body = text.trim_end_matches(['\r', '\n']);
+    let shown: String = body.escape_debug().collect();
+    match (shown.is_empty(), body.len() < text.len()) {
+        (true, _) => "Enter is typed".into(),
+        (false, true) => format!("`{shown}` and Enter are typed"),
+        (false, false) => format!("`{shown}` is typed"),
+    }
 }
 
 /// The pin held down over all of `[a, b]` (`b` none: to the end), if one is.

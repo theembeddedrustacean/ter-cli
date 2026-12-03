@@ -12,6 +12,7 @@ pub mod event;
 pub mod local;
 pub mod recording;
 pub mod sim86;
+pub mod uart;
 pub mod vcd;
 pub mod venue;
 pub mod wokwi;

@@ -58,6 +58,26 @@
 //!     window_ms: [3500, 5000]
 //! ```
 //!
+//! A setup step may `type` text into the board's serial input, as a
+//! person at a terminal would: its bytes go to the receive pin as 8N1
+//! frames at `baud` (115200 when not given), the first from `at_ms` on.
+//! `port` is a pin name of the exercise, the receive pin; without it, the
+//! console's, `console_rx`. `"\r"` is Enter; `\r`, `\n`, `\t` and `\\`
+//! are the byte they stand for in any quoting:
+//!
+//! ```yaml
+//! setup:
+//!   - type: "stop\r"
+//!     at_ms: 1500
+//!   - type: 'a'
+//!     at_ms: 3000
+//!     port: uart_rx
+//!     baud: 115200
+//! ```
+//!
+//! A board ter hears through serial only, and Wokwi, do not type: as with
+//! `set`, a check the typing acts on is the simulator's to judge.
+//!
 //! A check may carry a `hint`, one or two sentences from the author that
 //! point at the likely fix, shown when it fails. `labels` names a pin as
 //! the board and the lesson call it, for the sentences that say what a
@@ -124,7 +144,12 @@
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
+use ter_telemetry::uart;
 use ter_telemetry::{Kind, Level, Stimulus, StimulusKind};
+
+/// The pin a `type` step with no `port` types into: the console's receive
+/// pin, as the exercise's pin map names it.
+pub const CONSOLE_RX: &str = "console_rx";
 
 /// A parsed, validated `check.yaml`.
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +186,25 @@ pub enum Setup {
         value: Option<f64>,
         at_ms: u64,
     },
+    /// `text` typed into the serial input `port` (the console's when
+    /// `None`) at `baud`, from `at_ms` on. The text is the bytes sent,
+    /// escapes already read.
+    Type {
+        text: String,
+        port: Option<String>,
+        baud: u32,
+        at_ms: u64,
+    },
+}
+
+impl Setup {
+    /// The pin a `type` step types into.
+    pub fn port(&self) -> Option<&str> {
+        match self {
+            Setup::Type { port, .. } => Some(port.as_deref().unwrap_or(CONSOLE_RX)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,9 +380,10 @@ impl CheckFile {
 
     /// What `check` needs to be seen: its own event kind, and stimulus
     /// when the setup acts on it: any press or release (every check is
-    /// judged under it), or a `set` at or before the check's last moment.
-    /// A check that ends before the first `set` sees the start values, as
-    /// a board does.
+    /// judged under it), or a `set` or `type` at or before the check's
+    /// last moment. A check that ends before the first `set` sees the
+    /// start values, as a board does, and one that ends before the first
+    /// `type` has had nothing typed.
     pub fn needs(&self, check: &Check) -> BTreeSet<Kind> {
         let mut kinds = BTreeSet::new();
         kinds.insert(match check.what {
@@ -348,7 +393,9 @@ impl CheckFile {
         });
         let acts = self.setup.iter().any(|s| match s {
             Setup::Press { .. } | Setup::Release { .. } => true,
-            Setup::Set { at_ms, .. } => check.ends_ms().is_none_or(|end| *at_ms <= end),
+            Setup::Set { at_ms, .. } | Setup::Type { at_ms, .. } => {
+                check.ends_ms().is_none_or(|end| *at_ms <= end)
+            }
         });
         if acts {
             kinds.insert(Kind::Stimulus);
@@ -438,6 +485,38 @@ impl CheckFile {
         pins
     }
 
+    /// The serial inputs the setup types into, each once.
+    pub fn typed_ports(&self) -> Vec<String> {
+        let mut ports: Vec<String> = Vec::new();
+        for port in self.setup.iter().filter_map(Setup::port) {
+            if !ports.iter().any(|p| p == port) {
+                ports.push(port.to_string());
+            }
+        }
+        ports
+    }
+
+    /// Whether every serial input the setup types into is one of `pins`,
+    /// the exercise's pin names; else what is wrong, naming the step.
+    pub fn ports_known(&self, pins: &[String]) -> Result<(), String> {
+        for (i, step) in self.setup.iter().enumerate() {
+            let Some(port) = step.port() else { continue };
+            if pins.iter().any(|p| p == port) {
+                continue;
+            }
+            let which = match step {
+                Setup::Type { port: None, .. } => format!(
+                    "setup[{i}] types into the console, {CONSOLE_RX}, and the exercise has no pin of that name; give the step a port"
+                ),
+                _ => format!(
+                    "setup[{i}] types into {port}, and the exercise has no pin of that name"
+                ),
+            };
+            return Err(format!("{which} (its pins: {})", pins.join(", ")));
+        }
+        Ok(())
+    }
+
     /// The setup as timed stimuli: a press with `hold_ms` is a press and a
     /// release. In time order; at one instant, in file order.
     pub fn stimuli(&self) -> Vec<Stimulus> {
@@ -469,6 +548,16 @@ impl CheckFile {
                     kind: StimulusKind::Set {
                         name: pin.clone(),
                         value: *value,
+                    },
+                }),
+                Setup::Type {
+                    text, baud, at_ms, ..
+                } => out.push(Stimulus {
+                    at_ms: *at_ms,
+                    kind: StimulusKind::Type {
+                        name: s.port().unwrap_or(CONSOLE_RX).to_string(),
+                        text: text.clone(),
+                        baud: *baud,
                     },
                 }),
             }
@@ -505,6 +594,10 @@ struct RawSetup {
     press: Option<String>,
     release: Option<String>,
     set: Option<String>,
+    #[serde(rename = "type")]
+    typed: Option<String>,
+    port: Option<String>,
+    baud: Option<u32>,
     /// Absent, or present as a number or null.
     #[serde(default, deserialize_with = "present")]
     value: Option<Option<f64>>,
@@ -566,6 +659,7 @@ impl RawFile {
             .enumerate()
             .map(|(i, s)| s.validate(i))
             .collect::<Result<Vec<_>, _>>()?;
+        overlapping_typing(&setup)?;
         if self.asserts.is_empty() {
             return Err("the assert list is empty".into());
         }
@@ -721,13 +815,82 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>
     Option::<f64>::deserialize(d).map(Some)
 }
 
+/// The baud rates a `type` step may name.
+const BAUDS: std::ops::RangeInclusive<u32> = 300..=4_000_000;
+
+/// Two `type` steps on one port must not hold the line at once: the
+/// second starts once the first has sent its last stop bit.
+fn overlapping_typing(setup: &[Setup]) -> Result<(), String> {
+    let spans: Vec<(usize, &str, u64, u64)> = setup
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            Setup::Type {
+                text, baud, at_ms, ..
+            } => {
+                let start = at_ms * 1_000_000;
+                let end = start + uart::span_ns(text.len(), *baud);
+                Some((i, s.port()?, start, end))
+            }
+            _ => None,
+        })
+        .collect();
+    for (n, (i, port, start, end)) in spans.iter().enumerate() {
+        for (j, other, o_start, o_end) in &spans[n + 1..] {
+            if port == other && start < o_end && o_start < end {
+                return Err(format!(
+                    "setup[{i}] and setup[{j}] type into {port} at once: the text of setup[{i}] takes {:.3} ms",
+                    (end - start) as f64 / 1e6
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl RawSetup {
     fn validate(self, i: usize) -> Result<Setup, String> {
+        let one_of = || format!("setup[{i}] needs exactly one of press, release, set, type");
+        if let Some(text) = self.typed {
+            if self.press.is_some() || self.release.is_some() || self.set.is_some() {
+                return Err(one_of());
+            }
+            if self.hold_ms.is_some() {
+                return Err(format!("setup[{i}]: hold_ms is for press only"));
+            }
+            if self.value.is_some() {
+                return Err(format!("setup[{i}]: value is for set only"));
+            }
+            if text.is_empty() {
+                return Err(format!("setup[{i}]: type needs the text to send"));
+            }
+            if self.port.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                return Err(format!(
+                    "setup[{i}]: port is empty; leave it out for the console"
+                ));
+            }
+            let baud = self.baud.unwrap_or(uart::DEFAULT_BAUD);
+            if !BAUDS.contains(&baud) {
+                return Err(format!(
+                    "setup[{i}]: baud {baud} is not a serial rate ({} to {})",
+                    BAUDS.start(),
+                    BAUDS.end()
+                ));
+            }
+            let bytes = uart::unescape(&text);
+            return Ok(Setup::Type {
+                text: String::from_utf8(bytes).expect("escapes are ASCII"),
+                port: self.port,
+                baud,
+                at_ms: self.at_ms,
+            });
+        }
+        if self.port.is_some() || self.baud.is_some() {
+            return Err(format!("setup[{i}]: port and baud are for type only"));
+        }
         if let Some(pin) = self.set {
             if self.press.is_some() || self.release.is_some() {
-                return Err(format!(
-                    "setup[{i}] needs exactly one of press, release, set"
-                ));
+                return Err(one_of());
             }
             if self.hold_ms.is_some() {
                 return Err(format!("setup[{i}]: hold_ms is for press only"));
@@ -761,9 +924,7 @@ impl RawSetup {
                 at_ms: self.at_ms,
             }),
             (None, Some(_)) => Err(format!("setup[{i}]: hold_ms is for press only")),
-            _ => Err(format!(
-                "setup[{i}] needs exactly one of press, release, set"
-            )),
+            _ => Err(one_of()),
         }
     }
 }
@@ -1660,5 +1821,103 @@ assert:
         )
         .unwrap_err();
         assert!(missing.contains("set needs a value"), "{missing}");
+    }
+    #[test]
+    fn a_type_step_parses_and_its_mistakes_are_refused() {
+        let f = CheckFile::parse(
+            "timeout_ms: 3000
+setup:
+  - type: a
+    at_ms: 1000
+  - type: 'stop\\r'
+    port: cmd_rx
+    baud: 9600
+    at_ms: 2000
+assert:
+  - id: a
+    serial_contains: Key A
+    within_ms: 3000
+",
+        )
+        .unwrap();
+        assert_eq!(
+            f.setup[0],
+            Setup::Type {
+                text: "a".into(),
+                port: None,
+                baud: 115_200,
+                at_ms: 1000
+            }
+        );
+        // `\r` written out in a single-quoted string is the one byte.
+        assert_eq!(
+            f.setup[1],
+            Setup::Type {
+                text: "stop\r".into(),
+                port: Some("cmd_rx".into()),
+                baud: 9600,
+                at_ms: 2000
+            }
+        );
+        assert_eq!(f.typed_ports(), ["console_rx", "cmd_rx"]);
+        assert_eq!(
+            f.stimuli()[0].kind,
+            StimulusKind::Type {
+                name: "console_rx".into(),
+                text: "a".into(),
+                baud: 115_200
+            }
+        );
+        // A setup step needs the simulator, as a set does.
+        assert!(f.needs_sim());
+        assert!(f.needs(&f.checks[0]).contains(&Kind::Stimulus));
+        assert_eq!(
+            f.ports_known(&["console_rx".into(), "cmd_rx".into(), "led".into()]),
+            Ok(())
+        );
+        let unknown = f
+            .ports_known(&["console_rx".into(), "led".into()])
+            .unwrap_err();
+        assert_eq!(
+            unknown,
+            "setup[1] types into cmd_rx, and the exercise has no pin of that name (its pins: console_rx, led)"
+        );
+        let console = f.ports_known(&["cmd_rx".into()]).unwrap_err();
+        assert!(
+            console.starts_with("setup[0] types into the console, console_rx"),
+            "{console}"
+        );
+
+        let setup = |step: &str| {
+            CheckFile::parse(&format!(
+                "timeout_ms: 5000\nsetup:\n{step}assert:\n  - id: a\n    serial_contains: x\n    within_ms: 1\n"
+            ))
+            .unwrap_err()
+        };
+        assert_eq!(
+            setup("  - type: ''\n    at_ms: 1\n"),
+            "setup[0]: type needs the text to send"
+        );
+        assert!(setup("  - type: a\n    port: ' '\n    at_ms: 1\n").contains("port is empty"));
+        assert!(
+            setup("  - type: a\n    baud: 0\n    at_ms: 1\n")
+                .contains("baud 0 is not a serial rate")
+        );
+        assert!(setup("  - type: a\n    value: 1\n    at_ms: 1\n").contains("set only"));
+        assert!(setup("  - type: a\n    hold_ms: 1\n    at_ms: 1\n").contains("press only"));
+        assert!(
+            setup("  - type: a\n    press: b\n    at_ms: 1\n")
+                .contains("exactly one of press, release, set, type")
+        );
+        assert!(setup("  - press: b\n    baud: 9600\n    at_ms: 1\n").contains("for type only"));
+        // Ten bytes at 115200 hold the line 0.955 ms: 1 ms later is free.
+        assert!(
+            setup("  - type: abcdefghij\n    at_ms: 1\n  - type: k\n    at_ms: 1\n")
+                .contains("setup[0] and setup[1] type into console_rx at once")
+        );
+        CheckFile::parse(
+            "timeout_ms: 5000\nsetup:\n  - type: abcdefghij\n    at_ms: 1\n  - type: k\n    at_ms: 2\n  - type: k\n    port: other\n    at_ms: 2\nassert:\n  - id: a\n    serial_contains: x\n    within_ms: 1\n",
+        )
+        .unwrap();
     }
 }

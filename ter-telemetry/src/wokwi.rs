@@ -128,6 +128,9 @@ pub enum WiringError {
         pin: String,
         part: String,
     },
+    /// The setup types into this serial input, and ter cannot type into
+    /// a Wokwi run.
+    CannotType(String),
 }
 
 impl std::fmt::Display for WiringError {
@@ -162,6 +165,10 @@ impl std::fmt::Display for WiringError {
             WiringError::NoPart { pin, part } => write!(
                 f,
                 "{pin} names the part {part}, which is not in diagram.json"
+            ),
+            WiringError::CannotType(p) => write!(
+                f,
+                "the setup types into {p}, and ter cannot type into a Wokwi run"
             ),
         }
     }
@@ -507,8 +514,12 @@ pub fn scenario(
                     (Some(c), Some(value)) => (Some(&c.part), c.control.as_str(), *value),
                     _ => continue,
                 },
-                // Wokwi has no power; a reset is not in check.yaml's vocabulary.
-                StimulusKind::Reset | StimulusKind::Power { .. } => continue,
+                // Wokwi has no power; a reset is not in check.yaml's
+                // vocabulary. ter does not type into Wokwi: a file that
+                // types is refused before it gets here.
+                StimulusKind::Type { .. } | StimulusKind::Reset | StimulusKind::Power { .. } => {
+                    continue;
+                }
             };
             if let Some(part) = part {
                 out.push_str(&format!(
@@ -1035,6 +1046,14 @@ mod tests {
                 gpio: "GPIO18".into(),
                 board: "board-xiao-esp32-c3".into()
             }
+        );
+    }
+
+    #[test]
+    fn typing_is_refused_naming_the_port() {
+        assert_eq!(
+            WiringError::CannotType("console_rx".into()).to_string(),
+            "the setup types into console_rx, and ter cannot type into a Wokwi run"
         );
     }
 

@@ -98,6 +98,25 @@ pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringE
         .filter_map(|c| c.pin().map(str::to_string))
         .collect();
     let mut plan = sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())?;
+    let ports = file.typed_ports();
+    if !ports.is_empty() {
+        let names: Vec<String> =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(pins)
+                .map_err(|e| WiringError::BadPins(e.to_string()))?
+                .keys()
+                .cloned()
+                .collect();
+        file.ports_known(&names)
+            .map_err(|message| WiringError::UnknownPort {
+                pin: ports
+                    .iter()
+                    .find(|p| !names.contains(p))
+                    .cloned()
+                    .unwrap_or_default(),
+                message,
+            })?;
+        plan.ports = sim86::typing(board, pins, &ports)?;
+    }
     let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(board)
         .ok()
         .and_then(|b| b.get("parts").or_else(|| b.get("components")).cloned())

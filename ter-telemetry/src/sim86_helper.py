@@ -59,6 +59,13 @@ The request's "set" lists the inputs check.yaml sets ("pin", "part",
 inputs, set after the board file's own. The later ones are in the
 request's scenario.
 
+The request's "type" lists the text check.yaml types into a serial input
+("pin", "net", "at_ms", "steps"): each is a drive of the net from at_ms
+on, its "steps" [ns after at_ms, "high" | "low" | "release"] as ter
+worked them out, planned while the board is paused at 0. In a live run,
+"type" ("net", "steps") is planned the same way a little past the time
+last seen, and answered "type" with the board time it starts at.
+
 A part whose catalog says its event is a JSON object of one number in a
 range ('Event: {"speed_rpm": 0..5000} ...') takes that number as an
 input of the same name, set by sending the part that object; null is
@@ -82,7 +89,7 @@ import threading
 import time
 import warnings
 
-HELPER = 20
+HELPER = 21
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -776,6 +783,17 @@ def part_controls(board, client, starts):
     return parts
 
 
+def start_typing(run, request):
+    """Plan the text check.yaml types, on a board paused at 0: a drive of
+    each step's net from its time on, with ter's levels."""
+    for item in request.get("type") or []:
+        steps = [(int(ns), str(level)) for ns, level in item["steps"]]
+        try:
+            run.schedule("drive", item["net"], steps, at=f"{int(item['at_ms'])}ms")
+        except Exception as e:  # noqa: BLE001 - said as the setup's problem
+            raise Failed("setup", f"{item.get('pin')}: sim86 would not drive {item['net']}: {e}")
+
+
 def observe(run, pins):
     """Have sim86 record these nets from now: `observe` in newer packages,
     `watch` in older ones."""
@@ -831,6 +849,7 @@ def record(request):
             # Nothing before this moment was recorded: not a run to judge.
             return answer
         start_inputs(run, starts, inputs)
+        start_typing(run, request)
         if watch:
             observe(run, watch)
         if shows.parts:
@@ -1079,6 +1098,8 @@ class Worker(threading.Thread):
             told.saw(run, halt.time_ns)
             self.chain = None
             return {"ev": what + "d", "t_ns": halt.time_ns}
+        if what == "type":
+            return self.typing(run, asked)
         if what == "input":
             part = str(asked["part"])
             action = action_of(told.inputs, part, str(asked["name"]), asked["value"])
@@ -1127,9 +1148,38 @@ class Worker(threading.Thread):
         answer["t_ns"] = at_ns
         say(answer)
 
+    def typing(self, run, asked):
+        """Plan a drive of the net with ter's levels: on a paused board from
+        the time it holds, on a running one a little past the time last
+        seen. Answered "type" once sim86 says it started it."""
+        net = str(asked["net"])
+        steps = [(int(ns), str(level)) for ns, level in asked["steps"]]
+        if self.told.paused:
+            t_ns = run.status().time_ns
+        else:
+            t_ns = self.told.board_ns(run) + LEAD_NS
+        # Whole ms, as the page shows them.
+        t_ns = -(-t_ns // 1_000_000) * 1_000_000
+        plan = (run, run.schedule("drive", net, steps, at=f"{t_ns // 1_000_000}ms"))
+        answer = {"ev": "type", "id": asked.get("id")}
+        if self.told.paused:
+            with self.lock:
+                self.mine.add((run.id, plan[1]))
+            answer["t_ns"] = t_ns
+            return answer
+        with self.lock:
+            self.mine.add((run.id, plan[1]))
+            at_ns = self.early.pop(plan, None)
+            if at_ns is None:
+                self.waiting[plan] = answer
+                return None
+        answer["t_ns"] = at_ns
+        return answer
+
     def heard(self, run, frame):
-        """A frame of `run`, as sim86 sends it: a plan done answers its press."""
-        if frame.get("type") != "fault_event" or frame.get("event") != "acted":
+        """A frame of `run`, as sim86 sends it: a plan done answers its press,
+        a drive started answers its typing."""
+        if frame.get("type") != "fault_event" or frame.get("event") not in ("acted", "applied"):
             return
         try:
             plan, at_ns = (run, int(frame["plan"])), int(frame["atNs"])
@@ -1606,6 +1656,7 @@ def live(request):
             if not halt.paused or halt.time_ns != 0:
                 raise Failed("not_paused", f"the recording starts {halt.time_ns / 1e6:.3f} ms in")
             start_inputs(new, starts, inputs)
+            start_typing(new, request)
             if watch:
                 observe(new, watch)
             if shown:
