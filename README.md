@@ -48,6 +48,14 @@ tools ter installed (`ter install --update`). When the site needs a newer
 ter than yours, ter offers to update itself. `--yes` answers its
 questions.
 
+To remove ter, run `ter self-uninstall`. It lists what it will remove,
+with paths and sizes, and asks first (default no): your stored tokens
+and keys, ter's settings, the tools it installed in its own folders and
+ter itself, the way it was installed. It never removes Rust, rustup,
+Python or the tools cargo installed. Your courses folder holds your own
+code, so it is a separate question, default no (`--keep-courses` or
+`--remove-courses` answer it). `--yes` answers the first question.
+
 ## Quick start
 
 ```
@@ -97,6 +105,7 @@ ter serve --share | ter connect  share an ESP32-C3 as a bench, or use one
 ter venues                       the boards and tools ter can see
 ter doctor                       what is missing or wrong here, and the fix
 ter self-update                  update ter, then the tools it installed
+ter self-uninstall               remove ter and everything it put here
 ```
 
 `ter <command> --help` shows the options for each command. Every command
