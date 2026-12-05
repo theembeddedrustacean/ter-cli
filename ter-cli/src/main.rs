@@ -33,6 +33,7 @@ mod status;
 mod survey;
 mod telemetry;
 mod token_store;
+mod uninstall;
 mod venues;
 mod whoami;
 
@@ -55,8 +56,9 @@ struct Cli {
     root: Option<PathBuf>,
 
     /// Answer yes to what ter would ask: update ter when the site needs a
-    /// newer one, install stable Rust for `ter self-update`, and let
-    /// xiao-generate install what a `ter new` project needs.
+    /// newer one, install stable Rust for `ter self-update`, let
+    /// xiao-generate install what a `ter new` project needs, and let
+    /// `ter self-uninstall` remove ter (your courses stay).
     #[arg(long, global = true)]
     yes: bool,
 
@@ -307,6 +309,22 @@ enum Command {
     /// the installer or cargo binstall, `cargo +stable install ter-cli
     /// --locked --force` for one cargo built. Then the tools ter installed.
     SelfUpdate,
+    /// Remove ter and everything it put on this machine: its stored
+    /// tokens and keys, its settings, the tools it installed in its own
+    /// folders, and ter itself, the way it was installed.
+    ///
+    /// Lists it all first and asks (default no; `--yes` answers). Never
+    /// removes Rust, rustup, Python or the tools cargo installed. Your
+    /// courses folder holds your own code: it is asked about on its own
+    /// (default no), or say with `--keep-courses` / `--remove-courses`.
+    SelfUninstall {
+        /// Keep the courses folder without asking.
+        #[arg(long)]
+        keep_courses: bool,
+        /// Remove the courses folder too, without asking.
+        #[arg(long, conflicts_with = "keep_courses")]
+        remove_courses: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -490,6 +508,17 @@ async fn main() -> ExitCode {
 async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
     match command {
         Command::SelfUpdate => self_update::run(json, yes).await.map(|_| ()),
+        Command::SelfUninstall {
+            keep_courses,
+            remove_courses,
+        } => {
+            let courses = match (keep_courses, remove_courses) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            };
+            uninstall::run(json, yes, courses)
+        }
         Command::Login { no_browser } => {
             let session = Session::open()?;
             login::login(&session, json, !no_browser).await

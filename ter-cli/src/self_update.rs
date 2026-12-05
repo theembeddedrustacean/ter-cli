@@ -32,7 +32,7 @@ use crate::install::{cargo_install, execute, rustup_stable};
 use crate::output::{CliError, ask_yes, can_ask, print_error, print_json};
 use crate::prebuilt;
 
-const PACKAGE: &str = "ter-cli";
+pub(crate) const PACKAGE: &str = "ter-cli";
 
 /// ter-cli's file in crates.io's sparse index: one line of JSON per
 /// release. `TER_CRATES_INDEX` names another file (the tests' own).
@@ -47,7 +47,7 @@ const BINSTALL: &str = "cargo binstall ter-cli --force";
 
 /// How this ter was installed.
 #[derive(Debug, PartialEq)]
-enum Method {
+pub(crate) enum Method {
     /// `cargo install` from crates.io: cargo builds the new ter.
     Cargo,
     /// `cargo install --path` from the checkout at this path.
@@ -114,13 +114,13 @@ fn method(source: Option<&str>, in_cargo_bin: bool, binstalled: bool, marker: bo
 }
 
 /// This ter: its program, cargo's bin folder and how it was installed.
-struct Here {
-    exe: Option<PathBuf>,
-    bin: Option<PathBuf>,
-    method: Method,
+pub(crate) struct Here {
+    pub exe: Option<PathBuf>,
+    pub bin: Option<PathBuf>,
+    pub method: Method,
 }
 
-fn here() -> Here {
+pub(crate) fn here() -> Here {
     let home = cargo_home();
     let record = home
         .as_ref()
@@ -586,7 +586,7 @@ fn newest_in(index: &str) -> Option<Version> {
         .max()
 }
 
-fn cargo_home() -> Option<PathBuf> {
+pub(crate) fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
