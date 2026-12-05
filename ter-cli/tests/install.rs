@@ -81,7 +81,7 @@ impl Machine {
         let site = serve(move |_| {
             let newest = std::fs::read_to_string(fake.join("newest-ter-cli"))
                 .unwrap_or_else(|_| "9.1.0".into());
-            (200, index(newest.trim()))
+            (200, index(newest.trim()).into_bytes())
         });
         let m = Self {
             root,
@@ -189,6 +189,72 @@ impl Machine {
         self.run(&ter, dir.path(), &["self-update"], args, env)
     }
 
+    /// A ter that `install.sh` installed: this ter, copied into ~/.ter/bin
+    /// with the installer's note beside it.
+    fn installer_ter(&self) -> PathBuf {
+        let dir = self.root.path().join(".ter/bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ter = dir.join("ter");
+        std::fs::copy(env!("CARGO_BIN_EXE_ter"), &ter).unwrap();
+        std::fs::write(
+            dir.join(".ter-install.json"),
+            r#"{"installed_by": "install.sh", "version": "0.1.0", "target": "x"}"#,
+        )
+        .unwrap();
+        ter
+    }
+
+    /// A machine with no Rust: no cargo, no rustup.
+    fn without_rust(&self) {
+        std::fs::remove_file(self.bin().join("cargo")).unwrap();
+        std::fs::remove_file(self.bin().join("rustup")).unwrap();
+    }
+
+    /// ter's releases on a web server, with release `version` for this
+    /// machine: its archive holds a ter that logs what it is asked. With
+    /// `tampered`, the archive served is not the one its checksum is of.
+    fn releases(&self, version: &str, tampered: bool) -> String {
+        let name = asset(version);
+        let work = self.root.path().join("release");
+        let top = work.join(format!("ter-{version}-{}", target()));
+        std::fs::create_dir_all(&top).unwrap();
+        let ter = top.join("ter");
+        std::fs::write(
+            &ter,
+            format!(
+                "#!/bin/sh\necho \"released ter $*\" >> \"$FAKE/log\"\n[ \"$1\" = --version ] && echo \"ter {version}\"\n[ \"$1\" = --json ] && echo '{{\"updated\": []}}'\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = work.join(&name);
+        let made = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&work)
+            .arg(top.file_name().unwrap())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let sums = format!("{}  {name}\n", sha256(&bytes));
+        if tampered {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+        }
+        let path = format!("/download/v{version}/{name}");
+        serve(move |asked| {
+            if asked == path {
+                (200, bytes.clone())
+            } else if asked == format!("{path}.sha256") {
+                (200, sums.clone().into_bytes())
+            } else {
+                (404, b"Not Found".to_vec())
+            }
+        })
+    }
+
     /// `command` of a ter that cargo installed, at a terminal where the
     /// learner types `typed`: stdout is captured, `stderr` holds what the
     /// terminal showed.
@@ -233,7 +299,7 @@ fn busy_retry<T>(mut start: impl FnMut() -> std::io::Result<T>) -> T {
 
 /// A web server on this machine: every request gets the status and JSON
 /// body `answer` gives for its path. Returns its address.
-fn serve(answer: impl Fn(&str) -> (u16, String) + Send + 'static) -> String {
+fn serve(answer: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -251,10 +317,11 @@ fn serve(answer: impl Fn(&str) -> (u16, String) + Send + 'static) -> String {
             let (status, body) = answer(&path);
             write!(
                 stream,
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             )
             .ok();
+            stream.write_all(&body).ok();
         }
     });
     url
@@ -866,6 +933,214 @@ fn self_update_with_no_rustup_uses_the_cargo_there_and_never_a_nightly_one() {
         text(&out.stderr)
     );
     assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+}
+
+/// The release target of this machine, as ter's archives name it.
+fn target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        other => panic!("no release target for {other:?}"),
+    }
+}
+
+fn asset(version: &str) -> String {
+    format!("ter-{version}-{}.tar.gz", target())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("sha256sum 2>/dev/null || shasum -a 256")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(bytes)?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    text(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn self_update_of_an_installed_ter_downloads_the_release_with_no_rust_there() {
+    let m = Machine::new();
+    m.without_rust();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
+    let releases = m.releases("9.9.9", false);
+    let ter = m.installer_ter();
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["self-update", "--json"],
+        &[],
+        &[("TER_RELEASES_URL", &releases)],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    assert!(!log.contains("cargo") && !log.contains("rustup"), "{log}");
+    // The new ter was asked its version before it moved in, then updated
+    // the tools.
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "released ter --version",
+            "released ter --json install --update"
+        ],
+        "{log}"
+    );
+    assert!(
+        std::fs::read_to_string(&ter)
+            .unwrap()
+            .contains("released ter"),
+        "ter was not replaced"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "installer");
+    assert_eq!(v["old"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["new"], "9.9.9");
+    assert_eq!(v["rebuilt"], true);
+    assert_eq!(
+        v["command"],
+        format!("{releases}/download/v9.9.9/{}", asset("9.9.9"))
+    );
+    assert_eq!(v["tools"]["updated"], serde_json::json!([]));
+    let said = text(&out.stderr);
+    assert!(said.contains("Checked its SHA-256."), "{said}");
+    let note: Value =
+        serde_json::from_slice(&std::fs::read(ter.with_file_name(".ter-install.json")).unwrap())
+            .unwrap();
+    assert_eq!(note["version"], "9.9.9");
+    // Nothing left behind next to ter.
+    let left: Vec<_> = std::fs::read_dir(ter.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+}
+
+#[test]
+fn self_update_refuses_a_release_archive_that_is_not_the_one_its_checksum_is_of() {
+    let m = Machine::new();
+    m.without_rust();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
+    let releases = m.releases("9.9.9", true);
+    let ter = m.installer_ter();
+    let before = std::fs::read(&ter).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["self-update"],
+        &[],
+        &[("TER_RELEASES_URL", &releases)],
+    );
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("error[update_failed]"), "{err}");
+    assert!(err.contains("Refused the download"), "{err}");
+    assert!(err.contains("ter is unchanged"), "{err}");
+    assert_eq!(std::fs::read(&ter).unwrap(), before);
+    assert_eq!(m.log(), "", "the download ran");
+}
+
+#[test]
+fn self_update_of_an_installed_ter_with_no_release_files_yet_changes_nothing() {
+    let m = Machine::new();
+    m.without_rust();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
+    // The server has 9.9.8's files only.
+    let releases = m.releases("9.9.8", false);
+    let ter = m.installer_ter();
+    let before = std::fs::read(&ter).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["self-update"],
+        &[],
+        &[("TER_RELEASES_URL", &releases)],
+    );
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("ter 9.9.9 may not have its release files yet"),
+        "{err}"
+    );
+    assert!(err.contains("install.sh | sh"), "{err}");
+    assert_eq!(std::fs::read(&ter).unwrap(), before);
+}
+
+#[test]
+fn self_update_of_the_newest_installed_ter_downloads_nothing() {
+    let m = Machine::new();
+    m.without_rust();
+    std::fs::write(
+        m.root.path().join("newest-ter-cli"),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .unwrap();
+    let ter = m.installer_ter();
+    let dir = tempfile::tempdir().unwrap();
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["self-update", "--json"],
+        // Nothing answers there: a download would fail.
+        &[],
+        &[("TER_RELEASES_URL", "http://127.0.0.1:1")],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "installer");
+    assert_eq!(v["rebuilt"], false);
+    assert_eq!(v["command"], "ter install --update");
+    assert!(v["tools"].is_object(), "{v}");
+}
+
+#[test]
+fn self_update_of_a_binstalled_ter_downloads_the_release_into_cargos_bin_folder() {
+    let m = Machine::new();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "9.9.9").unwrap();
+    let releases = m.releases("9.9.9", false);
+    let ter = m.cargo_ter();
+    let record = m.root.path().join("cargo-home/binstall");
+    std::fs::create_dir_all(&record).unwrap();
+    std::fs::write(
+        record.join("crates-v1.json"),
+        r#"{"name":"ter-cli","version_req":"*","current_version":"0.1.0","bins":["ter"]}"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.run(
+        &ter,
+        dir.path(),
+        &["self-update", "--json"],
+        &[],
+        &[("TER_RELEASES_URL", &releases)],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!m.log().contains("cargo"), "{}", m.log());
+    assert!(
+        std::fs::read_to_string(&ter)
+            .unwrap()
+            .contains("released ter")
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "binstall");
+    assert_eq!(v["new"], "9.9.9");
 }
 
 /// A site whose oldest accepted ter is 99.0.0.

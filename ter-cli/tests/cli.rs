@@ -178,8 +178,8 @@ fn bad_config_file_is_config_error() {
     assert_eq!(v["error"]["code"], "config_error");
 }
 
-/// A ter cargo did not install (this one, from the build folder) cannot
-/// update itself: it says what to run.
+/// A ter that neither cargo nor the installer installed (this one, from
+/// the build folder) cannot update itself: it says what to run.
 #[test]
 fn self_update_of_a_ter_cargo_did_not_install_says_what_to_run() {
     let cargo_home = tempfile::tempdir().unwrap();
@@ -199,7 +199,7 @@ fn self_update_of_a_ter_cargo_did_not_install_says_what_to_run() {
     assert_eq!(v["source"], "other");
     assert_eq!(
         v["command"],
-        "cargo +stable install ter-cli --locked --force"
+        "curl -fsSL https://raw.githubusercontent.com/theembeddedrustacean/ter-cli/main/install.sh | sh"
     );
 }
 

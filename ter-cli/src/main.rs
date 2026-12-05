@@ -19,6 +19,7 @@ mod model;
 mod new;
 mod output;
 mod pagesync;
+mod prebuilt;
 mod record;
 mod remote;
 mod run;
@@ -301,9 +302,10 @@ enum Command {
         #[arg(long, conflicts_with_all = ["dir", "token_stdin"])]
         update: bool,
     },
-    /// Update ter to the newest release (`cargo +stable install ter-cli
-    /// --locked --force`, only when crates.io has a newer one), then the
-    /// tools ter installed.
+    /// Update ter to the newest release, only when crates.io has a newer
+    /// one, the way it was installed: the release archive for a ter from
+    /// the installer or cargo binstall, `cargo +stable install ter-cli
+    /// --locked --force` for one cargo built. Then the tools ter installed.
     SelfUpdate,
 }
 

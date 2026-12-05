@@ -1,14 +1,23 @@
 //! `ter self-update`.
 //!
+//! How ter updates depends on how it was installed (`Method`).
+//!
 //! A ter that cargo installed asks crates.io for the newest release. When
 //! that is this ter, nothing is built; when it is newer, ter is installed
 //! again with `cargo +stable install ter-cli --locked --force`: on rustup's
 //! stable toolchain, which is installed first (after asking) if rustup has
 //! none; with no rustup, on the cargo there is, never a nightly one. When
 //! crates.io cannot be asked, cargo installs without `--force`, so it
-//! builds only a newer ter. Then the tools ter installed are updated (`ter
-//! install --update`). A ter that cargo did not install is told what to
-//! run.
+//! builds only a newer ter.
+//!
+//! A ter installed from a release archive (by `install.sh`, `install.ps1`
+//! or `cargo binstall`) asks crates.io the same, then downloads the newest
+//! release's archive for its target from GitHub, checks it against the
+//! release's SHA-256 file and puts the new ter in its own place. No Rust
+//! is needed.
+//!
+//! Either way the tools ter installed are updated next (`ter install
+//! --update`). Any other ter is told what to run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +30,7 @@ use ter_gen::install as plan;
 
 use crate::install::{cargo_install, execute, rustup_stable};
 use crate::output::{CliError, ask_yes, can_ask, print_error, print_json};
+use crate::prebuilt;
 
 const PACKAGE: &str = "ter-cli";
 
@@ -28,21 +38,130 @@ const PACKAGE: &str = "ter-cli";
 /// release. `TER_CRATES_INDEX` names another file (the tests' own).
 const INDEX: &str = "https://index.crates.io/te/r-/ter-cli";
 
-/// The one command that installs or updates ter, everywhere ter names it.
+/// The command that installs or updates ter with cargo, everywhere ter
+/// names it for a ter that cargo built.
 pub const COMMAND: &str = "cargo +stable install ter-cli --locked --force";
+
+/// The same with cargo-binstall, which downloads the release archive.
+const BINSTALL: &str = "cargo binstall ter-cli --force";
+
+/// How this ter was installed.
+#[derive(Debug, PartialEq)]
+enum Method {
+    /// `cargo install` from crates.io: cargo builds the new ter.
+    Cargo,
+    /// `cargo install --path` from the checkout at this path.
+    Path(String),
+    /// `cargo binstall`: a release archive, in cargo's bin folder.
+    Binstall,
+    /// `install.sh` or `install.ps1`: a release archive, with
+    /// `prebuilt::MARKER` beside it.
+    Installer,
+    /// Anything else: a build folder, a copy, a package.
+    Other,
+}
+
+impl Method {
+    /// Its name in the `--json` answer.
+    fn source(&self) -> &'static str {
+        match self {
+            Method::Cargo => "cargo",
+            Method::Path(_) => "path",
+            Method::Binstall => "binstall",
+            Method::Installer => "installer",
+            Method::Other => "other",
+        }
+    }
+
+    /// Whether ter updates itself from a release archive.
+    fn prebuilt(&self) -> bool {
+        matches!(self, Method::Binstall | Method::Installer)
+    }
+
+    /// The command that installs the newest ter the same way.
+    fn command(&self) -> &'static str {
+        match self {
+            Method::Cargo | Method::Path(_) => COMMAND,
+            Method::Binstall => BINSTALL,
+            Method::Installer | Method::Other => prebuilt::install_command(),
+        }
+    }
+}
+
+/// How ter was installed, from what this machine says:
+///
+/// - `source`: where cargo's `.crates2.json` says ter-cli came from;
+/// - `in_cargo_bin`: whether the running ter is in cargo's bin folder;
+/// - `binstalled`: whether cargo-binstall's own record lists ter-cli;
+/// - `marker`: whether the installers' note is next to the running ter.
+///
+/// cargo's record counts only for the ter in cargo's bin folder, as it
+/// always has. The note is what tells an installer's ter: a ter that is
+/// merely somewhere other than cargo's bin folder may be a build folder's
+/// or a copy, which an update must not overwrite.
+fn method(source: Option<&str>, in_cargo_bin: bool, binstalled: bool, marker: bool) -> Method {
+    match source {
+        Some(source) if in_cargo_bin && source.starts_with("path+") => Method::Path(
+            source["path+".len()..]
+                .trim_start_matches("file://")
+                .to_string(),
+        ),
+        Some(_) if in_cargo_bin && binstalled => Method::Binstall,
+        Some(_) if in_cargo_bin => Method::Cargo,
+        _ if marker => Method::Installer,
+        _ => Method::Other,
+    }
+}
+
+/// This ter: its program, cargo's bin folder and how it was installed.
+struct Here {
+    exe: Option<PathBuf>,
+    bin: Option<PathBuf>,
+    method: Method,
+}
+
+fn here() -> Here {
+    let home = cargo_home();
+    let record = home
+        .as_ref()
+        .and_then(|home| std::fs::read_to_string(home.join(".crates2.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let binstalled = home
+        .as_ref()
+        .and_then(|home| std::fs::read_to_string(home.join("binstall/crates-v1.json")).ok())
+        .is_some_and(|text| binstall_lists_ter(&text));
+    let bin = home.map(|h| h.join("bin"));
+    let exe = std::env::current_exe().ok();
+    let in_cargo_bin = match (&exe, &bin) {
+        (Some(exe), Some(bin)) => same_dir(exe, bin),
+        _ => false,
+    };
+    let marker = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|dir| dir.join(prebuilt::MARKER).is_file());
+    let method = method(
+        recorded_source(record.as_ref()).as_deref(),
+        in_cargo_bin,
+        binstalled,
+        marker,
+    );
+    Here { exe, bin, method }
+}
 
 #[derive(Debug, Serialize)]
 struct Answer {
-    /// `cargo` (updated now), `path` (built from a checkout) or `other`
-    /// (not installed by cargo): the last two are told what to run.
+    /// How ter was installed (`Method::source`): `cargo`, `binstall` and
+    /// `installer` update now; `path` (built from a checkout) and `other`
+    /// are told what to run.
     source: &'static str,
     old: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     new: Option<String>,
-    /// What was run, or what to run.
+    /// What was run or downloaded, or what to run.
     command: String,
-    /// Whether cargo built ter again; false when this ter was already the
-    /// newest release.
+    /// Whether ter was replaced (built again by cargo, or downloaded);
+    /// false when this ter was already the newest release.
     #[serde(skip_serializing_if = "Option::is_none")]
     rebuilt: Option<bool>,
     /// What `ter install --update` of the new ter answered.
@@ -51,10 +170,11 @@ struct Answer {
 }
 
 /// Whether a command the site refused as too old may offer to update ter:
-/// not `--json`, and ter may ask or `--yes` answered. Not on Windows, where
-/// a running ter cannot be replaced.
+/// not `--json`, and ter may ask or `--yes` answered. On Windows only a
+/// ter from a release archive, which moves itself aside: a running ter
+/// cannot be replaced by cargo there.
 pub fn may_offer(json: bool, yes: bool) -> bool {
-    !json && !cfg!(windows) && (yes || can_ask(json))
+    !json && (!cfg!(windows) || here().method.prebuilt()) && (yes || can_ask(json))
 }
 
 /// After the site refused this ter as too old: ask (unless `--yes`) and
@@ -72,74 +192,46 @@ pub async fn offer(yes: bool) {
     }
 }
 
-/// `ter self-update`; the version ter is at after it, when it was cargo's
+/// `ter self-update`; the version ter is at after it, when it was ter's
 /// to update.
 pub async fn run(json: bool, yes: bool) -> Result<Option<String>, CliError> {
     let old = env!("CARGO_PKG_VERSION").to_string();
-    let home = cargo_home();
-    let record = home
-        .as_ref()
-        .and_then(|home| std::fs::read_to_string(home.join(".crates2.json")).ok())
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let bin = home.map(|h| h.join("bin"));
-    let exe = std::env::current_exe().ok();
-    let cargos = match (&exe, &bin) {
-        (Some(exe), Some(bin)) => same_dir(exe, bin),
-        _ => false,
-    };
+    let Here { exe, bin, method } = here();
     let exe_shown = exe
         .as_deref()
         .map_or_else(|| "ter".to_string(), |e| e.display().to_string());
-
-    let answer = match recorded_source(record.as_ref()) {
-        Some(source) if cargos && source.starts_with("path+") => {
-            let path = source["path+".len()..].trim_start_matches("file://");
-            tell(
-                json,
-                Answer {
-                    source: "path",
-                    old,
-                    new: None,
-                    command: COMMAND.into(),
-                    rebuilt: None,
-                    tools: None,
-                },
-                &format!(
-                    "This ter was built from your checkout at {path}. To update it to the newest release, run:\n\n    {COMMAND}\n\nor pull the checkout and run `cargo install --path {path} --locked --force`. Then run `ter install --update` to update the tools ter installed."
-                ),
-            )
-        }
-        Some(_) if cargos && cfg!(windows) => tell(
+    let told = |text: String| {
+        tell(
             json,
             Answer {
-                source: "cargo",
-                old,
+                source: method.source(),
+                old: old.clone(),
                 new: None,
-                command: COMMAND.into(),
+                command: method.command().into(),
                 rebuilt: None,
                 tools: None,
             },
-            &format!(
-                "Windows cannot replace ter while it runs. Close this terminal, open a new one and run:\n\n    {COMMAND}\n    ter install --update\n"
-            ),
-        ),
-        Some(_) if cargos => {
+            &text,
+        )
+    };
+
+    let answer = match (&method, &exe) {
+        (Method::Path(path), _) => told(format!(
+            "This ter was built from your checkout at {path}. To update it to the newest release, run:\n\n    {COMMAND}\n\nor pull the checkout and run `cargo install --path {path} --locked --force`. Then run `ter install --update` to update the tools ter installed."
+        )),
+        (Method::Cargo, _) if cfg!(windows) => told(format!(
+            "Windows cannot replace ter while it runs. Close this terminal, open a new one and run:\n\n    {COMMAND}\n    ter install --update\n"
+        )),
+        (Method::Cargo, _) => {
             update(&old, bin.as_deref().unwrap_or(Path::new(".")), json, yes).await?
         }
-        _ => tell(
-            json,
-            Answer {
-                source: "other",
-                old,
-                new: None,
-                command: COMMAND.into(),
-                rebuilt: None,
-                tools: None,
-            },
-            &format!(
-                "This ter ({exe_shown}) was not installed by cargo, so it cannot update itself. Install Rust from https://rustup.rs if you have not, then run:\n\n    {COMMAND}\n\nremove {exe_shown}, so the new ter is the one your shell finds, and run `ter install --update` to update the tools ter installed."
-            ),
-        ),
+        (Method::Binstall | Method::Installer, Some(exe)) => {
+            update_prebuilt(&old, exe, &method, json).await?
+        }
+        _ => told(format!(
+            "This ter ({exe_shown}) was not installed by ter's installer or by cargo, so it cannot update itself. To install the newest ter, run:\n\n    {}\n\n(or, to build it with Rust, `{COMMAND}`), remove {exe_shown}, so the new ter is the one your shell finds, and run `ter install --update` to update the tools ter installed.",
+            Method::Other.command()
+        )),
     };
     if json {
         print_json(&answer);
@@ -154,16 +246,20 @@ fn tell(json: bool, answer: Answer, text: &str) -> Answer {
     answer
 }
 
+/// A line of progress: on stdout, or on stderr when stdout is for the
+/// `--json` answer.
+fn say(json: bool, line: &str) {
+    if json {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
 /// Install ter again with cargo when crates.io has a newer one, then have
 /// the new ter update the tools.
 async fn update(old: &str, bin: &Path, json: bool, yes: bool) -> Result<Answer, CliError> {
-    let say = |line: String| {
-        if json {
-            eprintln!("{line}");
-        } else {
-            println!("{line}");
-        }
-    };
+    let say = |line: String| say(json, &line);
     let fail = |m: String| CliError::new("update_failed", m);
     // Out of any project, whose toolchain file could pick the toolchain.
     let dir = std::env::temp_dir();
@@ -214,9 +310,145 @@ async fn update(old: &str, bin: &Path, json: bool, yes: bool) -> Result<Answer, 
             (new, cmd.to_string(), force || !same)
         }
     };
+    let answer = Answer {
+        source: Method::Cargo.source(),
+        old: old.into(),
+        new: Some(new),
+        command,
+        rebuilt: Some(rebuilt),
+        tools: None,
+    };
+    update_tools(&new_ter, answer, json)
+}
 
-    say("Updating the tools ter installed: `ter install --update`".into());
-    let mut tools = Command::new(&new_ter);
+/// Download the newest release's archive for this machine when crates.io
+/// has a newer ter, put its ter in the place of `exe`, then have the new
+/// ter update the tools.
+async fn update_prebuilt(
+    old: &str,
+    exe: &Path,
+    method: &Method,
+    json: bool,
+) -> Result<Answer, CliError> {
+    let fail = |m: String| CliError::new("update_failed", m);
+    // What Windows moved aside the last time.
+    std::fs::remove_file(prebuilt::aside(exe)).ok();
+
+    let newest = newest_release().await.map_err(|why| {
+        fail(format!(
+            "Could not ask crates.io for the newest ter ({why}). Try again later, or run `{}`.",
+            method.command()
+        ))
+    })?;
+    let running = Version::parse(old).ok();
+    let (new, command, rebuilt) = if running.is_some_and(|r| newest <= r) {
+        say(json, &format!("ter {old} is the newest release."));
+        (old.to_string(), "ter install --update".to_string(), false)
+    } else {
+        let new = newest.to_string();
+        let url = download_and_replace(exe, &new, method, json).await?;
+        say(json, &format!("ter {old} -> {new} ({})", exe.display()));
+        (new, url, true)
+    };
+    let answer = Answer {
+        source: method.source(),
+        old: old.into(),
+        new: Some(new),
+        command,
+        rebuilt: Some(rebuilt),
+        tools: None,
+    };
+    update_tools(exe, answer, json)
+}
+
+/// Put release `new`'s ter in the place of `exe`: download its archive
+/// and SHA-256 file, check one against the other, unpack it next to
+/// `exe`, check that its ter runs and is `new`, and move it in. Anything
+/// short of that leaves `exe` as it was. Returns the archive's address.
+async fn download_and_replace(
+    exe: &Path,
+    new: &str,
+    method: &Method,
+    json: bool,
+) -> Result<String, CliError> {
+    let fail = |m: String| CliError::new("update_failed", m);
+    let target = prebuilt::this_target().ok_or_else(|| {
+        fail(format!(
+            "There is no prebuilt ter for {} on {}. Install Rust from https://rustup.rs, then run `{COMMAND}`.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+    let asset = prebuilt::asset(new, target);
+    let url = prebuilt::url(new, &asset);
+    say(json, &format!("Downloading ter {new}: {url}"));
+    let not_there = |what: &str, e: String| {
+        fail(format!(
+            "Could not download {what} ({e}). ter {new} may not have its release files yet: try again later, or run `{}`.",
+            method.command()
+        ))
+    };
+    let bytes = prebuilt::fetch(&url)
+        .await
+        .map_err(|e| not_there(&url, e))?;
+    let sums_url = format!("{url}.sha256");
+    let sums = prebuilt::fetch(&sums_url)
+        .await
+        .map_err(|e| not_there(&sums_url, e))?;
+    prebuilt::check_sha256(&bytes, &String::from_utf8_lossy(&sums), &asset)
+        .map_err(|e| fail(format!("Refused the download: {e}. ter is unchanged.")))?;
+    say(json, "Checked its SHA-256.");
+
+    let dir = exe
+        .parent()
+        .ok_or_else(|| fail(format!("{} is in no folder.", exe.display())))?;
+    let cannot_write =
+        |e: std::io::Error| fail(format!("Could not write in {}: {e}", dir.display()));
+    // In ter's own folder, so the new ter moves in with a rename.
+    let work = tempfile::Builder::new()
+        .prefix(".ter-update-")
+        .tempdir_in(dir)
+        .map_err(cannot_write)?;
+    let archive = work.path().join(&asset);
+    std::fs::write(&archive, &bytes).map_err(cannot_write)?;
+    prebuilt::unpack(&archive, work.path()).map_err(|e| fail(format!("{e}. ter is unchanged.")))?;
+    let program = work.path().join(prebuilt::program_in_archive(new, target));
+    let said = Command::new(&program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| plan::version(&String::from_utf8_lossy(&o.stdout)));
+    if !said.as_deref().is_some_and(|v| plan::same_version(v, new)) {
+        return Err(fail(format!(
+            "The downloaded ter does not run here as ter {new} (it says {}). ter is unchanged.",
+            said.as_deref().unwrap_or("nothing")
+        )));
+    }
+    prebuilt::replace(exe, &program).map_err(|e| {
+        fail(format!(
+            "Could not put the new ter at {}: {e}. ter is unchanged.",
+            exe.display()
+        ))
+    })?;
+    if *method == Method::Installer {
+        let note = dir.join(prebuilt::MARKER);
+        std::fs::write(&note, prebuilt::marker(new, target, "ter self-update")).ok();
+    }
+    Ok(url)
+}
+
+/// Have `ter` (the new one) update the tools it installed, and add its
+/// answer to `answer`.
+fn update_tools(ter: &Path, mut answer: Answer, json: bool) -> Result<Answer, CliError> {
+    let fail = |m: String| CliError::new("update_failed", m);
+    // Out of any project, whose toolchain file could pick the toolchain.
+    let dir = std::env::temp_dir();
+    say(
+        json,
+        "Updating the tools ter installed: `ter install --update`",
+    );
+    let mut tools = Command::new(ter);
     if json {
         tools.arg("--json");
     }
@@ -224,33 +456,23 @@ async fn update(old: &str, bin: &Path, json: bool, yes: bool) -> Result<Answer, 
         .args(["install", "--update"])
         .current_dir(&dir)
         .stdin(Stdio::null());
-    let (ok, answer) = if json {
+    let ok = if json {
         let out = tools
             .stderr(Stdio::inherit())
             .output()
-            .map_err(|e| fail(format!("Could not run {}: {e}", new_ter.display())))?;
-        (
-            out.status.success(),
-            serde_json::from_slice::<Value>(&out.stdout).ok(),
-        )
+            .map_err(|e| fail(format!("Could not run {}: {e}", ter.display())))?;
+        answer.tools = serde_json::from_slice::<Value>(&out.stdout).ok();
+        out.status.success()
     } else {
-        let status = tools
+        tools
             .status()
-            .map_err(|e| fail(format!("Could not run {}: {e}", new_ter.display())))?;
-        (status.success(), None)
-    };
-    let answer = Answer {
-        source: "cargo",
-        old: old.into(),
-        new: Some(new),
-        command,
-        rebuilt: Some(rebuilt),
-        tools: answer,
+            .map_err(|e| fail(format!("Could not run {}: {e}", ter.display())))?
+            .success()
     };
     if !ok {
         let mut err = fail(format!(
             "ter is updated to {}, and not every tool it installed is: run `ter install --update` again.",
-            answer.new.as_deref().unwrap_or(old)
+            answer.new.as_deref().unwrap_or(&answer.old)
         ));
         if json {
             print_json(&answer);
@@ -380,6 +602,20 @@ fn same_dir(exe: &Path, dir: &Path) -> bool {
     }
 }
 
+/// Whether cargo-binstall's record (`binstall/crates-v1.json` in cargo's
+/// home: JSON objects one after another, each with the crate's `name`)
+/// lists ter-cli.
+fn binstall_lists_ter(record: &str) -> bool {
+    serde_json::Deserializer::from_str(record)
+        .into_iter::<Value>()
+        .map_while(Result::ok)
+        .flat_map(|v| match v {
+            Value::Array(items) => items,
+            other => vec![other],
+        })
+        .any(|v| v["name"] == PACKAGE)
+}
+
 /// Where cargo's `.crates2.json` says ter-cli was installed from: its keys
 /// look like `ter-cli 0.1.0 (registry+https://...)`.
 fn recorded_source(crates2: Option<&Value>) -> Option<String> {
@@ -419,6 +655,55 @@ mod tests {
             recorded_source(Some(&v)).as_deref(),
             Some("path+file:///home/me/src/ter-cli/ter-cli")
         );
+    }
+
+    #[test]
+    fn cargos_record_counts_for_the_ter_in_cargos_bin_folder_only() {
+        let registry = Some("registry+https://github.com/rust-lang/crates.io-index");
+        assert_eq!(method(registry, true, false, false), Method::Cargo);
+        // Even with the installers' note beside it: cargo built it last.
+        assert_eq!(method(registry, true, false, true), Method::Cargo);
+        assert_eq!(
+            method(
+                Some("path+file:///home/me/ter-cli/ter-cli"),
+                true,
+                false,
+                false
+            ),
+            Method::Path("/home/me/ter-cli/ter-cli".into())
+        );
+        // A ter elsewhere is not the one cargo recorded.
+        assert_eq!(method(registry, false, false, false), Method::Other);
+        assert_eq!(method(registry, false, true, false), Method::Other);
+    }
+
+    #[test]
+    fn a_ter_from_a_release_archive_is_told_by_binstalls_record_or_the_note() {
+        let registry = Some("registry+https://github.com/rust-lang/crates.io-index");
+        assert_eq!(method(registry, true, true, false), Method::Binstall);
+        assert_eq!(method(None, false, false, true), Method::Installer);
+        assert_eq!(method(registry, false, false, true), Method::Installer);
+        // No note and not cargo's: a build folder or a copy, left alone.
+        assert_eq!(method(None, false, false, false), Method::Other);
+        assert_eq!(method(None, true, false, false), Method::Other);
+
+        assert!(Method::Binstall.prebuilt() && Method::Installer.prebuilt());
+        assert!(!Method::Cargo.prebuilt() && !Method::Other.prebuilt());
+        assert_eq!(Method::Cargo.command(), COMMAND);
+        assert_eq!(Method::Binstall.command(), "cargo binstall ter-cli --force");
+        assert_eq!(Method::Installer.command(), prebuilt::install_command());
+        assert_eq!(Method::Other.command(), prebuilt::install_command());
+    }
+
+    #[test]
+    fn binstalls_record_is_read_for_ter_cli() {
+        let record = r#"{"name":"ripgrep","current_version":"14.1.0"}
+{"name":"ter-cli","current_version":"0.1.15","target":"x86_64-unknown-linux-musl","bins":["ter"]}"#;
+        assert!(binstall_lists_ter(record));
+        assert!(binstall_lists_ter(r#"[{"name":"ter-cli"}]"#));
+        assert!(!binstall_lists_ter(r#"{"name":"ripgrep"}"#));
+        assert!(!binstall_lists_ter("not json"));
+        assert!(!binstall_lists_ter(""));
     }
 
     #[test]
