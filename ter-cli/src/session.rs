@@ -66,13 +66,22 @@ impl Session {
     /// when the command never pinged, and nothing when ter is below the
     /// site's minimum: the `outdated` message already says to update.
     pub fn newer_version_notice(&self) -> Option<String> {
+        let latest = self.newer_version()?;
+        Some(format!("ter {latest} is available, run ter self-update."))
+    }
+
+    /// The newer release behind [`Self::newer_version_notice`].
+    fn newer_version(&self) -> Option<String> {
         let ping = self.client.cached_ping()?;
         let current = self.client.cli_version();
         check_supported(current, &ping.min_supported_version).ok()?;
-        let latest = newer_available(current, &ping.latest_version)?;
-        Some(format!("ter {latest} is available, run ter self-update."))
+        newer_available(current, &ping.latest_version)
     }
 }
+
+/// The newer release the sessions this command used found, for the
+/// question at the end of it.
+static LATEST: Mutex<Option<String>> = Mutex::new(None);
 
 /// The newer-version line of the sessions this command used, and whether
 /// it was printed: one line per command, however many sessions it opened.
@@ -83,6 +92,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if let Some(notice) = self.newer_version_notice() {
             NOTICE.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(notice);
+            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = self.newer_version();
         }
     }
 }
@@ -100,6 +110,21 @@ pub fn print_newer_version(json: bool) {
         *shown = true;
         eprintln!("{line}");
     }
+}
+
+/// At the end of a command (and when `ter serve` starts), a newer ter
+/// than this one: offered at a terminal, else the notice line.
+pub async fn offer_newer_version(json: bool) {
+    let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let shown = NOTICE.lock().unwrap_or_else(|e| e.into_inner()).1;
+    if let Some(latest) = latest
+        && !shown
+        && crate::setup::update::offer_newer(&latest, json).await
+    {
+        NOTICE.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        return;
+    }
+    print_newer_version(json);
 }
 
 /// The site's 401 for a device revoked on the Devices page, or one past

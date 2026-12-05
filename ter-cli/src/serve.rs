@@ -69,7 +69,7 @@ use crate::build::Abort;
 use crate::config::Config;
 use crate::exercises;
 use crate::live::{self, Live, Started};
-use crate::output::CliError;
+use crate::output::{CliError, print_error};
 use crate::pagesync;
 use crate::remote;
 use crate::run::{self, CHECK_YAML, RunArgs};
@@ -405,6 +405,7 @@ async fn handle(
     // answers the page without leaving a second build to start under it.
     let task = tokio::spawn(async move {
         let done = match run::build(args, true).await {
+            Err(e) if e.code == "outdated" => Err(crate::setup::update::in_serve(e)),
             Err(e) => Err(e),
             Ok(built) => {
                 say_build(built.built(), verbose);
@@ -766,6 +767,28 @@ pub async fn serve(
         )
     })?;
     let elsewhere = origin_of(ter_sdk::DEFAULT_SITE_URL).is_some_and(|live| live != page);
+    // What runs need is checked once, here, where ter can still ask: a ter
+    // the site no longer accepts updates itself and starts again with the
+    // same arguments; no Rust asks for rustup; a newer ter is offered.
+    let who = match Session::open() {
+        Ok(s) if s.token_source != "none" => match s.client.ping().await {
+            Ok(p) => {
+                let who = format!("posting runs as {}", p.user);
+                s.client.ensure_supported().await?;
+                who
+            }
+            Err(e) => format!("the site refused this machine's token ({})", e.code()),
+        },
+        _ => "not paired: runs are refused until `ter login`".into(),
+    };
+    if ter_gen::install::find_program("cargo").is_none()
+        && let Err(e) = crate::setup::rustup(json).await
+    {
+        print_error(&e, false);
+    }
+    crate::session::offer_newer_version(json).await;
+    crate::setup::update::restart_if_updated("ter serve starts again");
+    crate::setup::serving();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| {
@@ -778,13 +801,6 @@ pub async fn serve(
         .local_addr()
         .map_err(|e| CliError::new("io_error", e.to_string()))?
         .port();
-    let who = match Session::open() {
-        Ok(s) if s.token_source != "none" => match s.client.ping().await {
-            Ok(p) => format!("posting runs as {}", p.user),
-            Err(e) => format!("the site refused this machine's token ({})", e.code()),
-        },
-        _ => "not paired: runs are refused until `ter login`".into(),
-    };
     let turn = Arc::new(tokio::sync::Mutex::new(()));
     let sharing = match share {
         None => None,
@@ -853,8 +869,6 @@ pub async fn serve(
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(banner.as_bytes()).and_then(|()| out.flush());
     }
-    // ter serve runs until stopped: a newer ter is said once, here.
-    crate::session::print_newer_version(json);
 
     let inner = Arc::new(Inner {
         turn,

@@ -380,13 +380,15 @@ fn terminal(mut cmd: Command, typed: &str) -> Output {
 }
 
 /// Plays Python, the one on the PATH and, once `-m venv` has copied it,
-/// the one of the environment: `--version`, `-m venv <dir>`, `-m pip
+/// the one of the environment: `--version`, `-c` (the check for venv,
+/// which `$FAKE_PYTHON_NO_VENV` fails), `-m venv <dir>`, `-m pip
 /// install ...` (after which the sim86 package is "there"), and ter's
 /// helper, which it answers for. Every call is logged.
 const PYTHON: &str = r#"#!/bin/sh
 echo "python $*" >> "$FAKE/log"
 case "$1" in
   --version) echo "Python ${FAKE_PYTHON_VERSION:-3.12.3}"; exit 0 ;;
+  -c) [ -z "$FAKE_PYTHON_NO_VENV" ] ; exit ;;
   -m)
     case "$2" in
       venv) mkdir -p "$3/bin" && cp "$0" "$3/bin/python" ;;
@@ -592,10 +594,11 @@ fn sim86_goes_into_ters_own_python_environment_with_the_helper_beside_it() {
         out.contains(&format!("Installed sim86 0.2.0 in {}.", home.display())),
         "{out}"
     );
-    // No key yet: the install is done, and the next step is named.
+    // No key yet, and nobody to sign in: the install is done, and the
+    // learner is told how ter signs them in.
     assert!(
         out.contains(&format!(
-            "Sign in with `{} login`, or set SIM86_API_KEY.",
+            "Run ter at a terminal and it starts `{} login` for you, or set SIM86_API_KEY.",
             venv.join("bin/sim86").display()
         )),
         "{out}"
@@ -665,20 +668,177 @@ fn sim86_goes_into_ters_own_python_environment_with_the_helper_beside_it() {
 }
 
 #[test]
-fn sim86_needs_a_python_from_3_9() {
+fn sim86_without_a_python_that_fits_gets_ters_own_and_only_the_pinned_one() {
+    // A server with an archive that is not the one ter pins.
+    let archive = serve(|_| (200, "not the pinned archive".into()));
+    let cases = [
+        (
+            ("FAKE_PYTHON_VERSION", "3.8.19"),
+            "the Python here is Python 3.8.19, older than the 3.9 sim86 needs",
+        ),
+        (
+            ("FAKE_PYTHON_NO_VENV", "1"),
+            "the Python 3.12.3 here has no venv module",
+        ),
+    ];
+    for (fake, why) in cases {
+        let m = Machine::new();
+        m.program("python3", PYTHON);
+        m.program("python", PYTHON);
+        let dir = tempfile::tempdir().unwrap();
+        let out = m.ter_with(
+            dir.path(),
+            &["sim86"],
+            &[fake, ("TER_PYTHON_URL", archive.as_str())],
+        );
+        assert!(!out.status.success());
+        let said = text(&out.stdout);
+        assert!(
+            said.contains(&format!("sim86 is a Python package, and {why}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "ter is downloading a Python of its own (CPython 3.12.16, about 20 MB) into {}. The system's Python is left alone.",
+                m.tools().join("python").display()
+            )),
+            "{said}"
+        );
+        let err = text(&out.stderr);
+        assert!(err.contains("error[install_failed]"), "{err}");
+        assert!(err.contains("Refused the Python from"), "{err}");
+        assert!(err.contains("Nothing was installed."), "{err}");
+        assert!(!m.tools().join("python").exists());
+        assert!(!m.tools().join("sim86/venv").exists());
+        assert!(!m.log().contains(" -m venv"), "{}", m.log());
+    }
+}
+
+/// Plays rustup-init: logs its arguments and leaves the fake cargo and
+/// rustup in cargo's bin folder, as rustup leaves the real ones.
+const RUSTUP_INIT: &str = r#"#!/bin/sh
+echo "rustup-init $*" >> "$FAKE/log"
+mkdir -p "$CARGO_HOME/bin"
+cp "$FAKE/kept/cargo" "$FAKE/kept/rustup" "$CARGO_HOME/bin/"
+"#;
+
+/// A machine with no Rust at all, and rustup's site, which serves
+/// rustup-init with its SHA-256. Returns the site's address.
+fn no_rust(m: &Machine) -> String {
+    let kept = m.root.path().join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    for program in ["cargo", "rustup"] {
+        std::fs::rename(m.bin().join(program), kept.join(program)).unwrap();
+    }
+    use sha2::Digest;
+    let sha: String = sha2::Sha256::digest(RUSTUP_INIT)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    serve(move |path| {
+        if path.ends_with("/rustup-init.sha256") {
+            (200, format!("{sha}  rustup-init").as_str().into())
+        } else if path.ends_with("/rustup-init") {
+            (200, RUSTUP_INIT.into())
+        } else {
+            (404, "{}".into())
+        }
+    })
+}
+
+#[test]
+fn rustup_is_asked_for_and_enter_y_or_yes_installs_it() {
+    let init = "rustup-init -y --default-toolchain stable --profile minimal";
+    let question = "rustup is not on this machine. Install it now? [Y/n]";
+    // Enter and y say yes, and the install goes on with what it can now do.
+    for typed in ["\n", "y\n", "yes\n"] {
+        let m = Machine::new();
+        let site = no_rust(&m);
+        let out = m.at_terminal(
+            &["install", "espflash"],
+            &[("TER_RUSTUP_URL", &site)],
+            typed,
+        );
+        let shown = text(&out.stderr);
+        assert!(out.status.success(), "{typed:?}: {shown}");
+        assert!(shown.contains(question), "{shown}");
+        let log = m.log();
+        assert!(log.contains(init), "{log}");
+        assert!(log.contains("install espflash --locked"), "{log}");
+    }
+
+    // n, or no answer at all: nothing is downloaded, and ter says how.
+    for typed in ["n\n", "\u{4}"] {
+        let m = Machine::new();
+        let site = no_rust(&m);
+        let out = m.at_terminal(
+            &["install", "espflash"],
+            &[("TER_RUSTUP_URL", &site)],
+            typed,
+        );
+        let shown = text(&out.stderr);
+        assert!(!out.status.success());
+        assert!(shown.contains(question), "{shown}");
+        assert!(shown.contains("error[rust_missing]"), "{shown}");
+        assert!(!m.log().contains("rustup-init"), "{}", m.log());
+    }
+
+    // Nobody to ask: no question, nothing installed, the same error.
     let m = Machine::new();
-    m.program("python3", PYTHON);
-    m.program("python", PYTHON);
+    let site = no_rust(&m);
     let dir = tempfile::tempdir().unwrap();
-    let out = m.ter_with(dir.path(), &["sim86"], &[("FAKE_PYTHON_VERSION", "3.8.19")]);
+    let out = m.ter_with(dir.path(), &["espflash"], &[("TER_RUSTUP_URL", &site)]);
     assert!(!out.status.success());
     let err = text(&out.stderr);
-    assert!(err.contains("error[install_failed]"), "{err}");
+    assert!(!err.contains("[Y/n]"), "{err}");
+    assert!(err.contains("error[rust_missing]"), "{err}");
     assert!(
-        err.contains("sim86 needs Python 3.9 or newer, and this machine has Python 3.8.19"),
+        err.contains("pass --yes (or set TER_ASSUME_YES=1)"),
         "{err}"
     );
-    assert!(!m.tools().join("sim86/venv").exists());
+    assert!(m.log().is_empty(), "{}", m.log());
+
+    // --yes, or TER_ASSUME_YES, answers for the learner.
+    for (args, env) in [
+        (&["espflash", "--yes"][..], &[][..]),
+        (&["espflash"][..], &[("TER_ASSUME_YES", "1")][..]),
+    ] {
+        let m = Machine::new();
+        let site = no_rust(&m);
+        let mut env = env.to_vec();
+        env.push(("TER_RUSTUP_URL", &site));
+        let out = m.ter_with(dir.path(), args, &env);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        let said = text(&out.stdout);
+        assert!(said.contains("Installing Rust with rustup"), "{said}");
+        assert!(m.log().contains(init), "{}", m.log());
+    }
+}
+
+#[test]
+fn rustup_init_that_is_not_the_published_one_is_never_run() {
+    let m = Machine::new();
+    no_rust(&m);
+    let site = serve(|path| {
+        if path.ends_with(".sha256") {
+            (
+                200,
+                format!("{}  rustup-init", "0".repeat(64)).as_str().into(),
+            )
+        } else {
+            (200, RUSTUP_INIT.into())
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = m.ter_with(
+        dir.path(),
+        &["espflash", "--yes"],
+        &[("TER_RUSTUP_URL", &site)],
+    );
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("Refused rustup-init from"), "{err}");
+    assert!(!m.log().contains("rustup-init"), "{}", m.log());
 }
 
 #[test]
@@ -769,7 +929,7 @@ fn self_update_reinstalls_ter_on_stable_then_updates_the_tools() {
         "{log}"
     );
     let said = text(&out.stdout);
-    assert!(said.contains("Installing stable Rust"), "{said}");
+    assert!(said.contains("ter is installing it"), "{said}");
     assert!(
         said.contains(&format!("ter {} -> 9.9.9", env!("CARGO_PKG_VERSION"))),
         "{said}"
@@ -841,7 +1001,7 @@ fn self_update_that_cannot_ask_crates_io_lets_cargo_skip_a_current_ter() {
 }
 
 #[test]
-fn self_update_asks_before_downloading_stable_rust() {
+fn self_update_installs_stable_rust_with_no_question() {
     let stable = "rustup toolchain install stable --profile minimal";
     let no_stable = || {
         let m = Machine::new();
@@ -849,32 +1009,18 @@ fn self_update_asks_before_downloading_stable_rust() {
         m
     };
 
-    // Nobody to ask: nothing is downloaded, the learner is told what to run.
+    // Nobody to ask: ter is built with stable Rust only, so it is
+    // installed, and the learner is told why.
     let m = no_stable();
     let out = m.self_update(&[], &[]);
-    assert!(!out.status.success());
-    assert!(text(&out.stderr).contains(stable), "{}", text(&out.stderr));
-    assert!(!m.log().contains("toolchain install"), "{}", m.log());
-    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
-
-    // At a terminal, no.
-    let m = no_stable();
-    let out = m.at_terminal(&["self-update"], &[], "n\n");
-    let shown = text(&out.stderr);
-    assert!(!out.status.success(), "{shown}");
-    assert!(
-        shown.contains(
-            "which is not installed (a download of a few hundred MB). Install it now? [Y/n]"
-        ),
-        "{shown}"
-    );
-    assert!(shown.contains(stable), "{shown}");
-    assert!(!m.log().contains("toolchain install"), "{}", m.log());
-
-    // At a terminal, Enter.
-    let m = no_stable();
-    let out = m.at_terminal(&["self-update"], &[], "\n");
     assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(
+        said.contains(&format!(
+            "ter is built with stable Rust, which is not installed: ter is installing it (`{stable}`, a few hundred MB)."
+        )),
+        "{said}"
+    );
     let log = m.log();
     assert!(log.contains(stable), "{log}");
     assert!(
@@ -882,16 +1028,28 @@ fn self_update_asks_before_downloading_stable_rust() {
         "{log}"
     );
 
-    // --json never asks, even at a terminal.
+    // At a terminal, nothing is asked either.
     let m = no_stable();
-    let out = m.at_terminal(&["self-update", "--json"], &[], "\n");
-    assert!(!out.status.success());
+    let out = m.at_terminal(&["self-update"], &[], "");
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(
         !text(&out.stderr).contains("[Y/n]"),
         "{}",
         text(&out.stderr)
     );
-    assert!(!m.log().contains("toolchain install"), "{}", m.log());
+    assert!(m.log().contains(stable), "{}", m.log());
+
+    // --json: the line goes to stderr, stdout stays one answer.
+    let m = no_stable();
+    let out = m.self_update(&["--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("ter is installing it"),
+        "{}",
+        text(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["new"], "9.1.0");
 }
 
 #[test]
@@ -1161,77 +1319,144 @@ fn site_needing_a_newer_ter() -> String {
 }
 
 #[test]
-fn a_ter_the_site_finds_too_old_offers_to_update_itself() {
+fn a_ter_the_site_finds_too_old_updates_itself_and_runs_the_command_again() {
     let site = site_needing_a_newer_ter();
     let env = [("TER_SITE_URL", site.as_str()), ("TER_TOKEN", "good-token")];
-    let refused = "older than the oldest version the site accepts (99.0.0). Run `ter self-update`.";
+    let refused = "older than the oldest version the site accepts (99.0.0): ter is updating itself now, then runs your command again.";
 
-    // Enter: ter is updated, and the learner runs their command again.
-    let m = Machine::new();
-    let out = m.at_terminal(&["connect", "WXYZ-1234"], &env, "\n");
-    let shown = text(&out.stderr);
-    assert!(!out.status.success(), "{shown}");
-    assert!(shown.contains(refused), "{shown}");
-    assert!(shown.contains("Update now? [Y/n]"), "{shown}");
-    assert!(
-        shown.contains("ter is now 9.1.0. Run your command again."),
-        "{shown}"
-    );
-    let log = m.log();
-    assert!(
-        log.contains("cargo +stable install ter-cli --locked --force\n"),
-        "{log}"
-    );
-    assert!(log.contains("new ter install --update\n"), "{log}");
-
-    // n: refused as before, nothing installed.
-    let m = Machine::new();
-    let out = m.at_terminal(&["connect", "WXYZ-1234"], &env, "n\n");
-    let shown = text(&out.stderr);
-    assert!(!out.status.success());
-    assert!(shown.contains(refused), "{shown}");
-    assert!(!shown.contains("Run your command again"), "{shown}");
-    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
-
-    // --json, even at a terminal: the error answer only.
-    let m = Machine::new();
-    let out = m.at_terminal(&["connect", "WXYZ-1234", "--json"], &env, "\n");
-    assert!(!out.status.success());
-    assert!(
-        !text(&out.stderr).contains("[Y/n]"),
-        "{}",
-        text(&out.stderr)
-    );
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["error"]["code"], "outdated");
-    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
-
-    // Nobody to ask: the message as before, nothing installed.
+    // Nobody to ask, no --yes: ter cannot do anything for the learner
+    // until it is updated, so it updates with no question.
     let m = Machine::new();
     let ter = m.cargo_ter();
     let dir = tempfile::tempdir().unwrap();
     let out = m.run(&ter, dir.path(), &["connect", "WXYZ-1234"], &[], &env);
-    assert!(!out.status.success());
-    let said = text(&out.stderr);
-    assert_eq!(said.lines().count(), 1, "{said}");
+    let said = text(&out.stdout);
+    assert!(out.status.success(), "{said}{}", text(&out.stderr));
     assert!(said.contains(refused), "{said}");
-    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+    assert!(
+        said.contains("ter is now 9.1.0: running your command again."),
+        "{said}"
+    );
+    let log = m.log();
+    let ran: Vec<_> = log
+        .lines()
+        .filter(|l| !l.contains("toolchain list") && !l.ends_with("--version"))
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            "cargo +stable install ter-cli --locked --force",
+            "new ter install --update",
+            "new ter connect WXYZ-1234",
+        ],
+        "{log}"
+    );
 
-    // --yes: updated without asking.
+    // At a terminal: the same, and nothing is asked.
+    let m = Machine::new();
+    let out = m.at_terminal(&["connect", "WXYZ-1234"], &env, "");
+    let shown = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{shown}");
+    assert!(!shown.contains("[Y/n]"), "{shown}");
+    assert!(
+        m.log().contains("new ter connect WXYZ-1234\n"),
+        "{}",
+        m.log()
+    );
+
+    // --json: the lines go to stderr, stdout stays the new ter's answer.
+    let m = Machine::new();
+    let ter = m.cargo_ter();
     let out = m.run(
         &ter,
         dir.path(),
-        &["connect", "WXYZ-1234"],
-        &["--yes"],
+        &["--json", "connect", "WXYZ-1234"],
+        &[],
         &env,
     );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(refused), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!({"updated": []}));
+    assert!(
+        m.log().contains("new ter --json connect WXYZ-1234\n"),
+        "{}",
+        m.log()
+    );
+
+    // Once only: a command run again after an update that the site still
+    // refuses stops with the site's message.
+    let m = Machine::new();
+    let ter = m.cargo_ter();
+    let mut again = env.to_vec();
+    again.push(("TER_UPDATED_FROM", "0.1.13"));
+    let out = m.run(&ter, dir.path(), &["connect", "WXYZ-1234"], &[], &again);
     assert!(!out.status.success());
     let said = text(&out.stderr);
-    assert!(!said.contains("[Y/n]"), "{said}");
-    assert!(said.contains("Run your command again."), "{said}");
     assert!(
-        m.log()
-            .contains("cargo +stable install ter-cli --locked --force"),
+        said.contains(
+            "older than the oldest version the site accepts (99.0.0). Run `ter self-update`."
+        ),
+        "{said}"
+    );
+    assert!(!m.log().contains("install ter-cli"), "{}", m.log());
+}
+
+/// The site, taking any ter, with `latest` the newest release.
+fn site_with_a_newer_ter(latest: &'static str) -> String {
+    serve(move |path| {
+        if path.starts_with("/api/method/ter_courses.api.ping") {
+            (
+                200,
+                format!(
+                    r#"{{"message": {{"ok": true, "user": "learner@example.com", "server_time": "2026-12-01T12:00:00", "min_supported_version": "0.1.0", "latest_version": "{latest}", "download_url": null, "premium": true}}}}"#
+                )
+                .as_str()
+                .into(),
+            )
+        } else {
+            (404, "{}".into())
+        }
+    })
+}
+
+#[test]
+fn ter_serve_checks_at_its_start_and_starts_again_updated() {
+    // A ter the site no longer takes: updated with no question, and the
+    // new ter serves with the same arguments.
+    let site = site_needing_a_newer_ter();
+    let env = [("TER_SITE_URL", site.as_str()), ("TER_TOKEN", "good-token")];
+    let m = Machine::new();
+    let ter = m.cargo_ter();
+    let dir = tempfile::tempdir().unwrap();
+    let out = m.run(&ter, dir.path(), &["serve", "--port", "8123"], &[], &env);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let log = m.log();
+    assert!(
+        log.contains("cargo +stable install ter-cli --locked --force"),
+        "{log}"
+    );
+    assert!(log.ends_with("new ter serve --port 8123\n"), "{log}");
+
+    // A newer release the site does not need yet: asked at the terminal,
+    // Enter updates, and the new ter serves.
+    let site = site_with_a_newer_ter("99.0.0");
+    let env = [("TER_SITE_URL", site.as_str()), ("TER_TOKEN", "good-token")];
+    let m = Machine::new();
+    std::fs::write(m.root.path().join("newest-ter-cli"), "99.0.0").unwrap();
+    let out = m.at_terminal(&["serve", "--port", "8123"], &env, "\n");
+    let shown = text(&out.stderr);
+    assert!(out.status.success(), "{shown}");
+    assert!(
+        shown.contains("ter 99.0.0 is available (this is 0.1.14). Update now? [Y/n]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("ter is now 99.0.0: ter serve starts again."),
+        "{shown}"
+    );
+    assert!(
+        m.log().ends_with("new ter serve --port 8123\n"),
         "{}",
         m.log()
     );

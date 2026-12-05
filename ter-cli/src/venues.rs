@@ -170,14 +170,14 @@ pub fn run(json: bool) -> Result<(), CliError> {
     );
     match &wokwi_cli {
         Some(p) => println!("  wokwi-cli: {p}"),
-        None => println!("  wokwi-cli: not installed (`ter install wokwi-cli`)"),
+        None => println!("  wokwi-cli: not installed (ter installs it at the first simulated run)"),
     }
     println!(
         "  token: {}",
         if wokwi_token {
             "set"
         } else {
-            "none (`ter install wokwi-cli` stores one)"
+            "none (ter asks for one at the first simulated run)"
         }
     );
     println!();

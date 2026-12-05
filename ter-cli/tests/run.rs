@@ -106,6 +106,7 @@ exit 42
 /// the version in `version` when that is there.
 const FAKE_SIM86_PYTHON: &str = r#"#!/bin/sh
 here="$(dirname "$0")"
+[ "$1" = -m ] && { echo "$*" >> "$here/got-pip"; exit 0; }
 [ -f "$1" ] || { echo "no helper at $1" >&2; exit 2; }
 cp "$1" "$here/got-helper.py"
 case "$2" in
@@ -185,9 +186,10 @@ assert:
 
 /// Plays `espflash`: keeps its arguments, fails with the exit code in
 /// `exit-code`, and otherwise says it flashed and leaves `flashed` for the
-/// test's board to start printing.
+/// test's board to start printing. `--version` only answers.
 const FAKE_ESPFLASH: &str = r#"#!/bin/sh
 here="$(dirname "$0")"
+if [ "$1" = --version ]; then echo "espflash 4.6.0"; exit 0; fi
 echo "$@" > "$here/got-args"
 code="$(cat "$here/exit-code")"
 if [ "$code" != 0 ]; then
@@ -413,7 +415,13 @@ impl Machine {
             .env_remove("TER_PORT")
             .env_remove("TER_UF2_DRIVE")
             // A page's bench run waits this long for a busy bench.
-            .env("TER_BENCH_QUEUE_SECS", "3");
+            .env("TER_BENCH_QUEUE_SECS", "3")
+            // What ter downloads for itself comes from nowhere here.
+            .env("TER_WOKWI_RELEASES", "http://127.0.0.1:1")
+            .env("TER_PYTHON_URL", "http://127.0.0.1:1")
+            .env("TER_RUSTUP_URL", "http://127.0.0.1:1")
+            .env("PIP_NO_INDEX", "1")
+            .env_remove("TER_ASSUME_YES");
         if let Some(port) = &self.port {
             cmd.env("TER_PORT", port);
         }
@@ -4045,15 +4053,17 @@ async fn serve_refuses_sim86_where_it_cannot_run_and_does_not_fall_back() {
     let served = m.serve(&server.uri());
     let health = health_of(&served).await;
     assert_eq!(health["simulators"][1]["ready"], false, "{health}");
-    let (status, _, v) = served.run(ask.clone()).await;
-    assert_eq!(status, 503, "{v}");
-    assert_eq!(v["error"]["code"], "venue_unavailable", "{v}");
-    let said = v["error"]["message"].as_str().unwrap();
-    assert!(said.contains("ter install sim86"), "{said}");
-    assert_eq!(
-        health["simulators"][1]["reason"], said,
-        "/health gave the same reason before the page asked"
+    let reason = health["simulators"][1]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("ter installs it at the first sim86 run"),
+        "{reason}"
     );
+    // The page's run installs it; here PyPI cannot be reached.
+    let (status, _, v) = served.run(ask.clone()).await;
+    assert_eq!(status, 500, "{v}");
+    assert_eq!(v["error"]["code"], "install_failed", "{v}");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(said.contains("check the network and try again"), "{said}");
     assert!(not_built(&m));
     drop(served);
 
@@ -4155,7 +4165,7 @@ async fn health_lists_the_simulators_and_whether_each_is_ready() {
     let health = health_of(&served).await;
     assert_eq!(
         health["simulators"][1],
-        json!({"name": "sim86", "ready": false, "reason": "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. Upgrade it with `ter install sim86`."}),
+        json!({"name": "sim86", "ready": false, "reason": "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. ter upgrades it at the next run (`ter install sim86` does it now)."}),
         "{health}"
     );
 }
@@ -4829,7 +4839,7 @@ async fn every_sim86_failure_is_posted_as_not_run_with_sim86s_words() {
             "unknown part type 'Ledd'",
             "sim86/board.json needs fixing in the curriculum",
         ),
-        ("version", "API error 426", "ter install sim86"),
+        ("version", "API error 426", "ter updates it at the next run"),
         (
             "ended",
             "run r ended (duration) before it answered",
@@ -4892,14 +4902,88 @@ fn sim86_blinky() -> Machine {
     )
 }
 
+/// Plays the system's Python for a machine with no sim86: `-m venv`
+/// makes the environment from the stand-in sim86 kept in `$KEPT`.
+#[cfg(unix)]
+const FAKE_SYSTEM_PYTHON: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "Python 3.12.3" ;;
+  -c) exit 0 ;;
+  -m) [ "$2" = venv ] && mkdir -p "$3" && cp -r "$KEPT/bin" "$3/bin" ;;
+esac
+"#;
+
+/// A sim86 machine where sim86 is not installed yet, and a Python that
+/// installs the stand-in: `cmd` with the PATH that finds it.
+#[cfg(unix)]
+fn without_sim86(m: &Machine, mut cmd: Command, kept: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    if !kept.join("bin").exists() {
+        std::fs::rename(m.sim86_bin(), kept.join("bin")).unwrap();
+        std::fs::remove_dir_all(m.tools.path().join("sim86")).unwrap();
+        let python = kept.join("python3");
+        std::fs::write(&python, FAKE_SYSTEM_PYTHON).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![kept.to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    cmd.env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("KEPT", kept);
+    cmd
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_on_sim86_installs_it_first_with_no_question() {
+    let installing = "sim86 is not installed, and this run needs it: ter is installing it in";
+
+    // `ter run`: one line says so, and the run goes on.
+    let server = site("0.1.0", run_answer()).await;
+    let m = sim86_blinky();
+    let kept = tempfile::tempdir().unwrap();
+    let cmd = m.command(&server.uri(), &["run", "--sim", "sim86"], &m.exercise());
+    let o = without_sim86(&m, cmd, kept.path()).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out.contains(installing), "{out}");
+    assert!(
+        m.sim86_saw("got-pip")
+            .starts_with("-m pip install --upgrade --quiet sim86"),
+        "{}",
+        m.sim86_saw("got-pip")
+    );
+    assert_eq!(
+        posted(&server, "run").await[0]["payload"]["check_status"],
+        "passed"
+    );
+
+    // A page's run in `ter serve`: the same, nothing asked.
+    let server = site("0.1.0", run_answer()).await;
+    let m = sim86_blinky();
+    let kept = tempfile::tempdir().unwrap();
+    let cmd = m.command(&server.uri(), &["serve", "--port", "0"], m.courses.path());
+    let served = m.serve_from(without_sim86(&m, cmd, kept.path()), &server.uri(), &[]);
+    let (status, _, v) = served
+        .run(json!({"exercise_id": EXERCISE, "mode": "simulation", "venue": "sim86"}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["venue"], "sim86", "{v}");
+    assert!(m.sim86_bin().join("got-pip").exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sim86_not_installed_no_key_or_no_credits_stops_before_the_build() {
     let m = sim86_blinky();
     std::fs::remove_dir_all(m.tools.path().join("sim86")).unwrap();
-    let msg = sim86_refused(&m, "venue_unavailable").await;
-    assert!(msg.contains("ter install sim86"), "{msg}");
-    assert!(msg.contains("needs Python 3.9 or newer"), "{msg}");
+    // ter installs it before the build; here PyPI cannot be reached.
+    let msg = sim86_refused(&m, "install_failed").await;
+    assert!(msg.contains("check the network and try again"), "{msg}");
 
     let balance = |m: &Machine, text: &str| {
         std::fs::write(m.sim86_bin().join("balance.json"), text).unwrap();
@@ -4930,7 +5014,7 @@ async fn sim86_not_installed_no_key_or_no_credits_stops_before_the_build() {
     let msg = sim86_refused(&m, "venue_unavailable").await;
     assert!(
         msg.starts_with(
-            "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. Upgrade it with `ter install sim86`."
+            "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. ter upgrades it at the next run (`ter install sim86` does it now)."
         ),
         "{msg}"
     );

@@ -1105,7 +1105,7 @@ async fn show_lists_sim86_only_for_a_board_that_shows_every_check() {
     assert_eq!(
         v["summary"],
         "Passes only in simulation: `ter run --sim`. A run on a board can't complete it. \
-         The simulator is sim86 (`ter install sim86` sets it up)."
+         The simulator is sim86 (ter sets it up at the first run)."
     );
 
     // The checked pin has no wire on the sim86 board: not listed, and why.

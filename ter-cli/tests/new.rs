@@ -15,6 +15,7 @@ struct Machine {
 }
 
 const FAKE: &str = r#"#!/bin/sh
+case "$1" in --version) echo "xiao-generate 0.1.1"; exit 0 ;; esac
 for a in "$@"; do echo "$a"; done >> "$FAKE/args"
 case "$1" in --list-*) echo "Supported XIAO module variants:"; exit 0 ;; esac
 echo "generated"
@@ -191,14 +192,43 @@ fn a_generator_failure_is_generate_failed() {
     );
 }
 
+/// A cargo that installs the fake xiao-generate, and logs what it was
+/// asked to install.
+const CARGO: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo "cargo 1.91.0" ;;
+  install) echo "cargo $*" >> "$FAKE/cargo"; cp "$FAKE/generator" "$FAKE/bin/xiao-generate"; chmod 755 "$FAKE/bin/xiao-generate" ;;
+esac
+"#;
+
 #[test]
-fn without_xiao_generate_ter_says_to_install_it() {
+fn without_xiao_generate_ter_installs_it_and_goes_on() {
+    let m = Machine::new(false);
+    let bin = m.root.path().join("bin");
+    std::fs::write(m.root.path().join("generator"), FAKE).unwrap();
+    std::fs::write(bin.join("cargo"), CARGO).unwrap();
+    std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = m.ter(&["--board", "xiao-esp32c3", "--name", "x"], 0);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("xiao-generate is not installed, and ter new runs it for this board: ter is installing it (`cargo install xiao-generate"),
+        "{said}"
+    );
+    let cargo = std::fs::read_to_string(m.root.path().join("cargo")).unwrap();
+    assert!(cargo.starts_with("cargo install xiao-generate"), "{cargo}");
+    assert!(m.args().contains(&"xiao-esp32c3".to_string()));
+}
+
+#[test]
+fn without_rust_ter_new_says_how_it_installs_it() {
     let m = Machine::new(false);
     let out = m.ter(&["--board", "xiao-esp32c3", "--name", "x"], 0);
     assert!(!out.status.success());
     let err = text(&out.stderr);
-    assert!(err.contains("error[not_installed]"), "{err}");
-    assert!(err.contains("ter install xiao-generate"), "{err}");
+    assert!(err.contains("error[rust_missing]"), "{err}");
+    assert!(err.contains("TER_ASSUME_YES=1"), "{err}");
+    assert!(m.args().is_empty());
 }
 
 #[test]

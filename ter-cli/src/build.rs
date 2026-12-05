@@ -220,6 +220,12 @@ fn package_name(dir: &Path) -> Option<String> {
     Some(manifest.get("package")?.get("name")?.as_str()?.to_string())
 }
 
+/// cargo on the PATH, else in cargo's bin folder, where rustup puts it
+/// before a new shell has it on the PATH.
+fn cargo_program() -> PathBuf {
+    ter_gen::install::find_program("cargo").unwrap_or_else(|| PathBuf::from("cargo"))
+}
+
 /// Clean the exercise's own package from the shared build output, for the
 /// target and profile its build uses; the log of a clean that failed. A
 /// manifest with no package name is left to cargo build to report.
@@ -227,7 +233,7 @@ fn clean_package(dir: &Path, env: &[(&'static str, OsString)]) -> Result<Option<
     let Some(name) = package_name(dir) else {
         return Ok(None);
     };
-    let out = Command::new("cargo")
+    let out = Command::new(cargo_program())
         .args(["clean", "--color=never", "-p", &name])
         .current_dir(dir)
         .envs(env.iter().cloned())
@@ -282,7 +288,7 @@ fn run_cargo(
     };
     let started = Instant::now();
     // Plain `cargo`, through rustup, so the exercise's toolchain applies.
-    let mut cargo = Command::new("cargo");
+    let mut cargo = Command::new(cargo_program());
     #[cfg(unix)]
     if abort.is_some() {
         std::os::unix::process::CommandExt::process_group(&mut cargo, 0);

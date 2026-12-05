@@ -17,6 +17,14 @@ use crate::survey::Survey;
 pub const PROBE_SETUP_PAGE: &str = "https://probe.rs/docs/getting-started/probe-setup/";
 const RUSTUP_PAGE: &str = "https://rustup.rs";
 
+/// The fix of what ter installs itself when a run needs it.
+const WHEN_NEEDED: &str = "ter installs it when a run needs it; `ter doctor --fix` does it now";
+const FIX_NOW: &str = "`ter doctor --fix` does it now";
+const OFFERED_UPDATE: &str = "ter offers it at a terminal; `ter doctor --fix` asks now";
+/// The fix of a ter the site no longer accepts.
+const NEEDED_UPDATE: &str =
+    "ter updates itself when a command needs the site; `ter doctor --fix` does it now";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -421,11 +429,11 @@ fn site(facts: &Facts) -> [Check; 4] {
                         "the site accepts {} and later",
                         min_supported.trim()
                     ))
-                    .fix("ter self-update")
+                    .fix(NEEDED_UPDATE)
             } else if let Some(newer) = newer_available(current, latest) {
                 Check::warn("ter.version", current)
                     .why(format!("ter {newer} is available"))
-                    .fix("ter self-update")
+                    .fix(OFFERED_UPDATE)
             } else {
                 Check::ok("ter.version", current)
             };
@@ -485,7 +493,9 @@ fn site(facts: &Facts) -> [Check; 4] {
 
 /// `rust.rustup`, `rust.cargo`, `rust.toolchain`.
 fn rust(facts: &Facts) -> [Check; 3] {
-    let install = format!("Install Rust from {RUSTUP_PAGE}");
+    let install = format!(
+        "ter asks to install Rust with rustup ({RUSTUP_PAGE}) when a run needs it; `ter doctor --fix` asks now"
+    );
     let program = |id: &'static str, found: &Option<String>| match found {
         Some(path) => Check::ok(id, path.as_str()),
         None => Check::fail(id, "not installed").fix(install.as_str()),
@@ -503,8 +513,9 @@ fn rust(facts: &Facts) -> [Check; 3] {
                 "rust.toolchain",
                 t.split_whitespace().next().unwrap_or(t.as_str()),
             ),
-            None => Check::fail("rust.toolchain", "no Rust toolchain installed")
-                .fix("rustup default stable"),
+            None => Check::fail("rust.toolchain", "no Rust toolchain installed").fix(format!(
+                "ter runs `rustup default stable` when a run needs it; {FIX_NOW}"
+            )),
         }
     };
     [
@@ -537,8 +548,12 @@ fn rust_targets(targets: &Targets) -> Check {
                 State::Manual(what_to_do) => Some(what_to_do.as_str()),
                 _ => None,
             });
-            Check::fail(ID, format!("missing: {}", missing.join(", ")))
-                .fix(manual.unwrap_or("ter install targets"))
+            Check::fail(ID, format!("missing: {}", missing.join(", "))).fix(match manual {
+                Some(_) => format!(
+                    "ter asks to install Rust with rustup ({RUSTUP_PAGE}) when a run needs it; `ter doctor --fix` asks now"
+                ),
+                None => WHEN_NEEDED.to_string(),
+            })
         }
     }
 }
@@ -555,7 +570,6 @@ fn tool_id(name: &str) -> &'static str {
 
 fn cargo_tool(tool: &ToolFact, needed: bool, pins: Option<&Pins>) -> Check {
     let id = tool_id(tool.name);
-    let fix = format!("ter install {}", tool.name);
     match &tool.state {
         State::Present(found) => {
             let ok = Check::ok(id, found.as_str());
@@ -584,27 +598,33 @@ fn cargo_tool(tool: &ToolFact, needed: bool, pins: Option<&Pins>) -> Check {
                 tool.name,
                 if exact { "" } else { " or newer" }
             ));
-            check.fix = Some(if exact {
+            let install = if exact {
                 format!("cargo install {krate} --locked --force --version {pin}")
             } else {
                 format!("cargo install {krate} --locked --force")
-            });
+            };
+            check.fix = Some(format!("`ter doctor --fix` asks to run `{install}`"));
             check
         }
         State::Install { why, .. } if why == NOT_INSTALLED => {
             if needed {
-                Check::fail(id, NOT_INSTALLED).fix(fix)
+                Check::fail(id, NOT_INSTALLED).fix(WHEN_NEEDED)
             } else {
-                Check::skip(id, NOT_INSTALLED).why(format!("not needed here; `{fix}` installs it"))
+                Check::skip(id, NOT_INSTALLED)
+                    .why("not needed here; ter installs it when a run needs it")
             }
         }
         // Too old. A generator below the floor writes projects that do
         // not match the exercises, wherever doctor is run.
-        State::Install { why, .. } => {
+        State::Install { why, run } => {
             if needed || tool.name == "xiao-generate" {
-                Check::fail(id, why.as_str()).fix(fix)
+                Check::fail(id, why.as_str()).fix(WHEN_NEEDED)
             } else {
-                Check::warn(id, why.as_str()).fix(fix)
+                match run.first() {
+                    Some(cmd) => Check::warn(id, why.as_str())
+                        .fix(format!("`ter doctor --fix` asks to run `{cmd}`")),
+                    None => Check::warn(id, why.as_str()),
+                }
             }
         }
         State::Manual(what_to_do) => Check::fail(id, what_to_do.as_str()),
@@ -613,10 +633,10 @@ fn cargo_tool(tool: &ToolFact, needed: bool, pins: Option<&Pins>) -> Check {
 
 /// `tool.wokwi-cli` and `wokwi.token`. Wokwi itself is never asked.
 fn wokwi(survey: &Survey, needed: bool) -> [Check; 2] {
-    let not_needed = "not needed here; `ter install wokwi-cli` sets it up";
+    let not_needed = "not needed here; ter sets it up for a simulated run";
     let cli = match (&survey.wokwi_cli, needed) {
         (Some(path), _) => Check::ok("tool.wokwi-cli", path.display().to_string()),
-        (None, true) => Check::fail("tool.wokwi-cli", NOT_INSTALLED).fix("ter install wokwi-cli"),
+        (None, true) => Check::fail("tool.wokwi-cli", NOT_INSTALLED).fix(WHEN_NEEDED),
         (None, false) => Check::skip("tool.wokwi-cli", NOT_INSTALLED).why(not_needed),
     };
     let token = match (survey.wokwi_token, needed) {
@@ -630,7 +650,9 @@ fn wokwi(survey: &Survey, needed: bool) -> [Check; 2] {
             .why(format!(
                 "simulation runs on your own Wokwi account: create a CI token at {TOKEN_PAGE}"
             ))
-            .fix("ter install wokwi-cli"),
+            .fix(
+                "ter opens that page and asks for the token at the first simulated run; `ter doctor --fix` asks now",
+            ),
         (None, false) => Check::skip("wokwi.token", "none").why(not_needed),
     };
     [cli, token]
@@ -639,7 +661,7 @@ fn wokwi(survey: &Survey, needed: bool) -> [Check; 2] {
 /// `tool.sim86` and `sim86.account`: the package in ter's tools folder,
 /// and what sim86 says of the learner's key, plan and credits.
 fn sim86(facts: &Sim86, needed: bool) -> [Check; 2] {
-    let not_needed = "not needed here; `ter install sim86` sets it up";
+    let not_needed = "not needed here; ter sets it up for a sim86 run";
     let tool = match (&facts.install, needed) {
         (Sim86Install::Found { version, python }, _) if too_old(version) => {
             let found = format!("{version}, Python {python}");
@@ -652,7 +674,7 @@ fn sim86(facts: &Sim86, needed: bool) -> [Check; 2] {
                 .why(format!(
                     "sim86 {version} is too old: ter needs {OLDEST} or newer"
                 ))
-                .fix("ter install sim86")
+                .fix(WHEN_NEEDED)
         }
         (Sim86Install::Found { version, python }, _) => {
             let check = Check::ok("tool.sim86", format!("{version}, Python {python}"));
@@ -664,17 +686,18 @@ fn sim86(facts: &Sim86, needed: bool) -> [Check; 2] {
         }
         (Sim86Install::Broken(why), true) => Check::fail("tool.sim86", "installed, not working")
             .why(why.as_str())
-            .fix("ter install sim86"),
+            .fix(WHEN_NEEDED),
         (Sim86Install::Broken(why), false) => Check::warn("tool.sim86", "installed, not working")
             .why(why.as_str())
-            .fix("ter install sim86"),
-        (Sim86Install::None, true) => {
-            Check::fail("tool.sim86", NOT_INSTALLED).fix("ter install sim86")
-        }
+            .fix(WHEN_NEEDED),
+        (Sim86Install::None, true) => Check::fail("tool.sim86", NOT_INSTALLED).fix(WHEN_NEEDED),
         (Sim86Install::None, false) => Check::skip("tool.sim86", NOT_INSTALLED).why(not_needed),
     };
     const ID: &str = "sim86.account";
-    let sign_in = format!("{} login (or set {KEY_ENV})", facts.command.display());
+    let sign_in = format!(
+        "ter starts `{} login` at the first sim86 run (or set {KEY_ENV}); `ter doctor --fix` starts it now",
+        facts.command.display()
+    );
     // A problem with the account stops a sim86 run, and is a warning
     // anywhere else.
     let problem = |found: &str| {
@@ -686,7 +709,8 @@ fn sim86(facts: &Sim86, needed: bool) -> [Check; 2] {
     };
     let account = match (&facts.install, &facts.account) {
         (Sim86Install::Found { version, .. }, _) if too_old(version) => {
-            Check::skip(ID, "not looked at").why("upgrade sim86 first: ter install sim86")
+            Check::skip(ID, "not looked at")
+                .why("not until sim86 is upgraded, which ter does when a run needs it")
         }
         (Sim86Install::Found { .. }, Sim86Account::Balance { plan, credits }) if *credits > 0 => {
             Check::ok(ID, format!("key accepted: plan {plan}, {credits} credits"))
@@ -1200,7 +1224,9 @@ mod tests {
         facts.sim86 = sim86_found(Sim86Account::NoKey);
         assert_eq!(
             get(&judge(&facts), "sim86.account").fix.as_deref(),
-            Some("/t/sim86/venv/bin/sim86 login (or set SIM86_API_KEY)")
+            Some(
+                "ter starts `/t/sim86/venv/bin/sim86 login` at the first sim86 run (or set SIM86_API_KEY); `ter doctor --fix` starts it now"
+            )
         );
 
         // sim86 not saying the balance is a warning: the run goes ahead.
@@ -1249,10 +1275,7 @@ mod tests {
         let report = judge(&facts);
         assert!(report.ok);
         assert_eq!(get(&report, "tool.sim86").status, Status::Warn);
-        assert_eq!(
-            get(&report, "tool.sim86").fix.as_deref(),
-            Some("ter install sim86")
-        );
+        assert_eq!(get(&report, "tool.sim86").fix.as_deref(), Some(WHEN_NEEDED));
         // A package newer than the tested one says so and is fine.
         facts.sim86 = sim86_found(Sim86Account::NotAsked);
         facts.sim86.install = Sim86Install::Found {
@@ -1272,7 +1295,7 @@ mod tests {
         assert!(report.install.is_empty());
         let tool = get(&report, "tool.sim86").clone();
         assert_eq!(tool.status, Status::Warn);
-        assert_eq!(tool.fix.as_deref(), Some("ter install sim86"));
+        assert_eq!(tool.fix.as_deref(), Some(WHEN_NEEDED));
     }
 
     #[test]
@@ -1294,7 +1317,7 @@ mod tests {
             tool.why.as_deref(),
             Some("sim86 0.1.4 is too old: ter needs 0.2.0 or newer")
         );
-        assert_eq!(tool.fix.as_deref(), Some("ter install sim86"));
+        assert_eq!(tool.fix.as_deref(), Some(WHEN_NEEDED));
         let account = get(&report, "sim86.account");
         assert_eq!(
             (account.status, account.found.as_str()),
@@ -1312,7 +1335,7 @@ mod tests {
         assert_eq!(espflash.status, Status::Skip);
         assert_eq!(
             espflash.why.as_deref(),
-            Some("not needed here; `ter install espflash` installs it")
+            Some("not needed here; ter installs it when a run needs it")
         );
         for id in [
             "tool.wokwi-cli",
@@ -1379,10 +1402,7 @@ mod tests {
             premium: Some(false),
         });
         assert_eq!(status(&old), [Fail, Ok, Ok, Warn]);
-        assert_eq!(
-            get(&old, "ter.version").fix.as_deref(),
-            Some("ter self-update")
-        );
+        assert_eq!(get(&old, "ter.version").fix.as_deref(), Some(NEEDED_UPDATE));
 
         let behind = with(Site::Answer {
             user: "l".into(),
@@ -1522,7 +1542,7 @@ mod tests {
         assert_eq!(get(&report, "tool.wokwi-cli").status, Status::Skip);
         assert_eq!(
             get(&report, "rust.targets").fix.as_deref(),
-            Some("ter install targets")
+            Some(WHEN_NEEDED)
         );
         assert_eq!(report.context.mode.as_deref(), Some("hardware"));
         assert_eq!(report.context.venue.as_deref(), Some("local"));
@@ -1725,7 +1745,9 @@ mod tests {
         );
         assert_eq!(
             generator.fix.as_deref(),
-            Some("cargo install xiao-generate --locked --force --version 0.1.1")
+            Some(
+                "`ter doctor --fix` asks to run `cargo install xiao-generate --locked --force --version 0.1.1`"
+            )
         );
         assert_eq!(get(&report, "tool.espflash").status, Status::Warn);
         assert_eq!(get(&report, "tool.probe-rs").status, Status::Ok);

@@ -293,14 +293,14 @@ pub fn setup() -> Result<(PathBuf, String), CliError> {
     let cli = find_cli().ok_or_else(|| {
         CliError::new(
             "venue_unavailable",
-            "wokwi-cli is not installed. `ter install wokwi-cli` installs it and stores your Wokwi token.",
+            "wokwi-cli is not installed. ter installs it at the first simulated run (`ter install wokwi-cli` does it now).",
         )
     })?;
     let token = token()?.ok_or_else(|| {
         CliError::new(
             "venue_unavailable",
             format!(
-                "No Wokwi token. Simulation runs on your own Wokwi account: create a CI token at {TOKEN_PAGE}, then `ter install wokwi-cli` stores it."
+                "No Wokwi token. Simulation runs on your own Wokwi account: run ter at a terminal and it opens {TOKEN_PAGE} and asks for a CI token (or set {TOKEN_ENV})."
             ),
         )
     })?;

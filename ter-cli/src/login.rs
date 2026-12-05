@@ -133,7 +133,7 @@ fn pairing_prompt(url: &str, code: &str, expires_in: u64) -> String {
 
 /// Whether a browser window can be opened here. Over SSH or on a headless
 /// Linux box there is none, and trying could start a text-mode browser.
-fn has_display() -> bool {
+pub(crate) fn has_display() -> bool {
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         return true;
     }

@@ -1,5 +1,5 @@
 //! `ter doctor` on a machine made of fake programs: what it reports, what
-//! `ter install` line it gives, how it exits, and that no token shows.
+//! install line it gives, how it exits, and that no token shows.
 //!
 //! The boards on the machine running the tests are real, so nothing here
 //! depends on what `usb.*` and `linux.*` find.
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const WHEN_NEEDED: &str = "ter installs it when a run needs it; `ter doctor --fix` does it now";
 const TOKEN: &str = "device-token-that-must-not-show";
 const WOKWI_TOKEN: &str = "wok_0123456789abcdefghij0123456789abcdefghij";
 
@@ -246,7 +247,7 @@ fn a_simulation_exercise_is_told_what_ter_install_will_put_right() {
         targets["found"],
         "missing: Rust target riscv32imc-unknown-none-elf (stable)"
     );
-    assert_eq!(targets["fix"], "ter install targets");
+    assert_eq!(targets["fix"], WHEN_NEEDED);
     assert_eq!(check(&r, "tool.wokwi-cli")["status"], "fail");
     assert_eq!(check(&r, "wokwi.token")["status"], "fail");
     assert_eq!(
@@ -270,10 +271,10 @@ fn a_simulation_exercise_is_told_what_ter_install_will_put_right() {
     for line in [
         ": an exercise, run in simulation mode on wokwi\n",
         "\ntools\n",
-        "  FAIL  tool.wokwi-cli      not installed\n                            fix: ter install wokwi-cli\n",
+        "  FAIL  tool.wokwi-cli      not installed\n                            fix: ter installs it when a run needs it; `ter doctor --fix` does it now\n",
         "  -     tool.espflash       not installed\n",
         "  ok    account.token       from TER_TOKEN\n",
-        "\nInstall what is missing: ter install targets wokwi-cli\n",
+        "\nter installs what is missing when a run needs it (targets, wokwi-cli); `ter doctor --fix` does it now.\n",
     ] {
         assert!(shown.contains(line), "no {line:?} in:\n{shown}");
     }
@@ -331,7 +332,7 @@ fn tools_below_ters_floor_are_named_with_their_versions() {
         espflash["found"],
         "espflash 3.3.0 is too old: ter needs 4.0.0 or newer"
     );
-    assert_eq!(espflash["fix"], "ter install espflash");
+    assert_eq!(espflash["fix"], WHEN_NEEDED);
     let generator = check(&r, "tool.xiao-generate");
     assert_eq!(generator["status"], "fail");
     assert_eq!(
@@ -450,7 +451,10 @@ async fn the_site_is_asked_once_and_says_who_and_which_version() {
     let version = check(&r, "ter.version");
     assert_eq!(version["status"], "warn");
     assert_eq!(version["why"], "ter 99.0.0 is available");
-    assert_eq!(version["fix"], "ter self-update");
+    assert_eq!(
+        version["fix"],
+        "ter offers it at a terminal; `ter doctor --fix` asks now"
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert_no_token(&out);
 
@@ -548,7 +552,7 @@ fn venues_still_answers_in_the_same_shape() {
     assert_eq!(sim86["ready"], false);
     assert_eq!(
         sim86["reason"],
-        "sim86 is not installed. `ter install sim86` installs it, and needs Python 3.9 or newer on this machine; it runs on your own sim86 account."
+        "sim86 is not installed. ter installs it at the first sim86 run (`ter install sim86` does it now); it runs on your own sim86 account."
     );
     assert_no_token(&out);
 }
@@ -589,14 +593,14 @@ fn a_sim86_exercise_is_judged_for_the_package_the_key_and_the_credits() {
     .unwrap();
     std::fs::write(folder.join("sim86/pins.json"), r#"{"user_led": "mcu.D1"}"#).unwrap();
 
-    // Not installed: `ter install sim86` puts it right.
+    // Not installed: ter puts it right at the first run.
     let out = m.doctor(folder, &["--offline", "--json"]);
     let r = report(&out);
     assert_eq!(out.status.code(), Some(1), "{r:#}");
     assert_eq!(r["context"]["venue"], "sim86");
     assert_eq!(r["install"], json!(["sim86"]));
     assert_eq!(check(&r, "tool.sim86")["status"], "fail");
-    assert_eq!(check(&r, "tool.sim86")["fix"], "ter install sim86");
+    assert_eq!(check(&r, "tool.sim86")["fix"], WHEN_NEEDED);
     assert_eq!(check(&r, "tool.wokwi-cli")["status"], "skip");
 
     // Installed, with a key sim86 accepts.
@@ -661,7 +665,7 @@ fn a_sim86_exercise_is_judged_for_the_package_the_key_and_the_credits() {
     assert_eq!(
         account["fix"],
         format!(
-            "{} login (or set SIM86_API_KEY)",
+            "ter starts `{} login` at the first sim86 run (or set SIM86_API_KEY); `ter doctor --fix` starts it now",
             bin.join("sim86").display()
         )
     );
@@ -678,7 +682,7 @@ fn a_sim86_exercise_is_judged_for_the_package_the_key_and_the_credits() {
     assert_eq!(check(&r, "sim86.account")["found"], "balance unknown");
 
     // A package older than ter takes stops the run, sim86 is not asked,
-    // and `ter install sim86` upgrades it.
+    // and ter upgrades it at the first run.
     std::fs::write(m.root.path().join("sim86-version"), "0.1.4").unwrap();
     std::fs::remove_file(m.root.path().join("sim86-asked")).unwrap();
     let out = doctor(&["--json"]);
@@ -691,7 +695,7 @@ fn a_sim86_exercise_is_judged_for_the_package_the_key_and_the_credits() {
         (
             &json!("fail"),
             &json!("0.1.4, Python 3.12.3"),
-            &json!("ter install sim86")
+            &json!(WHEN_NEEDED)
         )
     );
     assert_eq!(

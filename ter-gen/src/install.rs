@@ -392,7 +392,7 @@ fn targets(probe: &impl Probe, project: &ProjectTarget) -> Vec<Item> {
         return vec![Item {
             what: "rustup".into(),
             state: State::Manual(
-                "Rust is installed with rustup, which is not on this machine. Install it from https://rustup.rs, then run this again."
+                "Rust is installed with rustup, which is not on this machine. ter asks to install it (from https://rustup.rs) when it needs it."
                     .into(),
             ),
         }];

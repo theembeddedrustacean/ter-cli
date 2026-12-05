@@ -201,7 +201,7 @@ pub fn image(dir: &Path) -> Result<Image, CliError> {
             })?;
             let espflash = ter_flash::find_program("espflash").ok_or_else(|| {
                 unavailable(
-                    "espflash is not installed, and it makes the flash image sim86 runs for this chip. Install it with `ter install espflash`.",
+                    "espflash is not installed, and it makes the flash image sim86 runs for this chip. ter installs it at the first sim86 run (`ter install espflash` does it now).",
                 )
             })?;
             Ok(Image::EspMerged { espflash, chip })
@@ -241,10 +241,9 @@ pub fn account(answer: Result<Balance, Failure>) -> Result<Option<Balance>, CliE
 /// cannot be used on this machine.
 fn helper() -> Result<Helper, CliError> {
     let helper = installed().ok_or_else(|| {
-        let (major, minor) = crate::install::MIN_PYTHON;
-        unavailable(format!(
-            "sim86 is not installed. `ter install sim86` installs it, and needs Python {major}.{minor} or newer on this machine; it runs on your own sim86 account."
-        ))
+        unavailable(
+            "sim86 is not installed. ter installs it at the first sim86 run (`ter install sim86` does it now); it runs on your own sim86 account.",
+        )
     })?;
     write_helper(&helper).map_err(|e| {
         CliError::new(

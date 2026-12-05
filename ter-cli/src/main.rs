@@ -26,6 +26,7 @@ mod run;
 mod self_update;
 mod serve;
 mod session;
+mod setup;
 mod share;
 mod sim;
 mod sim86;
@@ -55,10 +56,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
 
-    /// Answer yes to what ter would ask: update ter when the site needs a
-    /// newer one, install stable Rust for `ter self-update`, let
-    /// xiao-generate install what a `ter new` project needs, and let
-    /// `ter self-uninstall` remove ter (your courses stay).
+    /// Answer yes to what ter would ask: install rustup and Rust, update
+    /// ter to a newer release, let xiao-generate install what a `ter new`
+    /// project needs, and let `ter self-uninstall` remove ter (your courses
+    /// stay). TER_ASSUME_YES=1 does the same, except for self-uninstall.
+    /// What a command cannot do without, ter installs with no question
+    /// either way.
     #[arg(long, global = true)]
     yes: bool,
 
@@ -78,8 +81,8 @@ enum Command {
     Logout,
     /// Say what is missing or wrong on this machine, and how to fix it.
     ///
-    /// Only looks: nothing is installed, built or flashed. In an exercise
-    /// or project folder it judges for that folder's run.
+    /// Only looks, unless --fix: nothing is installed, built or flashed. In
+    /// an exercise or project folder it judges for that folder's run.
     Doctor {
         /// The folder to judge for; the one you are in by default.
         dir: Option<PathBuf>,
@@ -90,6 +93,10 @@ enum Command {
         /// is checked with.
         #[arg(long, value_name = "CURRICULUM_PATH")]
         dev: Option<PathBuf>,
+        /// Install and update what the checks found missing, as a run
+        /// would (asking first for rustup), then check again.
+        #[arg(long, conflicts_with = "dev")]
+        fix: bool,
     },
     /// Show the account this machine is paired with, its courses and versions.
     Whoami,
@@ -474,7 +481,9 @@ enum ExCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    setup::update::remember_start();
     let cli = Cli::parse();
+    setup::init(cli.yes);
     // An empty value, from the flag or the variable, names no folder.
     let named = |root: PathBuf| Some(root).filter(|r| !r.as_os_str().is_empty());
     let root = cli.root.clone().and_then(named).or_else(|| {
@@ -489,18 +498,18 @@ async fn main() -> ExitCode {
     let notice = !matches!(cli.command, Command::Doctor { .. });
     let code = match run(cli.command, cli.json, cli.yes).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.code == "outdated" && self_update::may_offer(cli.json, cli.yes) => {
-            print_error(&err, false);
-            self_update::offer(cli.yes).await;
-            ExitCode::FAILURE
-        }
         Err(err) => {
+            if err.code == "outdated"
+                && let Some(code) = setup::update::below_minimum(&err, cli.json).await
+            {
+                return code;
+            }
             print_error(&err, cli.json);
             ExitCode::FAILURE
         }
     };
     if notice {
-        session::print_newer_version(cli.json);
+        session::offer_newer_version(cli.json).await;
     }
     code
 }
@@ -524,8 +533,22 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
             login::login(&session, json, !no_browser).await
         }
         Command::Logout => login::logout(&Session::open()?, json),
-        Command::Doctor { dir, offline, dev } => {
-            doctor::run(doctor::Args { dir, offline, dev }, json).await
+        Command::Doctor {
+            dir,
+            offline,
+            dev,
+            fix,
+        } => {
+            doctor::run(
+                doctor::Args {
+                    dir,
+                    offline,
+                    dev,
+                    fix,
+                },
+                json,
+            )
+            .await
         }
         Command::Ex { command } => ex(command, json).await,
         Command::Run {
@@ -667,12 +690,13 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
                     template,
                     logging,
                     flashing,
-                    yes,
+                    yes: (yes || setup::assume_yes()) && !no_install,
                     no_install,
                     extra,
                 },
                 json,
             )
+            .await
         }
         Command::Install { tools, update, .. } if update => install::update(&tools, json).await,
         Command::Install {

@@ -685,10 +685,10 @@ impl Failure {
         let said = said.lines().next().unwrap_or_default();
         match self.kind {
             FailureKind::NoKey => format!(
-                "No sim86 key on this machine. sim86 runs on your own sim86 account: sign in with `sim86 login` (ter install sim86 says where it is), or set {KEY_ENV}"
+                "No sim86 key on this machine. sim86 runs on your own sim86 account: run ter at a terminal and it starts `sim86 login` for you, or set {KEY_ENV}"
             ),
             FailureKind::Auth => format!(
-                "sim86 refused your key: it is wrong or revoked. Sign in again with `sim86 login`, or put a new key in {KEY_ENV}"
+                "sim86 refused your key: it is wrong or revoked. Run ter at a terminal and it starts `sim86 login` again, or put a new key in {KEY_ENV}"
             ),
             FailureKind::Credits => format!(
                 "Your sim86 account has no credits left for a run ({said}). Add credits on your sim86 account, then run again"
@@ -704,10 +704,10 @@ impl Failure {
                 "Every sim86 simulator is busy. Try again in a few minutes".to_string()
             }
             FailureKind::Version => format!(
-                "sim86 no longer takes the sim86 package installed here ({said}). Update it with `ter install sim86`; if that does not help, update ter"
+                "sim86 no longer takes the sim86 package installed here ({said}). ter updates it at the next run; if that does not help, update ter"
             ),
             FailureKind::Old => format!(
-                "sim86 {said} is installed here, and ter needs {OLDEST} or newer. Upgrade it with `ter install sim86`"
+                "sim86 {said} is installed here, and ter needs {OLDEST} or newer. ter upgrades it at the next run (`ter install sim86` does it now)"
             ),
             FailureKind::Refused => format!("sim86 refused to start the run ({said})"),
             FailureKind::Ended => {
@@ -723,7 +723,7 @@ impl Failure {
                 "sim86 did not apply the setup's input at its time, so the run is not judged ({said})"
             ),
             FailureKind::Missing => format!(
-                "The sim86 package is not installed where ter looks for it ({said}). Run `ter install sim86`"
+                "The sim86 package is not installed where ter looks for it ({said}). ter installs it at the next run (`ter install sim86` does it now)"
             ),
             FailureKind::Api => format!("sim86 failed ({said})"),
             FailureKind::Helper => format!("ter's sim86 helper failed ({said})"),
@@ -2354,7 +2354,11 @@ mod tests {
             ("board", FailureKind::Board, "sim86/board.json"),
             ("image", FailureKind::Image, "program as built"),
             ("busy", FailureKind::Busy, "busy"),
-            ("version", FailureKind::Version, "ter install sim86"),
+            (
+                "version",
+                FailureKind::Version,
+                "updates it at the next run",
+            ),
             ("refused", FailureKind::Refused, "refused to start"),
             ("ended", FailureKind::Ended, "ended before"),
             ("incomplete", FailureKind::Incomplete, "every edge"),
@@ -2390,7 +2394,7 @@ mod tests {
         let line = Failure::new(FailureKind::Old, "0.1.4").explain();
         assert_eq!(
             line,
-            "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. Upgrade it with `ter install sim86`"
+            "sim86 0.1.4 is installed here, and ter needs 0.2.0 or newer. ter upgrades it at the next run (`ter install sim86` does it now)"
         );
     }
 

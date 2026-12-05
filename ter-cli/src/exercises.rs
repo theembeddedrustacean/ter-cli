@@ -828,7 +828,7 @@ fn describe(shown: Shown) -> Result<ShowOut, CliError> {
         }
         (true, Some(Ok(_))) => {
             out.summary
-                .push_str(" The simulator is sim86 (`ter install sim86` sets it up).");
+                .push_str(" The simulator is sim86 (ter sets it up at the first run).");
         }
         (true, Some(Err(why))) => {
             out.summary.push_str(&format!(

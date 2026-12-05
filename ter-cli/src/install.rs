@@ -113,7 +113,7 @@ pub async fn run(
             "uf2deploy" => Tool::Uf2deploy,
             "xiao-generate" => Tool::XiaoGenerate,
             "sim86" => {
-                reports.push(Report::Sim86(sim86(json)?));
+                reports.push(Report::Sim86(sim86(json).await?));
                 continue;
             }
             _ => {
@@ -121,7 +121,18 @@ pub async fn run(
                 continue;
             }
         };
-        let items = plan::plan(&plan::System, tool, project.as_ref());
+        let mut items = plan::plan(&plan::System, tool, project.as_ref());
+        let no_cargo = || plan::find_program("cargo").is_none();
+        if items.iter().any(|i| match i.state {
+            State::Manual(_) => true,
+            State::Install { .. } => no_cargo(),
+            State::Present(_) => false,
+        }) {
+            // Rust is not installed with rustup: ask to install it, then
+            // carry on with what it makes possible.
+            crate::setup::rustup(json).await?;
+            items = plan::plan(&plan::System, tool, project.as_ref());
+        }
         let mut done = Vec::new();
         for item in items {
             done.push(apply(item, &dir, json)?);
@@ -246,9 +257,12 @@ fn python_version(said: &str) -> Option<(u32, u32)> {
     Some((numbers.next()?.parse().ok()?, numbers.next()?.parse().ok()?))
 }
 
-/// A Python new enough for sim86, from the PATH.
-fn find_python() -> Result<PathBuf, CliError> {
-    let mut too_old = None;
+/// The machine's own Python, when sim86's environment can be made with
+/// it: new enough, with `venv` and `ensurepip`. Else why not, for the
+/// line that says ter is fetching a Python of its own.
+fn system_python() -> Result<PathBuf, String> {
+    let (major, minor) = MIN_PYTHON;
+    let mut why = "no Python is on the PATH".to_string();
     for name in ["python3", "python"] {
         let Some(path) = plan::find_program(name) else {
             continue;
@@ -266,23 +280,32 @@ fn find_python() -> Result<PathBuf, CliError> {
             })
             .unwrap_or_default();
         match python_version(&said) {
-            Some(v) if v >= MIN_PYTHON => return Ok(path),
-            Some(_) => too_old = Some(said.trim().to_string()),
+            Some(v) if v >= MIN_PYTHON => {
+                let has_venv = Command::new(&path)
+                    .args(["-c", "import venv, ensurepip"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if has_venv {
+                    return Ok(path);
+                }
+                why = format!(
+                    "the {} here has no venv module (Debian and Ubuntu ship it as a package of its own)",
+                    said.trim()
+                );
+            }
+            Some(_) => {
+                why = format!(
+                    "the Python here is {}, older than the {major}.{minor} sim86 needs",
+                    said.trim()
+                );
+            }
             None => {}
         }
     }
-    let (major, minor) = MIN_PYTHON;
-    Err(CliError::new(
-        "install_failed",
-        match too_old {
-            Some(found) => format!(
-                "sim86 needs Python {major}.{minor} or newer, and this machine has {found}. Install a newer Python, then run `ter install sim86` again."
-            ),
-            None => format!(
-                "sim86 is a Python package and no Python is on the PATH. Install Python {major}.{minor} or newer (python.org, or your system's package manager), then run `ter install sim86` again."
-            ),
-        },
-    ))
+    Err(why)
 }
 
 /// Whether an installed package version is one [`sim86lib::PACKAGE`] asks
@@ -311,9 +334,56 @@ fn step(command: &mut Command, what: &str, hint: &str, json: bool) -> Result<(),
     }
 }
 
-/// The Python environment with the sim86 package, ter's helper beside it,
-/// and a look at the learner's sim86 account.
-fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
+/// The Python environment for sim86 in `home`: made with the machine's
+/// Python when it can be, else with a Python of ter's own, downloaded
+/// into ter's tools folder. The system's Python is never changed.
+async fn make_env(home: &Path, json: bool) -> Result<(), CliError> {
+    let venv = home.join("venv");
+    let make = |python: &Path| {
+        step(
+            Command::new(python).args(["-m", "venv"]).arg(&venv),
+            "create a Python environment for sim86",
+            "",
+            json,
+        )
+    };
+    let why = match system_python() {
+        Ok(python) => match make(&python) {
+            Ok(()) => return Ok(()),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&venv);
+                format!("{} could not make a Python environment", python.display())
+            }
+        },
+        Err(why) => why,
+    };
+    let own = crate::setup::python::home(home);
+    crate::setup::say(
+        &format!(
+            "sim86 is a Python package, and {why}: ter is downloading a Python of its own (CPython {}, about 20 MB) into {}. The system's Python is left alone.",
+            crate::setup::python::VERSION,
+            own.display()
+        ),
+        json,
+    );
+    let python = crate::setup::python::ensure(&own).await?;
+    make(&python)
+}
+
+/// The sim86 package as ter's helper found it.
+pub struct Package {
+    pub home: PathBuf,
+    pub helper: sim86lib::Helper,
+    /// Installed or upgraded now, rather than already there.
+    pub installed: bool,
+    pub version: String,
+    pub python: String,
+}
+
+/// The Python environment with the sim86 package and ter's helper beside
+/// it: what is there and fits is left alone, else it is installed now.
+/// `for_run`: a run needs it, and one line says ter is installing it.
+pub async fn sim86_package(json: bool, for_run: bool) -> Result<Package, CliError> {
     let fail = |m: String| CliError::new("install_failed", m);
     let home = crate::sim86::home()?;
     let python = crate::sim86::python_in(&home);
@@ -332,28 +402,32 @@ fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
         .flatten();
     let present = had.as_deref().is_some_and(package_fits);
     if !present {
-        let system = find_python()?;
-        if !json {
-            match had.as_deref().filter(|v| sim86lib::too_old(v)) {
-                Some(old) => println!(
-                    "Upgrading sim86 {old} in {}: ter needs {} or newer.",
-                    home.display(),
-                    sim86lib::OLDEST
-                ),
-                None => println!("Installing sim86 in {}.", home.display()),
-            }
+        let old = had.as_deref().filter(|v| sim86lib::too_old(v));
+        let line = match (old, for_run) {
+            (Some(old), true) => format!(
+                "sim86 {old} is installed, and ter needs {} or newer: ter is upgrading it now.",
+                sim86lib::OLDEST
+            ),
+            (Some(old), false) => format!(
+                "Upgrading sim86 {old} in {}: ter needs {} or newer.",
+                home.display(),
+                sim86lib::OLDEST
+            ),
+            (None, true) => format!(
+                "sim86 is not installed, and this run needs it: ter is installing it in {} (a minute or two).",
+                home.display()
+            ),
+            (None, false) => format!("Installing sim86 in {}.", home.display()),
+        };
+        if for_run {
+            crate::setup::say(&line, json);
+        } else if !json {
+            println!("{line}");
         }
         std::fs::create_dir_all(&home)
             .map_err(|e| fail(format!("Could not create {}: {e}", home.display())))?;
         if !python.is_file() {
-            step(
-                Command::new(&system)
-                    .args(["-m", "venv"])
-                    .arg(home.join("venv")),
-                "create a Python environment for sim86",
-                " On Debian and Ubuntu, Python's venv module is its own package: `sudo apt install python3-venv`.",
-                json,
-            )?;
+            make_env(&home, json).await?;
         }
         step(
             Command::new(&python)
@@ -361,7 +435,7 @@ fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
                 .arg(sim86lib::PACKAGE)
                 .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
             "install the sim86 package with pip",
-            " It is downloaded from PyPI: check the network, then run `ter install sim86` again.",
+            " It is downloaded from PyPI: check the network and try again.",
             json,
         )?;
         write_helper()?;
@@ -374,53 +448,146 @@ fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
             sim86lib::PACKAGE
         )));
     }
+    Ok(Package {
+        home,
+        helper,
+        installed: !present,
+        version,
+        python: found.python.unwrap_or_default(),
+    })
+}
+
+/// What sim86 says of the learner's key: `accepted` (with the balance),
+/// `none`, `refused` or `unknown` (sim86 did not answer).
+fn sim86_key(helper: &sim86lib::Helper) -> (&'static str, Option<sim86lib::Balance>) {
     let asked = sim86lib::Helper {
         key: crate::sim86::installed().and_then(|h| h.key),
         ..helper.clone()
     }
     .balance();
-    let (key, balance) = match asked {
+    match asked {
         Ok(balance) => ("accepted", Some(balance)),
         Err(e) if e.kind == sim86lib::FailureKind::NoKey => ("none", None),
         Err(e) if e.kind == sim86lib::FailureKind::Auth => ("refused", None),
         Err(_) => ("unknown", None),
-    };
+    }
+}
+
+/// Sign this machine in to the learner's sim86 account: ter starts
+/// `sim86 login` on this terminal, then asks sim86 whether the key it
+/// stored is accepted. sim86 keeps the key; ter stores no copy.
+pub fn sim86_sign_in(json: bool) -> Result<(), CliError> {
+    let fail = |m: String| CliError::new("no_key", m);
+    let home = crate::sim86::home()?;
+    let login = crate::sim86::command_in(&home);
+    crate::setup::say(
+        "sim86 runs on your own sim86 account: ter is starting `sim86 login` to sign this machine in.",
+        json,
+    );
+    let mut command = Command::new(&login);
+    command.arg("login");
+    if json {
+        command.stdout(std::io::stderr());
+    }
+    let status = command
+        .status()
+        .map_err(|e| fail(format!("Could not start `{} login`: {e}", login.display())))?;
+    if !status.success() {
+        return Err(fail(format!(
+            "`{} login` did not finish ({status}), so this machine is not signed in to sim86. Run ter again to sign in, or set {}.",
+            login.display(),
+            sim86lib::KEY_ENV
+        )));
+    }
+    let helper = crate::sim86::installed()
+        .ok_or_else(|| fail("sim86 is not installed where ter looks for it.".into()))?;
+    match sim86_key(&helper) {
+        ("accepted", Some(b)) => {
+            crate::setup::say(
+                &format!(
+                    "Signed in to sim86: plan {}, {} credits (one a simulated minute).",
+                    b.plan, b.credits
+                ),
+                json,
+            );
+            Ok(())
+        }
+        ("unknown", _) => Ok(()),
+        _ => Err(fail(format!(
+            "sim86 does not accept the key `sim86 login` stored. Run ter again to sign in, or set {}.",
+            sim86lib::KEY_ENV
+        ))),
+    }
+}
+
+/// sim86 no longer takes the package installed here: upgrade it with pip.
+pub fn sim86_upgrade(json: bool) -> Result<(), CliError> {
+    let home = crate::sim86::home()?;
+    crate::setup::say(
+        "sim86 no longer takes the sim86 package installed here: ter is updating it.",
+        json,
+    );
+    step(
+        Command::new(crate::sim86::python_in(&home))
+            .args(["-m", "pip", "install", "--upgrade", "--quiet"])
+            .arg(sim86lib::PACKAGE)
+            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        "update the sim86 package with pip",
+        " It is downloaded from PyPI: check the network and try again.",
+        json,
+    )
+}
+
+/// `ter install sim86`: the package, and the learner's sign-in when this
+/// is a terminal and the machine is not signed in.
+async fn sim86(json: bool) -> Result<Sim86Installed, CliError> {
+    let package = sim86_package(json, false).await?;
+    let (home, version) = (&package.home, &package.version);
     if !json {
-        if present {
+        if package.installed {
+            println!("Installed sim86 {version} in {}.", home.display());
+        } else {
             println!(
                 "sim86 {version} is already installed in {}.",
                 home.display()
             );
-        } else {
-            println!("Installed sim86 {version} in {}.", home.display());
         }
-        let login = crate::sim86::command_in(&home);
+    }
+    let (mut key, mut balance) = sim86_key(&package.helper);
+    if matches!(key, "none" | "refused") && crate::output::can_ask(json) {
+        sim86_sign_in(json)?;
+        (key, balance) = sim86_key(&package.helper);
+    }
+    if !json {
+        let login = crate::sim86::command_in(home);
         match (key, &balance) {
             (_, Some(b)) => println!(
                 "Your sim86 key is accepted: plan {}, {} credits (one a simulated minute). `ter run --sim sim86` is ready.",
                 b.plan, b.credits
             ),
             ("none", _) => println!(
-                "sim86 runs on your own sim86 account, and this machine has no key for it yet. Sign in with `{} login`, or set {}.",
+                "sim86 runs on your own sim86 account, and this machine has no key for it yet. Run ter at a terminal and it starts `{} login` for you, or set {}.",
                 login.display(),
                 sim86lib::KEY_ENV
             ),
             ("refused", _) => println!(
-                "sim86 refused the key on this machine. Sign in again with `{} login`, or put a new key in {}.",
+                "sim86 refused the key on this machine. Run ter at a terminal and it starts `{} login` for you, or put a new key in {}.",
                 login.display(),
                 sim86lib::KEY_ENV
             ),
             _ => {
-                println!("sim86 did not say whether your key is accepted; `ter doctor` asks again.")
+                println!(
+                    "sim86 did not say whether your key is accepted; the first run asks again."
+                )
             }
         }
     }
     Ok(Sim86Installed {
         tool: "sim86",
-        path: home,
-        installed: !present,
-        version,
-        python: found.python.unwrap_or_default(),
+        path: package.home,
+        installed: package.installed,
+        version: package.version,
+        python: package.python,
         key,
         plan: balance.as_ref().map(|b| b.plan.clone()),
         credits: balance.as_ref().map(|b| b.credits),
@@ -473,6 +640,102 @@ impl Updated {
             ),
         }
     }
+}
+
+/// Where rustup-init is downloaded from. `TER_RUSTUP_URL` names another
+/// folder (the tests' own).
+const RUSTUP_DIST: &str = "https://static.rust-lang.org/rustup/dist";
+const RUSTUP_ENV: &str = "TER_RUSTUP_URL";
+
+/// rustup's name for this machine.
+fn rustup_host() -> Option<&'static str> {
+    use std::env::consts::{ARCH, OS};
+    Some(match (OS, ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        _ => return None,
+    })
+}
+
+/// Install rustup with stable Rust, as rustup.rs does: rustup-init,
+/// checked against the SHA-256 rustup publishes beside it, run with `-y`.
+pub async fn rustup(json: bool) -> Result<(), CliError> {
+    let fail = |m: String| CliError::new("install_failed", m);
+    let host = rustup_host().ok_or_else(|| {
+        fail(format!(
+            "rustup has no installer ter can run on {} on {}: install Rust from https://rustup.rs.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+    let base = std::env::var(RUSTUP_ENV)
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| RUSTUP_DIST.to_string());
+    let url = format!("{base}/{host}/rustup-init{}", std::env::consts::EXE_SUFFIX);
+    crate::setup::say(
+        "Installing Rust with rustup (stable Rust, a download of a few hundred MB).",
+        json,
+    );
+    let get = |url: String| async move {
+        reqwest::get(&url)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| fail(format!("Could not download {url}: {e}")))?
+            .bytes()
+            .await
+            .map_err(|e| fail(format!("Could not download {url}: {e}")))
+    };
+    let bytes = get(url.clone()).await?;
+    let published = get(format!("{url}.sha256")).await?;
+    let sha256 = String::from_utf8_lossy(&published)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    crate::setup::python::check(&bytes, &sha256).map_err(|why| {
+        fail(format!(
+            "Refused rustup-init from {url}: {why}. Nothing was installed."
+        ))
+    })?;
+    let dir = tempfile::tempdir().map_err(|e| fail(format!("No temporary folder: {e}")))?;
+    let init = dir
+        .path()
+        .join(format!("rustup-init{}", std::env::consts::EXE_SUFFIX));
+    write_executable(&init, &bytes)
+        .map_err(|e| fail(format!("Could not write {}: {e}", init.display())))?;
+    step(
+        Command::new(&init)
+            .args([
+                "-y",
+                "--default-toolchain",
+                "stable",
+                "--profile",
+                "minimal",
+            ])
+            .env("RUSTUP_INIT_SKIP_PATH_CHECK", "yes"),
+        "install Rust with rustup",
+        if cfg!(windows) {
+            " On Windows, Rust needs Microsoft's C++ build tools: rustup-init says where to get them."
+        } else {
+            ""
+        },
+        json,
+    )?;
+    if plan::find_program("cargo").is_none() {
+        return Err(fail(
+            "rustup installed Rust, and ter still cannot find cargo in ~/.cargo/bin.".into(),
+        ));
+    }
+    crate::setup::say(
+        "Installed Rust. New terminals find it on the PATH; this one may need `. ~/.cargo/env`.",
+        json,
+    );
+    Ok(())
 }
 
 /// Whether rustup has a stable toolchain: `None` with no rustup at all.
@@ -579,7 +842,7 @@ pub async fn update(tools: &[String], json: bool) -> Result<(), CliError> {
                     .arg(sim86lib::PACKAGE)
                     .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
                 "update the sim86 package with pip",
-                " It is downloaded from PyPI: check the network, then run `ter install --update` again.",
+                " It is downloaded from PyPI: check the network and try again.",
                 json,
             )
             .and_then(|()| write_helper())
@@ -614,6 +877,8 @@ pub async fn update(tools: &[String], json: bool) -> Result<(), CliError> {
 }
 
 const RELEASES: &str = "https://github.com/wokwi/wokwi-cli/releases/latest/download";
+/// Another folder to download `wokwi-cli` from (the tests' own).
+const RELEASES_ENV: &str = "TER_WOKWI_RELEASES";
 
 #[derive(Serialize)]
 struct Installed {
@@ -649,12 +914,7 @@ async fn wokwi(token_stdin: bool, json: bool) -> Result<Installed, CliError> {
     } else if std::env::var(TOKEN_ENV).is_ok_and(|t| !t.trim().is_empty()) {
         (TOKEN_ENV, false)
     } else if std::io::stdin().is_terminal() && !json {
-        println!(
-            "Simulation runs on your own Wokwi account. Sign in at {TOKEN_PAGE} (a free account works), create a CI token there and paste it here."
-        );
-        let token = rpassword::prompt_password("Wokwi token: ")
-            .map_err(|e| CliError::new("io_error", format!("Could not read the token: {e}")))?;
-        (save(&store, &token)?, true)
+        (wokwi_token_at_terminal(json)?, true)
     } else {
         return Err(CliError::new(
             "no_token",
@@ -678,6 +938,30 @@ async fn wokwi(token_stdin: bool, json: bool) -> Result<Installed, CliError> {
         token: token_source,
         token_stored_now: stored_now,
     })
+}
+
+/// Ask for the learner's Wokwi token on this terminal, with Wokwi's token
+/// page opened in the browser when there is one, and store it.
+pub fn wokwi_token_at_terminal(json: bool) -> Result<&'static str, CliError> {
+    let store = TokenStore::open_wokwi()?;
+    let opened = crate::login::has_display() && webbrowser::open(TOKEN_PAGE).is_ok();
+    crate::setup::say(
+        &if opened {
+            format!(
+                "Simulation runs on your own Wokwi account. ter opened {TOKEN_PAGE} in your browser: sign in (a free account works), create a CI token there and paste it here."
+            )
+        } else {
+            format!(
+                "Simulation runs on your own Wokwi account. Open {TOKEN_PAGE}, sign in (a free account works), create a CI token there and paste it here."
+            )
+        },
+        json,
+    );
+    let token = rpassword::prompt_password("Wokwi token: ")
+        .map_err(|e| CliError::new("io_error", format!("Could not read the token: {e}")))?;
+    let source = save(&store, &token)?;
+    crate::setup::say(&format!("Your Wokwi token is stored ({source})."), json);
+    Ok(source)
 }
 
 fn read_line(input: impl BufRead) -> Result<String, CliError> {
@@ -724,11 +1008,15 @@ fn asset() -> Result<&'static str, CliError> {
 }
 
 /// Download the latest `wokwi-cli` to where Wokwi's own installer puts it.
-async fn download() -> Result<PathBuf, CliError> {
+pub async fn download() -> Result<PathBuf, CliError> {
     let fail = |m: String| CliError::new("install_failed", m);
     let asset = asset()?;
     let dir = sim::home_bin().ok_or_else(|| fail("No home folder to install into.".into()))?;
-    let url = format!("{RELEASES}/{asset}");
+    let releases = std::env::var(RELEASES_ENV)
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| RELEASES.to_string());
+    let url = format!("{releases}/{asset}");
     let bytes = reqwest::get(&url)
         .await
         .and_then(reqwest::Response::error_for_status)

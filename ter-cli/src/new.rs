@@ -31,7 +31,7 @@ fn generator() -> Result<PathBuf, CliError> {
         CliError::new(
             "not_installed",
             format!(
-                "{GENERATOR} is not installed, and ter new runs it. Install it with `ter install {GENERATOR}`."
+                "{GENERATOR} is not installed, and ter new runs it for this board. ter installs it when `ter new` makes a project for one (`ter install {GENERATOR}` does it now)."
             ),
         )
     })
@@ -67,10 +67,11 @@ fn add_gitignore(dir: &Path) {
     }
 }
 
-pub fn new(args: NewArgs, json: bool) -> Result<(), CliError> {
+pub async fn new(args: NewArgs, json: bool) -> Result<(), CliError> {
     if let Some(board) = boards::find(&args.board) {
-        return new_own(board, args, json);
+        return new_own(board, args, json).await;
     }
+    crate::setup::cargo_tool(GENERATOR, "ter new runs it for this board", json).await?;
     let gen_args = args.generator_args();
     run_generator(&gen_args, json)?;
     let dir = args.out_dir();
@@ -95,11 +96,22 @@ pub fn new(args: NewArgs, json: bool) -> Result<(), CliError> {
 }
 
 /// A board ter has its own template for.
-fn new_own(board: &Board, args: NewArgs, json: bool) -> Result<(), CliError> {
+async fn new_own(board: &Board, args: NewArgs, json: bool) -> Result<(), CliError> {
     let dir = board
         .write(&args)
         .map_err(|e| CliError::new("generate_failed", e))?;
     add_gitignore(&dir);
+    // `cargo run` in the new folder needs the board's Rust target. The
+    // project is made either way; without the target the next line says
+    // what to run.
+    let targets = if args.no_install {
+        Ok(())
+    } else {
+        crate::setup::rust(&dir, json).await
+    };
+    if let Err(e) = &targets {
+        eprintln!("{}", e.message);
+    }
     if json {
         print_json(&Generated {
             board: args.board,
@@ -118,10 +130,14 @@ fn new_own(board: &Board, args: NewArgs, json: bool) -> Result<(), CliError> {
             board.hal,
             board.template
         );
-        println!(
-            "Next: in that folder, `ter install targets {}` once, then `cargo run` flashes the board over its USB cable.",
-            board.flashing
-        );
+        if targets.is_ok() {
+            println!("Next: in that folder, `cargo run` flashes the board over its USB cable.");
+        } else {
+            println!(
+                "Next: in that folder, `ter install targets {}` once, then `cargo run` flashes the board over its USB cable.",
+                board.flashing
+            );
+        }
     }
     Ok(())
 }

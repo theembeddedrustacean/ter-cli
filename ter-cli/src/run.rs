@@ -22,7 +22,7 @@ use crate::output::{CliError, print_json, stdout_colour};
 use crate::record::{Infra, Outcome, RunContext, assemble, file_sha256};
 use crate::session::Session;
 use crate::telemetry::{RUN_CHECK, bad_check, check_recording};
-use crate::{events, exercises, hw, remote, sim, sim86};
+use crate::{events, exercises, hw, remote, setup, sim, sim86};
 use ter_flash::Tool;
 
 pub const CHECK_YAML: &str = "check.yaml";
@@ -228,13 +228,18 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
             let ready = hw::tool(&dir)?;
             Plan::Bench(Box::new(Checked { file, text, ready }))
         } else if venue == "local" {
+            setup::flasher(&dir, json).await?;
             let ready = hw::ready(&dir, !json)?;
             Plan::Local(Box::new(Checked { file, text, ready }))
         } else if venue == "sim86" {
-            let ready = sim86::ready(&dir, sim86::plan(&dir, &ter, &file)?)?;
+            let plan = sim86::plan(&dir, &ter, &file)?;
+            setup::sim86(&dir, json).await?;
+            let ready = sim86::ready(&dir, plan)?;
             Plan::Sim86(Box::new(Checked { file, text, ready }))
         } else {
-            let ready = sim::ready(sim::plan(&dir, &ter, &file)?)?;
+            let plan = sim::plan(&dir, &ter, &file)?;
+            setup::wokwi(json).await?;
+            let ready = sim::ready(plan)?;
             Plan::Wokwi(Box::new(Checked { file, text, ready }))
         }
     };
@@ -323,6 +328,7 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
             target.display()
         );
     }
+    setup::rust(&dir, json).await?;
     let build = cargo_build(
         &dir,
         layout.cargo_env(&ter, &dir),

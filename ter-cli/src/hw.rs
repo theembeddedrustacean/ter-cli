@@ -89,7 +89,7 @@ pub fn ready(dir: &Path, ask: bool) -> Result<Ready, CliError> {
     }
     let program = ter_flash::find_program(tool.program()).ok_or_else(|| {
         unavailable(format!(
-            "{0} is not installed, and this board is flashed with it. Install it with `ter install {0}`.",
+            "{0} is not installed, and this board is flashed with it. ter installs it at the first run on the board (`ter install {0}` does it now).",
             tool.program()
         ))
     })?;

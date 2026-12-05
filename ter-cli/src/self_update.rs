@@ -185,7 +185,7 @@ pub async fn offer(yes: bool) {
     }
     match run(false, yes).await {
         Ok(Some(new)) if !plan::same_version(&new, env!("CARGO_PKG_VERSION")) => {
-            eprintln!("ter is now {new}. Run your command again.");
+            eprintln!("ter is now {new}.");
         }
         Ok(_) => {}
         Err(err) => print_error(&err, false),
@@ -278,7 +278,7 @@ async fn update(old: &str, bin: &Path, json: bool, yes: bool) -> Result<Answer, 
                     "Could not ask crates.io for the newest ter ({why}), so cargo builds ter only if it finds a newer one."
                 ));
             }
-            let stable = stable_toolchain(&dir, json, yes)?;
+            let stable = stable_toolchain(&dir, json, yes).await?;
             let force = newest.is_ok();
             let args: &[&str] = if force {
                 &[PACKAGE, "--locked", "--force"]
@@ -484,10 +484,18 @@ fn update_tools(ter: &Path, mut answer: Answer, json: bool) -> Result<Answer, Cl
 }
 
 /// Whether cargo is to run on rustup's stable toolchain. rustup with no
-/// stable gets it, after asking: it is a large download. With no rustup,
-/// the cargo there is, unless it is a nightly one.
-fn stable_toolchain(dir: &Path, json: bool, yes: bool) -> Result<bool, CliError> {
+/// stable gets it, with no question: ter is built with nothing else. With
+/// no rustup, the cargo there is, unless it is a nightly one or there is
+/// none: then rustup is offered (installed with `yes`), with stable Rust.
+async fn stable_toolchain(dir: &Path, json: bool, yes: bool) -> Result<bool, CliError> {
     let fail = |m: String| CliError::new("update_failed", m);
+    let say = |line: String| {
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     match rustup_stable() {
         Some(true) => Ok(true),
         Some(false) => {
@@ -497,51 +505,52 @@ fn stable_toolchain(dir: &Path, json: bool, yes: bool) -> Result<bool, CliError>
                     .map(String::from)
                     .to_vec(),
             };
-            let question = "ter is built with stable Rust, which is not installed (a download of a few hundred MB). Install it now?";
-            if !yes && !(can_ask(json) && ask_yes(question)) {
-                return Err(fail(format!(
-                    "ter is built with stable Rust, which is not installed. Install it with `{install}`, then run `ter self-update` again (`ter self-update --yes` does both)."
-                )));
-            }
-            if json {
-                eprintln!("Installing stable Rust: `{install}`");
-            } else {
-                println!("Installing stable Rust: `{install}`");
-            }
+            say(format!(
+                "ter is built with stable Rust, which is not installed: ter is installing it (`{install}`, a few hundred MB)."
+            ));
             execute(&install, dir, json)?;
             Ok(true)
         }
         None => {
-            let cargo = plan::find_program("cargo").ok_or_else(|| {
-                fail(format!(
-                    "Neither rustup nor cargo is installed. Install Rust from https://rustup.rs, then run `{COMMAND}`."
-                ))
-            })?;
-            let said = Command::new(&cargo)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            let said = plan::find_program("cargo")
+                .and_then(|cargo| {
+                    Command::new(&cargo)
+                        .arg("--version")
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()
+                })
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let usable = said.as_deref().filter(|s| !s.contains("nightly"));
+            if let Some(said) = usable {
+                say(format!(
+                    "rustup is not installed, so ter cannot ask for stable Rust: it uses the cargo it finds ({}).",
+                    if said.is_empty() {
+                        "its version unknown"
+                    } else {
+                        said
+                    }
+                ));
+                return Ok(false);
+            }
+            let nightly = said
+                .map(|said| {
+                    format!(
+                        "The only cargo here is a nightly one ({said}), and ter is installed with stable Rust only."
+                    )
+                })
                 .unwrap_or_default();
-            if said.contains("nightly") {
-                return Err(fail(format!(
-                    "The only cargo here is a nightly one ({said}), and ter is installed with stable Rust only. Install rustup from https://rustup.rs, then run `ter self-update` again."
-                )));
+            if !nightly.is_empty() {
+                say(nightly.clone());
             }
-            let line = format!(
-                "rustup is not installed, so ter cannot ask for stable Rust: it uses the cargo it finds ({}).",
-                if said.is_empty() {
-                    "its version unknown"
-                } else {
-                    &said
-                }
-            );
-            if json {
-                eprintln!("{line}");
+            if yes {
+                crate::install::rustup(json).await?;
             } else {
-                println!("{line}");
+                crate::setup::rustup(json)
+                    .await
+                    .map_err(|e| fail(format!("{nightly} {}", e.message).trim().to_string()))?;
             }
-            Ok(false)
+            Ok(true)
         }
     }
 }
