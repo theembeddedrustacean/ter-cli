@@ -14,6 +14,18 @@ homepage.workspace = true
 name = "ter"
 path = "src/main.rs"
 
+# `cargo binstall ter-cli` downloads the release archive that the
+# installers use instead of compiling: the GitHub release of tag
+# v<version>, built by scripts/build-release.sh. A glibc Linux falls back
+# to the static musl archive.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/ter-{ version }-{ target }{ archive-suffix }"
+bin-dir = "ter-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [dependencies]
 clap.workspace = true
 directories.workspace = true
