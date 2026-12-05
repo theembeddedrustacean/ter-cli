@@ -250,6 +250,8 @@ struct Machine {
     courses: TempDir,
     /// A stand-in for `wokwi-cli`, first on the PATH, when set.
     fake_wokwi: Option<TempDir>,
+    /// The fake wokwi-cli is there, but no Wokwi token.
+    no_wokwi_token: bool,
     /// A stand-in for `espflash`, first on the PATH, when set.
     fake_espflash: Option<TempDir>,
     /// `TER_PORT`, when set.
@@ -279,6 +281,7 @@ impl Machine {
             config,
             courses,
             fake_wokwi: None,
+            no_wokwi_token: false,
             fake_espflash: None,
             port: None,
             uf2: None,
@@ -441,8 +444,10 @@ impl Machine {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut dirs = vec![fake.path().to_path_buf()];
             dirs.extend(std::env::split_paths(&path));
-            cmd.env("PATH", std::env::join_paths(dirs).unwrap())
-                .env("WOKWI_CLI_TOKEN", "fake-wokwi");
+            cmd.env("PATH", std::env::join_paths(dirs).unwrap());
+            if !self.no_wokwi_token {
+                cmd.env("WOKWI_CLI_TOKEN", "fake-wokwi");
+            }
         }
         cmd
     }
@@ -2128,8 +2133,8 @@ async fn no_wokwi_token_stops_before_the_build() {
         "heartbeat.vcd",
         42,
     );
-    // Keep the circuit, lose the fake (and with it the token).
-    m.fake_wokwi = None;
+    // Keep the circuit and wokwi-cli, lose the token.
+    m.no_wokwi_token = true;
 
     let (ok, v) = m.json(&server.uri(), &["run"]);
 
