@@ -678,6 +678,81 @@ fn a_fast_line_is_sent_as_summaries_and_its_edges_again_once_slow() {
     assert_eq!(page, state);
 }
 
+/// A fast line's every change is kept on disk as the shown clock passes
+/// it, none past it, while the ops carry only its summaries; a reset
+/// starts a new record and the old one goes.
+#[test]
+fn a_fast_lines_changes_are_kept_on_disk_up_to_the_shown_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut model = led_model();
+    model.keep_edges(tmp.path().to_path_buf());
+    let mut rx = model.subscribe();
+    // 1 kHz, 25% high, for 2 s of board time, all heard at once.
+    for i in 0..2000 {
+        let t = f64::from(i);
+        model.heard_edge(0.0, "mcu.D13", t, 1, None);
+        model.heard_edge(0.0, "mcu.D13", t + 0.25, 0, None);
+    }
+    model.heard_time(0.0, 2000.0);
+    let mut wall = 0.0;
+    while model.clock.shown < 600.0 {
+        wall += 0.033;
+        model.heard_time(wall, 2000.0);
+        model.tick(wall);
+    }
+    let (kept, shown) = model.record_of("user_led").unwrap();
+    assert!((600.0..700.0).contains(&shown), "{shown}");
+    // Every change up to the shown time, none after it.
+    let edges::Window::Edges { level, edges } = kept.window(0.0, 2000.0, 100_000).unwrap() else {
+        panic!()
+    };
+    // The change at 0 is the level the window starts at.
+    assert_eq!(level, Some(1));
+    assert!(edges.iter().all(|(t, _)| *t <= shown));
+    let whole_ms = shown.floor();
+    assert!(
+        edges.len() as f64 >= 2.0 * whole_ms - 1.0,
+        "{} for {shown}",
+        edges.len()
+    );
+    assert_eq!(edges[..2], [(0.25, 0), (1.0, 1)]);
+    assert_eq!(kept.n as usize, edges.len() + 1);
+    // A 5 ms window of it: the level at its start, then the PWM as it was.
+    let edges::Window::Edges { level, edges } = kept.window(100.5, 105.5, 100_000).unwrap() else {
+        panic!()
+    };
+    assert_eq!(level, Some(0));
+    assert_eq!(
+        edges[..4],
+        [(101.0, 1), (101.25, 0), (102.0, 1), (102.25, 0)]
+    );
+    assert_eq!(edges.len(), 10);
+    // The ops sent none of them.
+    let mut edge_ops = 0;
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        edge_ops += diff["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o[0] == "edge")
+            .count();
+    }
+    assert!(edge_ops <= 21, "{edge_ops} edge ops");
+    // A line not shown has no record.
+    assert!(model.record_of("nope").is_none());
+
+    let first = kept.path.parent().unwrap().to_path_buf();
+    assert!(first.ends_with("epoch-1"), "{first:?}");
+    model.reset(0);
+    assert!(!first.exists(), "the old epoch's record is gone");
+    let (kept, _) = model.record_of("user_led").unwrap();
+    assert_eq!(kept.n, 0);
+    assert!(kept.path.parent().unwrap().ends_with("epoch-2"));
+    drop(model);
+    assert!(!tmp.path().join("epoch-2").exists());
+}
+
 /// A Nucleo with a MAX7219 matrix, an LED behind a resistor and a button,
 /// its wires in the object forms sim86 also reads.
 const OBJECT_WIRES: &str = r#"{

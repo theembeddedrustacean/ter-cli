@@ -5592,6 +5592,143 @@ async fn a_live_runs_busy_pin_is_summed_up_for_the_whole_run() {
     }
 }
 
+impl Served {
+    /// What `/live/<id>/edges` answers the lesson page with for `query`.
+    async fn live_edges(&self, id: &str, query: &str) -> (u16, Value) {
+        let r = reqwest::Client::new()
+            .get(format!("{}/live/{id}/edges?{query}", self.url))
+            .header("origin", &self.page)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap())
+    }
+}
+
+/// A busy pin the model sends only as summaries is kept whole: the page
+/// reads any window of it edge by edge, up to the time the model shows
+/// and no further, while the run goes on and after it ended.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_runs_busy_pin_is_read_edge_by_edge_in_a_window() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    // A change every 500 us from 1 s to 4 s.
+    std::fs::write(
+        m.sim86_bin().join("flood"),
+        "[1000000000, 4000000000, 500000]",
+    )
+    .unwrap();
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    let served = m.serve(&server.uri());
+    assert_eq!(health_of(&served).await["live_edges"], 1);
+
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut model = LiveStream::open_model(&served, &id).await;
+    let mut summed = 0.0;
+    while summed < 1500.0 {
+        let (name, data) = tokio::time::timeout(Duration::from_secs(30), model.next())
+            .await
+            .expect("a summary within 30 s")
+            .unwrap();
+        if name != "diff" {
+            continue;
+        }
+        for op in data["ops"].as_array().unwrap() {
+            if op[0] == "summary" && op[1] == "user_led" {
+                summed = op[3].as_f64().unwrap();
+            }
+        }
+    }
+
+    // 5 ms of it: the level at its start and its 10 changes.
+    let (status, w) = served
+        .live_edges(&id, "line=user_led&from_ms=1200.25&to_ms=1205.25&epoch=1")
+        .await;
+    assert_eq!(status, 200, "{w}");
+    assert_eq!(w["status"], "ok", "{w}");
+    assert_eq!(
+        (w["from_ms"].as_f64(), w["to_ms"].as_f64()),
+        (Some(1200.25), Some(1205.25))
+    );
+    let edges = w["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 10, "{w}");
+    assert_eq!(edges[0][0], 1200.5);
+    assert_eq!(edges[9][0], 1205.0);
+    let level = w["level"].as_u64().unwrap();
+    assert_ne!(edges[0][1].as_u64().unwrap(), level, "{w}");
+    for pair in edges.windows(2) {
+        assert_ne!(pair[0][1], pair[1][1], "{w}");
+    }
+
+    // Nothing past the time the model shows.
+    let (_, w) = served
+        .live_edges(&id, "line=user_led&from_ms=1500&to_ms=1000000")
+        .await;
+    let shown = w["shown_ms"].as_f64().unwrap();
+    assert_eq!(w["to_ms"].as_f64(), Some(shown), "{w}");
+    assert!(shown < 1_000_000.0);
+    if w["status"] == "ok" {
+        let last = w["edges"].as_array().unwrap().last().cloned();
+        assert!(last.is_none_or(|e| e[0].as_f64().unwrap() <= shown), "{w}");
+    }
+
+    // A window of another epoch is stale; a line or a run not shown, or
+    // a query without its times, is refused.
+    let (status, w) = served
+        .live_edges(&id, "line=user_led&from_ms=0&to_ms=5&epoch=2")
+        .await;
+    assert_eq!((status, &w["status"]), (200, &json!("stale")), "{w}");
+    let (status, w) = served.live_edges(&id, "line=nope&from_ms=0&to_ms=5").await;
+    assert_eq!(
+        (status, &w["error"]["code"]),
+        (404, &json!("not_found")),
+        "{w}"
+    );
+    let (status, _) = served
+        .live_edges("0123", "line=user_led&from_ms=0&to_ms=5")
+        .await;
+    assert_eq!(status, 404);
+    let (status, w) = served.live_edges(&id, "line=user_led&from_ms=0").await;
+    assert_eq!(
+        (status, &w["error"]["code"]),
+        (400, &json!("bad_request")),
+        "{w}"
+    );
+    let other = reqwest::Client::new()
+        .get(format!(
+            "{}/live/{id}/edges?line=user_led&from_ms=0&to_ms=5",
+            served.url
+        ))
+        .header("origin", "https://elsewhere.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 403);
+
+    // Over: still read, whole.
+    served.live_post(&id, "stop", json!({})).await;
+    loop {
+        let (name, data) = model.next().await.expect("the run's end");
+        if name == "diff"
+            && data["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o[0] == "run" && o[1]["status"] == "ended")
+        {
+            break;
+        }
+    }
+    let (status, w) = served
+        .live_edges(&id, "line=user_led&from_ms=1000&to_ms=1100")
+        .await;
+    assert_eq!((status, &w["status"]), (200, &json!("ok")), "{w}");
+    assert_eq!(w["edges"].as_array().unwrap().len(), 200, "{w}");
+}
+
 /// A live run's analog net (a potentiometer's wiper on A0) carries its
 /// volts on each pin event: said when they change, at most once per 50 ms
 /// of board time, with the level they read as. A digital net has none.

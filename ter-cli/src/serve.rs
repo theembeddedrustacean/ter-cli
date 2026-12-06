@@ -59,8 +59,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use ter_check::CheckFile;
 use ter_remote::serve::{
-    LiveCommand, LiveControl, LiveEvents, ModelEvents, RunAction, RunFuture, RunRequest,
-    ServeError, Service, editable, no_live, origin_of,
+    EdgesQuery, LiveCommand, LiveControl, LiveEvents, ModelEvents, RunAction, RunFuture,
+    RunRequest, ServeError, Service, editable, no_live, origin_of,
 };
 use ter_sdk::project::TerToml;
 use ter_telemetry::sim86::Sim86;
@@ -169,7 +169,7 @@ impl Service for Serve {
             }
         };
         json!({"version": env!("CARGO_PKG_VERSION"), "posts_to_site": posts,
-               "venues": VENUES, "simulators": simulators, "live": true, "live_model": 1,
+               "venues": VENUES, "simulators": simulators, "live": true, "live_model": 1, "live_edges": 1,
                "run_actions": RunAction::ALL})
     }
 
@@ -182,6 +182,12 @@ impl Service for Serve {
     fn live_command(&self, id: &str, command: LiveCommand) -> Result<Value, ServeError> {
         let live = self.0.live(id).ok_or_else(|| no_live(id))?;
         live.command(command)
+            .map_err(|e| ServeError::new(&e.code, e.message))
+    }
+
+    fn live_edges(&self, id: &str, query: EdgesQuery) -> Result<Value, ServeError> {
+        let live = self.0.live(id).ok_or_else(|| no_live(id))?;
+        live.edges(&query)
             .map_err(|e| ServeError::new(&e.code, e.message))
     }
 

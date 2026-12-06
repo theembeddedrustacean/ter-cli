@@ -23,11 +23,18 @@
 //! the clock slows when it rises and runs 5% fast when it falls, and never
 //! jumps or goes back within an epoch.
 //!
+//! A fast line's edges are not lost: every change of every line is also
+//! written to the run's record on disk (see `edges.rs`) as the shown clock
+//! passes it, for the whole epoch, and the page reads a window of it
+//! (`/live/<id>/edges`) when it is zoomed in far enough to draw them. The
+//! ops and the snapshot do not carry them.
+//!
 //! The producer is the live run's helper today (see `live.rs`); a
 //! hardware run would be another, calling the same `heard_*` methods with
 //! device times. Lines a venue cannot see are `observed: false`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -64,6 +71,8 @@ const BUCKET_MS: f64 = 100.0;
 const MARKS_KEPT: usize = 200;
 const FAST_EDGES: usize = 20;
 const SLOW_EDGES: usize = 10;
+
+pub mod edges;
 
 /// What a live run's page may press or set, and how ter does it.
 #[derive(Debug, Clone, PartialEq)]
@@ -813,6 +822,10 @@ pub struct Model {
     ring: VecDeque<ModelEvent>,
     sent_clock: (f64, f64),
     tx: broadcast::Sender<ModelEvent>,
+    /// Where each epoch's record of its lines is kept, and how many
+    /// changes a line keeps; `None` keeps none.
+    keep: Option<(PathBuf, u64)>,
+    record: Option<edges::Record>,
 }
 
 impl Model {
@@ -844,6 +857,8 @@ impl Model {
             ring: VecDeque::new(),
             sent_clock: (-1.0, -1.0),
             tx,
+            keep: None,
+            record: None,
         };
         model.clear();
         model
@@ -862,6 +877,38 @@ impl Model {
     /// in the manifest.
     pub fn set_action(&mut self, action: Option<&str>) {
         self.manifest.json["action"] = json!(action);
+    }
+
+    /// Keep each epoch's record of its lines in a folder of `dir`, from
+    /// this epoch on.
+    pub fn keep_edges(&mut self, dir: PathBuf) {
+        self.keep_edges_upto(dir, edges::KEPT_PER_LINE);
+    }
+
+    /// The same, keeping at most `cap` changes a line.
+    pub fn keep_edges_upto(&mut self, dir: PathBuf, cap: u64) {
+        self.keep = Some((dir, cap));
+        self.new_record();
+    }
+
+    /// A new record for the epoch; the one before goes, folder and all.
+    fn new_record(&mut self) {
+        self.record = None;
+        if let Some((dir, cap)) = &self.keep {
+            let names = self.lines.keys().cloned();
+            self.record = Some(edges::Record::new(
+                dir.join(format!("epoch-{}", self.epoch)),
+                names,
+                *cap,
+            ));
+        }
+    }
+
+    /// Line `line`'s record in this epoch, as far as it is shown, with the
+    /// shown time; `None` for a line not shown or a model keeping none.
+    pub fn record_of(&mut self, line: &str) -> Option<(edges::LineRecord, f64)> {
+        let kept = self.record.as_mut()?.line(line)?;
+        Some((kept, self.clock.shown))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ModelEvent> {
@@ -900,6 +947,7 @@ impl Model {
                 )
             })
             .collect();
+        self.new_record();
     }
 
     fn hear(&mut self, t: f64, what: Heard) {
@@ -1193,6 +1241,9 @@ impl Model {
         }
         line.since = t;
         line.level = Some(level);
+        if let Some(record) = self.record.as_mut() {
+            record.edge(name, t, level);
+        }
         line.count += 1;
         if level == 1 {
             line.rises += 1;
@@ -1365,7 +1416,7 @@ impl Model {
     }
 }
 
-fn round3(v: f64) -> f64 {
+pub fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 

@@ -26,7 +26,14 @@
 //! `Last-Event-ID` (or `?last_event_id=`); `/live/<id>/command`, what the
 //! page asks of the board in one shape (press, release, set, pause,
 //! resume, reset, stop, extend), answered 202 at once; and
-//! `/live/current`, the run whose model can be read.
+//! `/live/current`, the run whose model can be read. With `"live_edges":
+//! 1` in `/health` it also answers `/live/<id>/edges?line=<name>&from_ms=
+//! &to_ms=` (and `epoch=`, to be told `stale` once the board started
+//! again): a window of the line's full record, the level at `from_ms` and
+//! each change after it, never past the time the model shows, or
+//! `too_many` with their count when one answer would not hold them, so
+//! the page can draw a line the model sends only as summaries edge by
+//! edge once it is zoomed in.
 //!
 //! `GET /code?exercise_id=<id>&user=<email>` answers the code in the
 //! folder the exercise was fetched to, and whether it was edited there
@@ -386,6 +393,12 @@ pub trait Service: Send + Sync + 'static {
     fn live_command(&self, id: &str, _command: LiveCommand) -> Result<Value, ServeError> {
         Err(no_live(id))
     }
+    /// A window of live run `id`'s record of one line: `{"status": "ok",
+    /// "level", "edges": [[ms, level], ...]}`, or `too_many`, `not_kept`
+    /// or `stale`. May read a file (it is called off the async threads).
+    fn live_edges(&self, id: &str, _query: EdgesQuery) -> Result<Value, ServeError> {
+        Err(no_live(id))
+    }
     /// `/live/current`: `{"live": id or null, "status", "epoch",
     /// "ends_at", "exercise"}`.
     fn live_current(&self) -> Value {
@@ -412,6 +425,56 @@ pub fn code_query(query: Option<&str>) -> Result<(String, Option<String>), Serve
     let exercise_id =
         field("exercise_id").ok_or_else(|| ServeError::bad_request("exercise_id is required."))?;
     Ok((exercise_id, field("user")))
+}
+
+/// `/live/<id>/edges`'s query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgesQuery {
+    pub line: String,
+    pub from_ms: f64,
+    pub to_ms: f64,
+    /// The epoch the page draws, when it says.
+    pub epoch: Option<u64>,
+}
+
+impl EdgesQuery {
+    /// The query, or why it is not one.
+    pub fn parse(query: Option<&str>) -> Result<Self, ServeError> {
+        let url = reqwest::Url::parse(&format!("http://ter/?{}", query.unwrap_or("")))
+            .map_err(|e| ServeError::bad_request(format!("The query does not read: {e}")))?;
+        let field = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let ms = |name: &str| {
+            field(name)
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    ServeError::bad_request(format!("{name} is required: a board time in ms."))
+                })
+        };
+        let line = field("line").ok_or_else(|| ServeError::bad_request("line is required."))?;
+        let (from_ms, to_ms) = (ms("from_ms")?, ms("to_ms")?);
+        if to_ms < from_ms {
+            return Err(ServeError::bad_request("to_ms comes before from_ms."));
+        }
+        let epoch = match field("epoch") {
+            Some(e) => Some(
+                e.parse()
+                    .map_err(|_| ServeError::bad_request("epoch is a whole number."))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            line,
+            from_ms,
+            to_ms,
+            epoch,
+        })
+    }
 }
 
 /// The answer for a live run this service does not have.
@@ -647,6 +710,7 @@ pub fn router(service: Arc<dyn Service>, port: u16, site_origin: &str, dev: bool
         .route("/live/current", get(live_current))
         .route("/live/{id}/model", get(live_model))
         .route("/live/{id}/command", post(live_command))
+        .route("/live/{id}/edges", get(live_edges))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(ctx.clone(), guard))
         .with_state(ctx)
@@ -812,6 +876,21 @@ async fn live_command(State(ctx): State<Ctx>, Path(id): Path<String>, body: Byte
     }
 }
 
+async fn live_edges(State(ctx): State<Ctx>, Path(id): Path<String>, uri: Uri) -> Response {
+    let query = match EdgesQuery::parse(uri.query()) {
+        Ok(query) => query,
+        Err(e) => return e.into_response(),
+    };
+    let service = ctx.service.clone();
+    let answer = tokio::task::spawn_blocking(move || service.live_edges(&id, query))
+        .await
+        .unwrap_or_else(|_| Err(ServeError::new("internal", "The record could not be read.")));
+    match answer {
+        Ok(answer) => axum::Json(answer).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn live_current(State(ctx): State<Ctx>) -> Response {
     axum::Json(ctx.service.live_current()).into_response()
 }
@@ -971,7 +1050,7 @@ fn is_view(method: &Method, path: &str) -> bool {
 async fn not_found() -> Response {
     ServeError::new(
         "not_found",
-        "ter serve answers /health, /run, /code, /live/current and /live/<id>/model, /command, /events, /extend, /pause, /resume, /reset, /input, /action, /stop and /view.",
+        "ter serve answers /health, /run, /code, /live/current and /live/<id>/model, /command, /edges, /events, /extend, /pause, /resume, /reset, /input, /action, /stop and /view.",
     )
     .into_response()
 }

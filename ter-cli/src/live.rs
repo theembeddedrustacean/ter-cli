@@ -69,6 +69,13 @@
 //! ter's helper does the talking to sim86 (`live` mode): it prints a line
 //! per pin change and serial line, and stops the run when ter says so or
 //! goes away.
+//!
+//! Every change of every line shown is also kept on disk, in the run
+//! folder's `live-edges`, one record per sim86 attempt (a reset starts a
+//! new one): the model sends a busy line as summaries only, and
+//! `/live/<id>/edges` answers the page with any window of it up to the
+//! time the model shows, the level at its start and each change in it,
+//! while the board runs, while it is paused and after the run ended.
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
@@ -80,7 +87,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use ter_remote::serve::{
-    LIVE_CAP_S, LiveCommand, LiveControl, LiveEvent, LiveEvents, ModelEvents, RunAction,
+    EdgesQuery, LIVE_CAP_S, LiveCommand, LiveControl, LiveEvent, LiveEvents, ModelEvents, RunAction,
 };
 use ter_telemetry::event::Stimulus;
 use ter_telemetry::sim86::{
@@ -616,6 +623,66 @@ impl Live {
         Some(rx)
     }
 
+    /// A window of a line's record, on `/live/<id>/edges`: the level at
+    /// `from_ms` and each change after it up to `to_ms`, never past the
+    /// time the model shows. More than [`model::edges::WINDOW_MAX`]
+    /// changes are `too_many`, with their count; a window reaching past
+    /// what the record kept is `not_kept`; one of another epoch, `stale`.
+    pub fn edges(&self, ask: &EdgesQuery) -> Result<Value, CliError> {
+        if !self.readable() {
+            return Err(CliError::new(
+                "not_found",
+                format!("Live run {} is over and its record is gone.", self.id),
+            ));
+        }
+        let (epoch, found) = {
+            let mut model = self.model();
+            (model.epoch, model.record_of(&ask.line))
+        };
+        let Some((kept, shown)) = found else {
+            return Err(CliError::new(
+                "not_found",
+                format!("Live run {} shows no line {:?}.", self.id, ask.line),
+            ));
+        };
+        let to = ask.to_ms.min(shown).max(0.0);
+        let from = ask.from_ms.max(0.0).min(to);
+        let mut answer = json!({"line": ask.line, "epoch": epoch, "shown_ms": model::round3(shown),
+                                "from_ms": model::round3(from), "to_ms": model::round3(to)});
+        if ask.epoch.is_some_and(|e| e != epoch) {
+            answer["status"] = json!("stale");
+            return Ok(answer);
+        }
+        if let Some(at) = kept.stopped_at
+            && to > at
+        {
+            answer["status"] = json!("not_kept");
+            answer["kept_to_ms"] = json!(model::round3(at));
+            return Ok(answer);
+        }
+        let window = kept
+            .window(from, to, model::edges::WINDOW_MAX)
+            .map_err(|e| {
+                CliError::new("internal", format!("The run's record does not read: {e}"))
+            })?;
+        match window {
+            model::edges::Window::TooMany { count } => {
+                answer["status"] = json!("too_many");
+                answer["count"] = json!(count);
+            }
+            model::edges::Window::Edges { level, edges } => {
+                answer["status"] = json!("ok");
+                answer["level"] = json!(level);
+                answer["count"] = json!(edges.len());
+                answer["edges"] = edges
+                    .iter()
+                    .map(|(t, l)| json!([(t * 1e6).round() / 1e6, l]))
+                    .collect();
+            }
+        }
+        Ok(answer)
+    }
+
     /// Do what the page commands, on `/live/<id>/command`: answered at
     /// once, the model then saying what came of it.
     pub fn command(self: &Arc<Self>, command: LiveCommand) -> Result<Value, CliError> {
@@ -990,6 +1057,7 @@ pub async fn start(
         wiring: (board_json.clone(), pins_json.clone()),
     });
     live.model().set_action(action.map(RunAction::as_str));
+    live.model().keep_edges(venue.run_dir.join("live-edges"));
     let first = live.listen().expect("a run that has just started");
     tick_model(Arc::downgrade(&live));
     tokio::spawn(
