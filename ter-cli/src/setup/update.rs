@@ -161,7 +161,8 @@ pub fn restart_if_updated(again: &str) {
     let now = version_now(exe);
     if updated(current, now.as_deref()) {
         eprintln!("ter is now {}: {again}.", now.unwrap_or_default());
-        run_again(exe, args, current);
+        // Only back here when the new ter could not start; this one carries on.
+        let _ = run_again(exe, args, current);
     }
 }
 
