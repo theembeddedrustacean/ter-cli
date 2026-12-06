@@ -116,6 +116,14 @@ fn apply(state: &mut Value, diff: &Value) {
                     serial.remove(0);
                 }
             }
+            "typed" => {
+                let typed = state["typed"].as_array_mut().unwrap();
+                typed.push(json!([op[1], op[2], op[3]]));
+                if typed.len() > SERIAL_KEPT {
+                    typed.remove(0);
+                }
+            }
+            "type_refused" => {}
             "input" => {
                 let s = &mut state["inputs"][op[1].as_str().unwrap()];
                 s["value"] = op[3].clone();
@@ -178,7 +186,7 @@ fn op_time(op: &[Value]) -> Option<f64> {
     match op[0].as_str().unwrap() {
         "edge" | "volts" | "input" | "part" => op[2].as_f64(),
         "summary" => op[3].as_f64(),
-        "serial" => op[1].as_f64(),
+        "serial" | "typed" => op[1].as_f64(),
         "display" | "mark" => op[1]["t"].as_f64(),
         _ => None,
     }
@@ -1120,4 +1128,53 @@ fn late_and_fast_changes_do_not_grow_the_playout() {
             "{s}"
         );
     }
+}
+
+/// A typed line is shown at the board time sim86 took it, in order with
+/// the serial line it brings about, kept by the snapshot and dropped by a
+/// restart; a refusal of one is sent at once.
+#[test]
+fn a_typed_line_is_shown_at_its_board_time_and_kept_by_the_snapshot() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    let mut ops = Vec::new();
+    let mut typed_at = None;
+    while wall < 4.0 {
+        wall += 0.033;
+        let t = wall * 1000.0;
+        model.heard_time(wall, t);
+        if typed_at.is_none() && t >= 1600.0 {
+            // The answer to /type comes once the board is past it.
+            model.heard_typed(1500.0, "a", 3);
+            model.heard_serial(wall, 1501.0, "Key A 00");
+            typed_at = Some(model.clock.shown());
+        }
+        model.tick(wall);
+        for op in ops_of(&mut rx) {
+            if op[0] == "typed" || op[0] == "serial" {
+                // Never ahead of the shown time.
+                assert!(op[1].as_f64().unwrap() <= model.clock.shown() + 1e-6);
+            }
+            ops.push(op);
+        }
+    }
+    assert!(typed_at.unwrap() < 1500.0, "heard before shown");
+    let typed: Vec<&Value> = ops.iter().filter(|o| o[0] == "typed").collect();
+    assert_eq!(typed, [&json!(["typed", 1500.0, "a", 3])]);
+    let at = |kind: &str| ops.iter().position(|o| o[0] == kind).unwrap();
+    assert!(at("typed") < at("serial"));
+    let state = model.state();
+    assert_eq!(state["typed"], json!([[1500.0, "a", 3]]));
+    let snapshot = model.since(None);
+    let snapshot: Value = serde_json::from_str(&snapshot[0].data).unwrap();
+    assert_eq!(snapshot["state"]["typed"], json!([[1500.0, "a", 3]]));
+    model.type_refused(4, "sim_error", "no console");
+    model.flush();
+    assert_eq!(
+        ops_of(&mut rx),
+        [json!(["type_refused", 4, "sim_error", "no console"])]
+    );
+    model.reset(0);
+    assert_eq!(model.state()["typed"], json!([]));
 }

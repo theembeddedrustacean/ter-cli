@@ -16,6 +16,13 @@
 //! is an op; ops are sent as diffs, numbered by `seq`, and the last 2000
 //! diffs are kept so a page that reconnects gets what it missed.
 //!
+//! What the learner types to the board (`/live/<id>/type`) is an op too,
+//! at the board time sim86 took it: `["typed", t_ms, text, id]`, `text`
+//! as it was sent (Enter and all) and `id` the one `/type` answered as
+//! `accepted`. The snapshot keeps them in `typed`, `[t_ms, text, id]`
+//! each. A line accepted and then not typed is `["type_refused", id,
+//! code, message]`, sent at once.
+//!
 //! The shown clock runs at the board's measured speed, `playout_ms` behind
 //! the latest board time heard, and never past the time everything is
 //! known to have been heard up to. `playout_ms` follows how late what is
@@ -769,6 +776,11 @@ enum Heard {
         volts: f64,
     },
     Serial(String),
+    /// What the learner typed, under the id it was accepted as.
+    Typed {
+        text: String,
+        id: u64,
+    },
     Part {
         part: String,
         data: Value,
@@ -870,6 +882,7 @@ pub struct Model {
     /// The check's own inputs, as they happened.
     marks: Vec<Value>,
     serial: VecDeque<(f64, String)>,
+    typed: VecDeque<(f64, String, u64)>,
     scored: Value,
     ops: Vec<Value>,
     ring: VecDeque<ModelEvent>,
@@ -907,6 +920,7 @@ impl Model {
             displays: BTreeMap::new(),
             marks: Vec::new(),
             serial: VecDeque::new(),
+            typed: VecDeque::new(),
             scored: Value::Null,
             ops: Vec::new(),
             ring: VecDeque::new(),
@@ -979,6 +993,7 @@ impl Model {
         self.ops.clear();
         self.ring.clear();
         self.serial.clear();
+        self.typed.clear();
         self.parts.clear();
         self.displays.clear();
         self.marks.clear();
@@ -1071,6 +1086,22 @@ impl Model {
     pub fn heard_serial(&mut self, now: f64, t: f64, text: &str) {
         self.clock.arrived(now, t);
         self.hear(t, Heard::Serial(text.to_string()));
+    }
+
+    /// The board took `text`, typed as `/type`'s `id`, at board time `t`.
+    pub fn heard_typed(&mut self, t: f64, text: &str, id: u64) {
+        self.hear(
+            t,
+            Heard::Typed {
+                text: text.to_string(),
+                id,
+            },
+        );
+    }
+
+    /// `/type`'s `id` was accepted and then not typed.
+    pub fn type_refused(&mut self, id: u64, code: &str, message: &str) {
+        self.ops.push(json!(["type_refused", id, code, message]));
     }
 
     pub fn heard_part(&mut self, now: f64, part: &str, t: f64, data: Value) {
@@ -1311,6 +1342,13 @@ impl Model {
                     }
                     self.ops.push(json!(["serial", round3(t), text]));
                 }
+                Heard::Typed { text, id } => {
+                    self.typed.push_back((t, text.clone(), id));
+                    while self.typed.len() > SERIAL_KEPT {
+                        self.typed.pop_front();
+                    }
+                    self.ops.push(json!(["typed", round3(t), text, id]));
+                }
                 Heard::Part { part, data } => {
                     if let Some(frame) = display_frame(&part, t, &data)
                         && self.displays.get(&part).map(|f| &f["rows"]) != Some(&frame["rows"])
@@ -1507,11 +1545,16 @@ impl Model {
             .iter()
             .map(|(t, text)| json!([round3(*t), text]))
             .collect();
+        let typed: Vec<Value> = self
+            .typed
+            .iter()
+            .map(|(t, text, id)| json!([round3(*t), text, id]))
+            .collect();
         json!({
             "seq": self.seq, "epoch": self.epoch,
             "run": self.run.json(),
             "clock": {"shown_ms": round3(self.clock.shown), "playout_ms": self.clock.playout.round()},
-            "lines": lines, "inputs": inputs, "parts": parts, "serial": serial,
+            "lines": lines, "inputs": inputs, "parts": parts, "serial": serial, "typed": typed,
             "scored": self.scored, "displays": self.displays, "marks": self.marks,
         })
     }

@@ -1648,6 +1648,7 @@ impl Drive {
         let Some((control, reply, cmd)) = self.asked.remove(&id) else {
             return false;
         };
+        let typed = matches!(control, LiveControl::Type { .. });
         if matches!(control, LiveControl::Reset) {
             let mut state = self.live.state();
             if let Some(since) = state.restarting.take() {
@@ -1667,8 +1668,11 @@ impl Drive {
             // done on the new one.
             let before: Vec<u64> = self.asked.range(..id).map(|(k, _)| *k).collect();
             for old in before {
-                if let Some((_, reply, old_cmd)) = self.asked.remove(&old) {
+                if let Some((old_control, reply, old_cmd)) = self.asked.remove(&old) {
                     let message = "the board restarted before it was done";
+                    if matches!(old_control, LiveControl::Type { .. }) {
+                        self.live.model().type_refused(old, "restarting", message);
+                    }
                     if let Some(old_cmd) = &old_cmd {
                         self.live
                             .model()
@@ -1769,6 +1773,7 @@ impl Drive {
                     }
                     LiveControl::Type { text, port, baud } => {
                         drop(state);
+                        self.live.model().heard_typed(t_ms, &text, id);
                         let port = port.unwrap_or_else(|| ter_check::spec::CONSOLE_RX.to_string());
                         let baud = baud.unwrap_or(uart::DEFAULT_BAUD);
                         let data = json!({"id": id, "text": text, "port": port, "baud": baud, "t_ms": t_ms});
@@ -1794,6 +1799,9 @@ impl Drive {
             }
             None => {
                 if let Err(e) = answer {
+                    if typed {
+                        self.live.model().type_refused(id, &e.code, &e.message);
+                    }
                     if let Some(cmd) = &cmd {
                         self.live
                             .model()
