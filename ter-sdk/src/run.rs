@@ -62,6 +62,21 @@ pub struct CheckResult {
     /// The author's hint for a failed check, if the check has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// On a run on several boards, the check as judged on each one; empty
+    /// (and not sent) for one board.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardResult>,
+}
+
+/// One check as judged on one board of a run on several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardResult {
+    /// The board's label, `A`.
+    pub board: String,
+    /// `pass`, `fail` or `not_observable`.
+    pub status: String,
+    #[serde(default)]
+    pub observed: String,
 }
 
 /// The site's answer to `run`.

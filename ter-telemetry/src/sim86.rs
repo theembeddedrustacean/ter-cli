@@ -231,6 +231,10 @@ pub struct Plan {
     /// program: each one's label and part id (`A`, `boardA`), from
     /// pins.json's `boards`. Empty for one programmed part, `mcu`.
     pub boards: Vec<(String, String)>,
+    /// On a board with several programmed parts, the port each one prints
+    /// its console on (`uart2`), from pins.json's `console`: the others
+    /// link the boards, and their bytes are not lines. None: every port.
+    pub console: Option<String>,
 }
 
 impl Plan {
@@ -246,9 +250,16 @@ impl Plan {
     /// Whether a serial `source` (`boardA:uart2`) is a programmed part's,
     /// and, on a board with several, which one's label.
     pub fn source_board(&self, source: &str) -> Option<Option<&str>> {
-        let part = source.split_once(':').map_or(source, |(p, _)| p);
+        let (part, port) = source.split_once(':').unwrap_or((source, ""));
         if self.boards.is_empty() {
             return (part == self.mcu).then_some(None);
+        }
+        if self
+            .console
+            .as_deref()
+            .is_some_and(|console| port != console)
+        {
+            return None;
         }
         self.boards
             .iter()
@@ -325,6 +336,7 @@ pub fn plan(
     // Two programmed parts or more are boards that run one program, when
     // pins.json names each of them in `boards`.
     let mut boards: Vec<(String, String)> = Vec::new();
+    let mut console = None;
     let mcu = match programmed[..] {
         [mcu] => mcu,
         [_, _, ..] => {
@@ -335,6 +347,10 @@ pub fn plan(
                     }
                 }
             }
+            console = pins
+                .get("console")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let mut have: Vec<&str> = boards.iter().map(|(_, p)| p.as_str()).collect();
             let mut want = programmed.clone();
             have.sort();
@@ -433,6 +449,7 @@ pub fn plan(
         ports: BTreeMap::new(),
         displays: Vec::new(),
         boards,
+        console,
     })
 }
 
@@ -513,7 +530,10 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
     let mut nets: Vec<String> = Vec::new();
     for [a, b] in &wires {
         for (end, other) in [(a, b), (b, a)] {
-            if !plan.programmed().contains(&end.0.as_str()) || other.0 == end.0 || !ids.contains(&other.0.as_str()) {
+            if !plan.programmed().contains(&end.0.as_str())
+                || other.0 == end.0
+                || !ids.contains(&other.0.as_str())
+            {
                 continue;
             }
             if is_power(&end.1) {
@@ -2304,6 +2324,19 @@ mod tests {
     /// What the helper printed for the pilot's Nucleo button toggle
     /// (sim86 0.1.4, 2026-11-23), the run id shortened.
     const NUCLEO_RUN: &str = r#"{"helper": 1, "ok": true, "python": "3.12.3", "sim86": "0.1.4", "run": "01a209b6", "started_ns": 0, "paused_at_start": true, "end_ns": 3000000000, "pins": {"mcu.D13": {"initial": 0, "edges": [[1000003063, 1]], "reads": 0}}, "serial": [], "applied": [{"atNs": 0, "event": "reached"}, {"atNs": 1000000000, "action": "input:button=1", "event": "acted"}, {"atNs": 1000000000, "event": "cleared"}, {"atNs": 1200000000, "action": "input:button=0", "event": "acted"}, {"atNs": 1200000000, "event": "cleared"}], "wall_s": 6.6}"#;
+
+    #[test]
+    fn two_boards_print_only_on_their_console_port() {
+        let mut p = nucleo_plan();
+        p.boards = vec![("A".into(), "boardA".into()), ("B".into(), "boardB".into())];
+        p.console = Some("uart2".into());
+        assert_eq!(p.source_board("boardA:uart2"), Some(Some("A")));
+        assert_eq!(p.source_board("boardB:uart2"), Some(Some("B")));
+        // the link between the boards is not a console
+        assert_eq!(p.source_board("boardA:uart1"), None);
+        p.console = None;
+        assert_eq!(p.source_board("boardA:uart1"), Some(Some("A")));
+    }
 
     fn nucleo_plan() -> Plan {
         plan(

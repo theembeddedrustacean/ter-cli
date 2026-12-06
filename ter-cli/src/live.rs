@@ -2353,6 +2353,7 @@ mod tests {
             ports: BTreeMap::new(),
             displays: Vec::new(),
             boards: Vec::new(),
+            console: None,
         }
     }
 

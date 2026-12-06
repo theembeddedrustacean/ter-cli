@@ -10,7 +10,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use ter_check::{CheckStatus, CheckVerdict};
 use ter_sdk::project::TerToml;
-use ter_sdk::run::{CheckResult, RunRecord, TAIL_LIMIT, tail, transcript_with_code};
+use ter_sdk::run::{BoardResult, CheckResult, RunRecord, TAIL_LIMIT, tail, transcript_with_code};
 use ter_telemetry::VenueFailure;
 
 use crate::output::CliError;
@@ -158,19 +158,32 @@ pub fn first_failure(v: &CheckVerdict) -> String {
     out.to_string()
 }
 
+fn status_word(status: &CheckStatus) -> String {
+    match status {
+        CheckStatus::Pass => "pass",
+        CheckStatus::Fail => "fail",
+        CheckStatus::NotObservable => "not_observable",
+    }
+    .into()
+}
+
 fn check_result(v: &CheckVerdict) -> CheckResult {
     CheckResult {
         id: v.id.clone(),
         req: v.req.clone(),
-        status: match v.status {
-            CheckStatus::Pass => "pass",
-            CheckStatus::Fail => "fail",
-            CheckStatus::NotObservable => "not_observable",
-        }
-        .into(),
+        status: status_word(&v.status),
         expected: v.expected.clone(),
         observed: v.observed.clone(),
         hint: v.hint.clone(),
+        boards: v
+            .boards
+            .iter()
+            .map(|b| BoardResult {
+                board: b.board.clone(),
+                status: status_word(&b.status),
+                observed: b.observed.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -356,6 +369,7 @@ mod tests {
             expected: format!("{id} expected"),
             observed: format!("{id} observed"),
             hint: None,
+            boards: Vec::new(),
         };
         assert_eq!(
             r.checks,
@@ -373,6 +387,38 @@ mod tests {
         );
         // A file without requirements sends its results with no req.
         assert_eq!(checked(vec![v("a", Pass)]).checks[0].req, None);
+    }
+
+    #[test]
+    fn a_check_on_two_boards_sends_each_boards_result() {
+        let board = |board: &str, status| ter_check::BoardVerdict {
+            board: board.into(),
+            status,
+            observed: format!("{board} saw"),
+        };
+        let two = CheckVerdict {
+            boards: vec![board("A", Pass), board("B", Fail)],
+            ..v("same", Fail)
+        };
+        let r = checked(vec![two]);
+        assert_eq!(
+            r.checks[0].boards,
+            vec![
+                BoardResult {
+                    board: "A".into(),
+                    status: "pass".into(),
+                    observed: "A saw".into()
+                },
+                BoardResult {
+                    board: "B".into(),
+                    status: "fail".into(),
+                    observed: "B saw".into()
+                },
+            ]
+        );
+        // One board sends no boards key at all.
+        let one = serde_json::to_value(&checked(vec![v("a", Pass)]).checks[0]).unwrap();
+        assert!(one.get("boards").is_none(), "{one}");
     }
 
     #[test]
