@@ -13,6 +13,13 @@
 //! bound. Times in check.yaml are said as they are written, from reset or
 //! from the setup step they follow: "in the first 0.69 s", "while B1 is
 //! held down", "in the 0.29 s after B1 is pressed at 0.7 s".
+//!
+//! A pin the check file asks to change faster than [`SIGNAL_HZ`] cycles a
+//! second, in a `toggles_per_s` or one-flash `period_ms` check on it, is a
+//! signal (PWM, a tone, a servo line), too fast to see as a blink. Its
+//! checks are said as a signal: a frequency, the time high in each period
+//! in ms, a duty cycle. A slow line keeps blinks and flashes, whatever a
+//! wrong program makes of it.
 
 use ter_telemetry::{Level, Recording};
 
@@ -72,6 +79,11 @@ pub fn said(file: &CheckFile, check: &Check, rec: &Recording) -> (String, String
 }
 
 fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Option<String>) {
+    if check.pin().is_some_and(|p| signal(file, p))
+        && let Some(said) = say_signal(file, check, rec)
+    {
+        return said;
+    }
     let label = check.pin().map(|p| file.label(p)).unwrap_or_default();
     let pin = |rec: &Recording| Pin::of(rec, check.pin().expect("a pin check"));
     match &check.what {
@@ -470,6 +482,355 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
+    }
+}
+
+/// Cycles a second above which a line is too fast to see as a blink.
+pub const SIGNAL_HZ: f64 = 20.0;
+
+/// Whether the check file asks `pin` to run faster than [`SIGNAL_HZ`]: a
+/// `toggles_per_s` whose min is more than two changes a cycle at that
+/// rate, or a one-flash `period_ms` whose max is shorter than its period.
+fn signal(file: &CheckFile, pin: &str) -> bool {
+    file.checks.iter().any(|c| match &c.what {
+        What::TogglesPerS { pin: p, bounds, .. } => {
+            p == pin && bounds.min.is_some_and(|m| m / 2.0 > SIGNAL_HZ)
+        }
+        What::PeriodMs {
+            pin: p,
+            bounds,
+            rises: 1,
+            ..
+        } => p == pin && bounds.max.is_some_and(|m| m < 1000.0 / SIGNAL_HZ),
+        _ => false,
+    })
+}
+
+/// A check on a signal pin in signal words, or `None` for a kind that
+/// reads the same either way.
+fn say_signal(
+    file: &CheckFile,
+    check: &Check,
+    rec: Option<&Recording>,
+) -> Option<(String, Option<String>)> {
+    let label = file.label(check.pin()?);
+    let pin = |rec: &Recording| Pin::of(rec, check.pin().expect("a pin check"));
+    // Cycles a second from the changes in a window.
+    let rate = |edges: usize, window: Window| edges as f64 / 2.0 / seconds(window);
+    // Cycles a second from the first turn-on to the last, the changes
+    // when it turned on fewer than twice.
+    let freq = |pin: &Pin, window: Window| {
+        let edges = pin.edges_in(window);
+        let rises: Vec<u64> = edges
+            .iter()
+            .filter(|(_, l)| *l == Level::High)
+            .map(|(t, _)| *t)
+            .collect();
+        match rises[..] {
+            [first, .., last] if last > first => {
+                (rises.len() - 1) as f64 * 1e6 / (last - first) as f64
+            }
+            _ => rate(edges.len(), window),
+        }
+    };
+    Some(match &check.what {
+        What::TogglesPerS { bounds, window, .. } => {
+            let hz = halved(bounds);
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let edges = pin.edges_in(*window);
+                let f = rate(edges.len(), *window);
+                (pin, edges, f)
+            });
+            let values: Vec<f64> = seen.iter().map(|s| s.2).collect();
+            let shown = Hz::pick(Some(&hz), &values);
+            let expected = if hz.max == Some(0.0) {
+                "carries no signal".to_string()
+            } else {
+                format!("a PWM signal at {}", shown.range(&hz))
+            };
+            let expected = format!("{expected}, {}", span(file, *window, true));
+            let observed = seen.map(|(pin, edges, f)| match edges.len() {
+                0 => never(label, pin.level_from(window.0 * MS, window.1 * MS)),
+                1 => format!(
+                    "{label} changed only once: it turned {} at {} s",
+                    on(edges[0].1),
+                    moment(edges[0].0, *window)
+                ),
+                _ => {
+                    let mut out = format!("a PWM signal at {} on {label}", shown.s(f));
+                    let widths = widths(&pin.high_pulses_in(*window));
+                    if !widths.is_empty() {
+                        out.push_str(&format!(", {}", duty(&widths, f)));
+                    }
+                    out
+                }
+            });
+            (expected, observed)
+        }
+        What::PulseWidthMs { bounds, window, .. } | What::OffTimeMs { bounds, window, .. } => {
+            let high = matches!(check.what, What::PulseWidthMs { .. });
+            let (state, level) = if high { ("high", "on") } else { ("low", "off") };
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let pulses = if high {
+                    pin.high_pulses_in(*window)
+                } else {
+                    pin.low_pulses_in(*window)
+                };
+                (pin, pulses)
+            });
+            let values: Vec<f64> = seen
+                .as_ref()
+                .map(|s| s.1.iter().map(|(_, w)| *w as f64 / 1000.0).collect())
+                .unwrap_or_default();
+            // Milliseconds, rounded as a period in seconds is.
+            let shown = Shown::pick(Scale::Period, Some(bounds), &values);
+            let expected = format!(
+                "{state} for {} each period, {}",
+                range(bounds, &shown, " ms"),
+                span(file, *window, true)
+            );
+            let observed = seen.map(|(pin, pulses)| {
+                let edges = pin.edges_in(*window);
+                if edges.is_empty() {
+                    return never(label, pin.level_from(window.0 * MS, window.1 * MS));
+                }
+                if pulses.is_empty() {
+                    return format!(
+                        "{label} was never {level} and then {} again in that time: it {}",
+                        if high { "off" } else { "on" },
+                        changes(&edges, *window)
+                    );
+                }
+                if let [(at, w)] = pulses[..] {
+                    return format!(
+                        "{label} was {state} once, for {} ms from {} s",
+                        shown.s(w as f64 / 1000.0),
+                        moment(at, *window)
+                    );
+                }
+                let f = freq(&pin, *window);
+                let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let uniform = shown.s(lo) == shown.s(hi);
+                let mut out = format!(
+                    "a PWM signal at {} on {label}, {state} for {} ms",
+                    Hz::pick(None, &[f]).s(f),
+                    if uniform {
+                        shown.s(lo)
+                    } else {
+                        format!("{} to {}", shown.s(lo), shown.s(hi))
+                    }
+                );
+                if !uniform
+                    && let Some((at, w)) = pulses
+                        .iter()
+                        .find(|(_, w)| !bounds.contains(*w as f64 / 1000.0))
+                {
+                    out.push_str(&format!(
+                        "; the one at {} s was {state} for {} ms",
+                        moment(*at, *window),
+                        shown.s(*w as f64 / 1000.0)
+                    ));
+                }
+                out
+            });
+            (expected, observed)
+        }
+        What::PeriodMs {
+            bounds,
+            window,
+            rises: 1,
+            ..
+        } => {
+            let hz = Bounds {
+                min: bounds.max.map(|v| 1000.0 / v),
+                max: bounds.min.filter(|v| *v > 0.0).map(|v| 1000.0 / v),
+            };
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let seen = periods(&pin, bounds, *window, 1);
+                (pin, seen)
+            });
+            let values: Vec<f64> = seen
+                .as_ref()
+                .map(|(_, s)| s.periods.iter().map(|p| *p as f64 / 1000.0).collect())
+                .unwrap_or_default();
+            let shown = Shown::pick(Scale::Period, Some(bounds), &values);
+            let freq = Hz::pick(Some(&hz), &[]);
+            let expected = format!(
+                "a PWM signal with a period of {} ({}), {}",
+                range(bounds, &shown, " ms"),
+                freq.range(&hz),
+                span(file, *window, true)
+            );
+            let observed = seen.map(|(pin, seen)| {
+                let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let period = || {
+                    if shown.s(lo) == shown.s(hi) {
+                        format!("period {} ms", shown.s(lo))
+                    } else {
+                        format!("period {} to {} ms", shown.s(lo), shown.s(hi))
+                    }
+                };
+                let at = || {
+                    let mean = values.iter().sum::<f64>() / values.len() as f64;
+                    let f = 1000.0 / mean;
+                    format!(
+                        "a PWM signal at {} on {label}",
+                        Hz::pick(Some(&hz), &[f]).s(f)
+                    )
+                };
+                let gap = |us: u64| {
+                    let v = us as f64 / 1e6;
+                    Shown::pick(Scale::Period, None, &[v]).s(v)
+                };
+                match seen.found {
+                    Periods::NoChange => never(label, pin.level_from(window.0 * MS, window.1 * MS)),
+                    Periods::NoRise => format!(
+                        "{label} never turned on in that time: it {}",
+                        changes(&pin.edges_in(*window), *window)
+                    ),
+                    Periods::Few(t) if seen.rises.len() == 1 => format!(
+                        "only one pulse started in that time, at {} s",
+                        moment(t, *window)
+                    ),
+                    Periods::Few(t) => format!(
+                        "only {} pulses started in that time, the first at {} s",
+                        seen.rises.len(),
+                        moment(t, *window)
+                    ),
+                    Periods::Outside { rise, period: p } => {
+                        let mut out = format!("{}, {}", at(), period());
+                        if shown.s(lo) != shown.s(hi) {
+                            out.push_str(&format!(
+                                "; the pulse at {} s came {} ms after the one before",
+                                moment(rise + p, *window),
+                                shown.s(p as f64 / 1000.0)
+                            ));
+                        }
+                        out
+                    }
+                    Periods::LateStart(t) => format!(
+                        "{label} started no pulse until {} s, {} s into that time",
+                        moment(t, *window),
+                        gap(t - window.0 * MS)
+                    ),
+                    Periods::EarlyStop(t) => format!(
+                        "{}, {}, until {} s, then none for {} s",
+                        at(),
+                        period(),
+                        moment(t, *window),
+                        gap(window.1 * MS - t)
+                    ),
+                    Periods::TooFew => format!(
+                        "only {} pulses started in that time, {}",
+                        seen.rises.len(),
+                        period()
+                    ),
+                    Periods::Ok => format!("{}, {}", at(), period()),
+                }
+            });
+            (expected, observed)
+        }
+        What::DutyPct { bounds, window, .. } => {
+            let seen = rec.map(|r| {
+                let pin = pin(r);
+                let edges = pin.edges_in(*window).len();
+                (pin.duty_pct(*window), edges, freq(&pin, *window))
+            });
+            let values: Vec<f64> = seen.iter().filter_map(|s| s.0).collect();
+            let shown = Shown::pick(Scale::Percent, Some(bounds), &values);
+            let expected = format!(
+                "a duty cycle of {}, {}",
+                range(bounds, &shown, "%"),
+                span(file, *window, true)
+            );
+            let observed = seen.map(|(pct, edges, f)| match pct {
+                None => format!("nothing was recorded for {label}"),
+                Some(0.0) => format!("{label} stayed off the whole time"),
+                Some(100.0) => format!("{label} stayed on the whole time"),
+                Some(p) if edges < 2 => format!("{label} was on {}% of the time", shown.s(p)),
+                Some(p) => {
+                    format!(
+                        "a PWM signal at {} on {label}, duty {}%",
+                        Hz::pick(None, &[f]).s(f),
+                        shown.s(p)
+                    )
+                }
+            });
+            (expected, observed)
+        }
+        _ => return None,
+    })
+}
+
+/// A frequency in Hz as a signal's words: "495 Hz", "1.2 kHz" from
+/// 1000 Hz, one unit for every number of a check.
+struct Hz {
+    per: f64,
+    unit: &'static str,
+    shown: Shown,
+}
+
+impl Hz {
+    fn pick(bounds: Option<&Bounds>, values: &[f64]) -> Self {
+        let top = values
+            .iter()
+            .copied()
+            .chain(bounds.into_iter().flat_map(|b| [b.min, b.max]).flatten())
+            .fold(0.0, f64::max);
+        let (per, unit) = if top >= 1000.0 {
+            (1000.0, "kHz")
+        } else {
+            (1.0, "Hz")
+        };
+        let scaled = bounds.map(|b| Hz::scaled(b, per));
+        let values: Vec<f64> = values.iter().map(|v| v / per).collect();
+        Hz {
+            per,
+            unit,
+            shown: Shown::pick(Scale::Rate, scaled.as_ref(), &values),
+        }
+    }
+
+    fn scaled(b: &Bounds, per: f64) -> Bounds {
+        Bounds {
+            min: b.min.map(|v| v / per),
+            max: b.max.map(|v| v / per),
+        }
+    }
+
+    fn s(&self, hz: f64) -> String {
+        // A value below 1000 Hz among bounds in kHz is said in Hz.
+        if hz < 1000.0 && self.per > 1.0 {
+            return Hz::pick(None, &[hz]).s(hz);
+        }
+        format!("{} {}", self.shown.s(hz / self.per), self.unit)
+    }
+
+    fn range(&self, b: &Bounds) -> String {
+        range(
+            &Hz::scaled(b, self.per),
+            &self.shown,
+            &format!(" {}", self.unit),
+        )
+    }
+}
+
+/// The duty cycle of each pulse of `widths` (s) at `rate` cycles a
+/// second: "duty 50%", "duty 3 to 97%".
+fn duty(widths: &[f64], rate: f64) -> String {
+    let pct = |w: f64| (w * rate * 100.0).min(100.0);
+    let lo = pct(widths.iter().copied().fold(f64::INFINITY, f64::min));
+    let hi = pct(widths.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let shown = Shown::pick(Scale::Percent, None, &[lo, hi]);
+    if shown.s(lo) == shown.s(hi) {
+        format!("duty {}%", shown.s(lo))
+    } else {
+        format!("duty {} to {}%", shown.s(lo), shown.s(hi))
     }
 }
 
@@ -1618,6 +1979,164 @@ mod tests {
             expected(&still, &still.checks[0]),
             "does not blink, from 0.5 to 0.9 s after reset"
         );
+    }
+
+    /// A PWM line: `period_ms` periods, high for `high(i)` ms in period i,
+    /// from `from` to `to` ms.
+    fn pwm(from: f64, to: f64, period_ms: f64, high: impl Fn(usize) -> f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        let (mut t, mut i) = (from, 0);
+        while t + period_ms <= to {
+            let h = high(i);
+            if h > 0.0 {
+                out.extend([t, t + h]);
+            }
+            t += period_ms;
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn a_fast_line_is_said_as_a_signal_not_as_blinks() {
+        // 1 kHz with the duty climbing 3% a period, then a fixed 50%.
+        let sweep = |i: usize| ((i % 33) as f64 * 0.03).max(0.03);
+        let line = rec(led(&pwm(0.0, 2000.0, 1.0, sweep)), 2000);
+        let rate = file(
+            "",
+            "  - id: r1\n    pin: user_led\n    toggles_per_s: { min: 1800, max: 2200 }\n    window_ms: [100, 900]\n",
+        );
+        assert_eq!(
+            words(&rate, &line),
+            (
+                "a PWM signal at 0.9 to 1.1 kHz, in the first 0.9 s".into(),
+                "a PWM signal at 1 kHz on LD2, duty 3 to 96%".into()
+            )
+        );
+        let slow = rec(led(&pwm(0.0, 2000.0, 2.2, |_| 1.1)), 2000);
+        assert_eq!(
+            words(&rate, &slow).1,
+            "a PWM signal at 455 Hz on LD2, duty 50%"
+        );
+        assert_eq!(
+            crate::evaluate(&rate, &slow).remove(0).status,
+            crate::CheckStatus::Fail
+        );
+        // The other checks on that pin read as the signal too.
+        let more = file(
+            "",
+            "  - id: r1\n    pin: user_led\n    toggles_per_s: { min: 1800, max: 2200 }\n    window_ms: [100, 900]\n  - id: r2\n    pin: user_led\n    duty_pct: { min: 40, max: 60 }\n    window_ms: [100, 900]\n  - id: r3\n    pin: user_led\n    pulse_width_ms: { min: 0.4, max: 0.6 }\n    window_ms: [100, 900]\n",
+        );
+        let half = rec(led(&pwm(0.0, 2000.0, 1.0, |_| 0.5)), 2000);
+        let v = crate::evaluate(&more, &half);
+        assert_eq!(
+            v[1].expected,
+            "a duty cycle of 40 to 60%, in the first 0.9 s"
+        );
+        assert_eq!(v[1].observed, "a PWM signal at 1 kHz on LD2, duty 50%");
+        assert_eq!(
+            v[2].expected,
+            "high for 0.4 to 0.6 ms each period, in the first 0.9 s"
+        );
+        assert_eq!(
+            v[2].observed,
+            "a PWM signal at 1 kHz on LD2, high for 0.5 ms"
+        );
+        let wide = rec(led(&pwm(0.0, 2000.0, 1.0, |_| 0.8)), 2000);
+        let v = crate::evaluate(&more, &wide);
+        assert_eq!(v[1].status, crate::CheckStatus::Fail);
+        assert_eq!(v[1].observed, "a PWM signal at 1 kHz on LD2, duty 80%");
+        assert_eq!(
+            v[2].observed,
+            "a PWM signal at 1 kHz on LD2, high for 0.8 ms"
+        );
+        // A line held still is still said as a level.
+        let off = rec(led(&[]), 2000);
+        assert_eq!(
+            crate::evaluate(&more, &off)[1].observed,
+            "LD2 stayed off the whole time"
+        );
+    }
+
+    #[test]
+    fn a_servo_line_is_said_in_ms_high_each_period() {
+        let f = file(
+            "",
+            "  - id: r1\n    pin: user_led\n    toggles_per_s: { min: 95, max: 105 }\n    window_ms: [0, 1000]\n  - id: r2\n    pin: user_led\n    pulse_width_ms: { min: 0.9, max: 1.15 }\n    window_ms: [0, 200]\n",
+        );
+        let sweep = rec(
+            led(&pwm(0.0, 1000.0, 20.0, |i| 1.0 + i as f64 * 0.01)),
+            1000,
+        );
+        let v = crate::evaluate(&f, &sweep);
+        assert_eq!(
+            v[0].expected,
+            "a PWM signal at 48 to 52 Hz, in the first 1 s"
+        );
+        assert_eq!(v[0].observed, "a PWM signal at 50 Hz on LD2, duty 5 to 7%");
+        assert_eq!(
+            v[1].expected,
+            "high for 0.9 to 1.15 ms each period, in the first 0.2 s"
+        );
+        assert_eq!(v[1].status, crate::CheckStatus::Pass);
+        assert_eq!(
+            v[1].observed,
+            "a PWM signal at 50 Hz on LD2, high for 1 to 1.09 ms"
+        );
+        let late = rec(
+            led(&pwm(0.0, 1000.0, 20.0, |i| 1.1 + i as f64 * 0.01)),
+            1000,
+        );
+        let v = crate::evaluate(&f, &late);
+        assert_eq!(v[1].status, crate::CheckStatus::Fail);
+        assert_eq!(
+            v[1].observed,
+            "a PWM signal at 50 Hz on LD2, high for 1.1 to 1.19 ms; the one at 0.12 s was high for 1.16 ms"
+        );
+    }
+
+    #[test]
+    fn a_tone_is_said_as_a_frequency_and_its_period() {
+        let f = file(
+            "",
+            "  - id: r1\n    pin: user_led\n    period_ms: { min: 2.9, max: 3.15 }\n    window_ms: [100, 400]\n",
+        );
+        assert_eq!(
+            expected(&f, &f.checks[0]),
+            "a PWM signal with a period of 2.9 to 3.15 ms (317 to 345 Hz), in the first 0.4 s"
+        );
+        let e = rec(led(&pwm(0.0, 500.0, 3.03, |_| 1.515)), 500);
+        let v = crate::evaluate(&f, &e).remove(0);
+        assert_eq!(v.status, crate::CheckStatus::Pass);
+        assert_eq!(v.observed, "a PWM signal at 330 Hz on LD2, period 3.03 ms");
+        let g = rec(led(&pwm(0.0, 500.0, 2.55, |_| 1.275)), 500);
+        let v = crate::evaluate(&f, &g).remove(0);
+        assert_eq!(v.status, crate::CheckStatus::Fail);
+        assert_eq!(v.observed, "a PWM signal at 392 Hz on LD2, period 2.55 ms");
+        let none = rec(led(&[]), 500);
+        assert_eq!(
+            crate::evaluate(&f, &none)[0].observed,
+            "LD2 never changed: it stayed off"
+        );
+    }
+
+    #[test]
+    fn a_slow_line_keeps_its_blinks_even_when_a_run_goes_fast() {
+        let f = file(
+            "",
+            "  - id: r\n    pin: user_led\n    toggles_per_s: { min: 7, max: 9 }\n    window_ms: [250, 690]\n  - id: w\n    pin: user_led\n    duty_pct: { min: 40, max: 60 }\n    window_ms: [250, 690]\n",
+        );
+        let fast = rec(led(&pwm(0.0, 1000.0, 1.0, |_| 0.5)), 1000);
+        let v = crate::evaluate(&f, &fast);
+        assert_eq!(
+            v[0].observed,
+            "LD2 blinked about 1001 times a second (on for 0.0005 s each time)"
+        );
+        assert_eq!(
+            v[1].expected,
+            "on 40 to 60% of the time, in the first 0.69 s"
+        );
+        assert_eq!(v[1].observed, "LD2 was on 50% of the time");
     }
 
     #[test]
