@@ -69,6 +69,10 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
         What::SerialNumber { .. } => "The check reads the number your program prints in that time. Where does that number come from, and does your program read the input again each time it prints?".to_string(),
         What::SerialCount { pattern, .. } if blank(pattern) => "The check counts the empty lines your program prints in that time: a line end with nothing before it. Where in your loop does that line go, and does it come once per round?".to_string(),
         What::SerialCount { .. } => "The check counts the lines your program prints in that time that match the pattern. How often does your loop print one, and which wait sets how far apart they are?".to_string(),
+        What::SerialSame { .. } => "The check compares the line each board prints. Does each board send the other everything it needs, whole and in order, and read all of it before it works out what it prints?".to_string(),
+        What::TurnsOnMs { .. } => format!(
+            "The check looks at when {pin} first turns on and whether it stays on. Which condition in your program turns {pin} on, and is it the one the requirement names?"
+        ),
         What::Display { .. } => "The check reads the rows the display shows: row 0 at the top, the left pixel first. Which bytes does your program send for each row, and in which order are the bits?".to_string(),
     }
 }

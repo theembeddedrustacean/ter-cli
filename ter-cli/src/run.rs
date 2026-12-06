@@ -223,7 +223,23 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
                 format!("Could not read {}: {e}", check_path.display()),
             )
         })?;
-        let file = CheckFile::parse(&text).map_err(|e| bad_check(&check_path, e))?;
+        let mut file = CheckFile::parse(&text).map_err(|e| bad_check(&check_path, e))?;
+        // A setup time given as a range is picked anew for each run; the
+        // verdicts read the picked times back from the run's stimuli.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        file.pick(seed);
+        if !file.boards.is_empty() && venue != "sim86" {
+            return Err(CliError::new(
+                "not_observable",
+                format!(
+                    "{} runs on {} boards at once, which only the simulator can check. Run it with `ter run --sim`.",
+                    ter.exercise,
+                    file.boards.len()
+                ),
+            ));
+        }
         if venue == "bench" {
             let ready = hw::tool(&dir)?;
             Plan::Bench(Box::new(Checked { file, text, ready }))
@@ -1345,6 +1361,7 @@ mod tests {
             expected_raw: String::new(),
             observed_raw: String::new(),
             hint: None,
+            boards: Vec::new(),
         };
         use CheckStatus::{Fail, NotObservable, Pass};
         let some = [
@@ -1425,6 +1442,7 @@ mod tests {
             expected_raw: "high".into(),
             observed_raw: "low".into(),
             hint: None,
+            boards: Vec::new(),
         };
         for (status, word, said) in [
             (
@@ -1497,6 +1515,7 @@ mod tests {
             expected_raw: "2900..3300 mV between 3500 and 5000 ms".into(),
             observed_raw: "1650 mV at 3612 ms".into(),
             hint: hint.map(String::from),
+            boards: Vec::new(),
         }
     }
 

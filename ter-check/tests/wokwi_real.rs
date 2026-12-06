@@ -123,7 +123,7 @@ fn real_serial_is_timed_and_matches_the_log() {
         .events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::Serial { text, span_us } => Some((e.t_us, *span_us, text.as_str())),
+            EventKind::Serial { text, span_us, .. } => Some((e.t_us, *span_us, text.as_str())),
             _ => None,
         })
         .collect();

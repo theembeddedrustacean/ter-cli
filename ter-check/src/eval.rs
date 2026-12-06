@@ -27,7 +27,7 @@
 use ter_telemetry::{EventKind, Kind, Level, Recording};
 
 use crate::spec::{Bounds, Check, CheckFile, What, When, Window};
-use crate::{CheckStatus, CheckVerdict, partial, words};
+use crate::{BoardVerdict, CheckStatus, CheckVerdict, partial, words};
 
 /// One verdict per check, in `check.yaml` order.
 pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
@@ -36,7 +36,113 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
 
 /// One verdict per check, each with whether it is still to be judged:
 /// not judged in a recording cut short, before the check's time was over.
+/// The times a run picked in the setup's `at_ms` ranges are read back from
+/// the stimuli it applied. With boards, every check is judged on each
+/// board, from that board's serial and pins, and the verdicts summed up.
 pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, bool)> {
+    let file = file.adopt(&rec.capture.stimuli);
+    if file.boards.is_empty() {
+        return one_board(&file, rec);
+    }
+    let per: Vec<(String, Recording, Vec<(CheckVerdict, bool)>)> = file
+        .boards
+        .iter()
+        .map(|b| {
+            let r = board_recording(rec, b);
+            let v = one_board(&file.for_board(b), &r);
+            (b.clone(), r, v)
+        })
+        .collect();
+    file.checks
+        .iter()
+        .enumerate()
+        .map(|(i, check)| {
+            let mut each: Vec<(String, CheckVerdict, bool)> = per
+                .iter()
+                .map(|(b, _, v)| (b.clone(), v[i].0.clone(), v[i].1))
+                .collect();
+            if let What::SerialSame { pattern, window } = &check.what {
+                let values: Vec<Option<String>> = per
+                    .iter()
+                    .map(|(_, r, _)| first_group(r, pattern, *window).0.map(|(g, _)| g))
+                    .collect();
+                if values.iter().all(Option::is_some) && values.windows(2).any(|w| w[0] != w[1])
+                {
+                    for (n, (_, v, _)) in each.iter_mut().enumerate() {
+                        let others: Vec<String> = per
+                            .iter()
+                            .zip(&values)
+                            .enumerate()
+                            .filter(|(m, _)| *m != n)
+                            .map(|(_, ((b, _, _), g))| {
+                                format!("board {b} {}", g.as_deref().unwrap_or_default())
+                            })
+                            .collect();
+                        let why = format!(", not the same as {}", others.join(", "));
+                        v.status = CheckStatus::Fail;
+                        v.observed.push_str(&why);
+                        v.observed_raw.push_str(&why);
+                        v.hint = check.hint.clone();
+                    }
+                }
+            }
+            let status = if each.iter().any(|e| e.1.status == CheckStatus::Fail) {
+                CheckStatus::Fail
+            } else if each.iter().any(|e| e.1.status == CheckStatus::NotObservable) {
+                CheckStatus::NotObservable
+            } else {
+                CheckStatus::Pass
+            };
+            let joined = |f: fn(&CheckVerdict) -> &str| {
+                each.iter()
+                    .map(|(b, v, _)| format!("Board {b}: {}", f(v)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let observed = joined(|v| &v.observed);
+            let observed_raw = joined(|v| &v.observed_raw);
+            let hint = each
+                .iter()
+                .find(|e| e.1.status == CheckStatus::Fail)
+                .and_then(|e| e.1.hint.clone());
+            let pending = each.iter().any(|e| e.2);
+            let boards = each
+                .iter()
+                .map(|(b, v, _)| BoardVerdict {
+                    board: b.clone(),
+                    status: v.status,
+                    observed: v.observed.clone(),
+                })
+                .collect();
+            let first = each.remove(0).1;
+            (
+                CheckVerdict {
+                    status,
+                    observed,
+                    expected_raw: expected(check),
+                    observed_raw,
+                    hint,
+                    boards,
+                    ..first
+                },
+                pending,
+            )
+        })
+        .collect()
+}
+
+/// `rec` as board `board` alone shows it: its own serial only. Its pins
+/// keep their board's name (`A.user_led`), as the board's checks do.
+fn board_recording(rec: &Recording, board: &str) -> Recording {
+    let mut r = rec.clone();
+    r.events.retain(|e| match &e.kind {
+        EventKind::Serial { board: b, .. } => b.as_deref() == Some(board),
+        _ => true,
+    });
+    r
+}
+
+fn one_board(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, bool)> {
     let stimuli_differ = rec.capture.stimuli != file.stimuli();
     file.checks
         .iter()
@@ -62,6 +168,7 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
                         expected_raw,
                         observed_raw: why,
                         hint: None,
+                        boards: Vec::new(),
                     },
                     false,
                 );
@@ -80,6 +187,7 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
                         expected_raw,
                         observed_raw: s.observed_raw,
                         hint: if failed { check.hint.clone() } else { None },
+                        boards: Vec::new(),
                     },
                     s.pending,
                 );
@@ -102,6 +210,7 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
                     expected_raw,
                     observed_raw,
                     hint: if pass { None } else { check.hint.clone() },
+                    boards: Vec::new(),
                 },
                 false,
             )
@@ -249,6 +358,15 @@ pub fn expected(check: &Check) -> String {
             "{part} shows {}{} {}",
             if *not { "anything but " } else { "" },
             rows.join("/"),
+            window_text(*window)
+        ),
+        What::SerialSame { pattern, window } => format!(
+            "the first group of {pattern:?} the same on every board {}",
+            window_text(*window)
+        ),
+        What::TurnsOnMs { bounds, window, .. } => format!(
+            "first high at {} ms, then high {}",
+            bounds_text(bounds),
             window_text(*window)
         ),
     }
@@ -513,6 +631,29 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             };
             (bounds.contains(found.len() as f64), observed)
         }
+        What::SerialSame { pattern, window } => match first_group(rec, pattern, *window) {
+            (Some((g, at)), _) => (true, format!("{g} at {} ms", ms(at))),
+            (None, false) => (false, "nothing on serial".into()),
+            (None, true) => (false, "no matching line".into()),
+        },
+        What::TurnsOnMs {
+            pin,
+            bounds,
+            window,
+        } => {
+            let p = Pin::of(rec, pin);
+            match turns_on(&p, *window) {
+                TurnOn::Never => (false, "never high".into()),
+                TurnOn::At(t, None) => (
+                    bounds.contains(t as f64 / MS as f64),
+                    format!("high at {} ms to the end", ms(t)),
+                ),
+                TurnOn::At(t, Some(off)) => (
+                    false,
+                    format!("high at {} ms, low again at {} ms", ms(t), ms(off)),
+                ),
+            }
+        }
         What::Display {
             part,
             rows,
@@ -530,6 +671,54 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
             },
         },
     }
+}
+
+/// When a pin first turns on in a window, in µs, and when it turns off
+/// again in it, if it does.
+pub(crate) enum TurnOn {
+    Never,
+    At(u64, Option<u64>),
+}
+
+/// The pin's first time high in `window` (its start, when it is high as
+/// the window opens), and its first time low after that.
+pub(crate) fn turns_on(pin: &Pin, Window(a, b): Window) -> TurnOn {
+    let (a, b) = (a * MS, b * MS);
+    let on = match pin.level_from(a, b) {
+        Some(Level::High) => Some(a),
+        _ => pin
+            .changes(a, b)
+            .iter()
+            .find(|(_, l)| *l == Level::High)
+            .map(|(t, _)| *t),
+    };
+    match on {
+        None => TurnOn::Never,
+        Some(t) => TurnOn::At(
+            t,
+            pin.changes(t + 1, b)
+                .iter()
+                .find(|(_, l)| *l == Level::Low)
+                .map(|(t, _)| *t),
+        ),
+    }
+}
+
+/// The first group of the first serial line in the window that `pattern`
+/// matches, and when the match could have started; and whether serial
+/// carried anything at all.
+pub(crate) fn first_group(
+    rec: &Recording,
+    pattern: &str,
+    window: Window,
+) -> (Option<(String, u64)>, bool) {
+    let re = regex::Regex::new(pattern).expect("checked when check.yaml was read");
+    let (found, any) = readings(rec, pattern, window);
+    let first = found.into_iter().find_map(|(text, _, at)| {
+        let caps = re.captures(&text)?;
+        Some((caps.get(1)?.as_str().to_string(), at))
+    });
+    (first, any)
 }
 
 /// The pictures display `part` shows in the window, each from when it is
@@ -819,7 +1008,7 @@ impl Serial {
             times: Vec::new(),
         };
         for e in &rec.events {
-            if let EventKind::Serial { text, span_us } = &e.kind {
+            if let EventKind::Serial { text, span_us, .. } = &e.kind {
                 // Judged as a terminal shows it: colour codes are not text.
                 let text = ter_telemetry::strip_ansi(text);
                 s.bytes.extend_from_slice(text.as_bytes());
@@ -1241,6 +1430,7 @@ mod tests {
                 kind: EventKind::Serial {
                     text: text.to_string(),
                     span_us: span_ms * MS,
+                    board: None,
                 },
             });
         }

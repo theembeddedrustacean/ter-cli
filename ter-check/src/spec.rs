@@ -183,6 +183,13 @@ pub struct CheckFile {
     /// What a live run's page may press or set, when check.yaml narrows
     /// it (`live.inputs`): input ids, part ids or pins.json names.
     pub live_inputs: Option<Vec<String>>,
+    /// The board labels of a run on two or more boards (`boards: [A, B]`),
+    /// in file order; empty for one board. Every check is then judged on
+    /// each board, and each setup step names its board.
+    pub boards: Vec<String>,
+    /// The setup steps whose time is a range (`at_ms: [lo, hi]`): the
+    /// step's index and the range. A run picks a time in it.
+    pub at_ranges: Vec<(usize, u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -312,6 +319,20 @@ pub enum What {
         of: Option<String>,
         window: Window,
     },
+    /// Every board prints a serial line in the window that `pattern`
+    /// matches, and its first group is the same on all of them (two boards
+    /// showing one pairing code). For files with boards only.
+    SerialSame {
+        pattern: String,
+        window: Window,
+    },
+    /// The pin turns on inside the window for the first time at a moment
+    /// in `bounds`, in ms after reset, and stays on to the window's end.
+    TurnsOnMs {
+        pin: String,
+        bounds: Bounds,
+        window: Window,
+    },
 }
 
 /// When a `serial_contains` or `is` check applies, in ms after reset.
@@ -341,14 +362,34 @@ impl Bounds {
 }
 
 impl Check {
+    fn pin_mut(&mut self) -> Option<&mut String> {
+        match &mut self.what {
+            What::SerialContains { .. }
+            | What::SerialNumber { .. }
+            | What::SerialCount { .. }
+            | What::SerialSame { .. }
+            | What::Display { .. } => None,
+            What::Is { pin, .. }
+            | What::TurnsOnMs { pin, .. }
+            | What::TogglesPerS { pin, .. }
+            | What::EdgeCount { pin, .. }
+            | What::PulseWidthMs { pin, .. }
+            | What::OffTimeMs { pin, .. }
+            | What::PeriodMs { pin, .. }
+            | What::DutyPct { pin, .. } => Some(pin),
+        }
+    }
+
     /// The pin the check watches, if it watches one.
     pub fn pin(&self) -> Option<&str> {
         match &self.what {
             What::SerialContains { .. }
             | What::SerialNumber { .. }
             | What::SerialCount { .. }
+            | What::SerialSame { .. }
             | What::Display { .. } => None,
             What::Is { pin, .. }
+            | What::TurnsOnMs { pin, .. }
             | What::TogglesPerS { pin, .. }
             | What::EdgeCount { pin, .. }
             | What::PulseWidthMs { pin, .. }
@@ -372,6 +413,8 @@ impl Check {
             What::SerialNumber { .. } => "serial_number",
             What::SerialCount { .. } => "serial_count",
             What::Display { .. } => "display",
+            What::SerialSame { .. } => "serial_same",
+            What::TurnsOnMs { .. } => "turns_on_ms",
         }
     }
 
@@ -398,6 +441,8 @@ impl Check {
             | What::DutyPct { window, .. }
             | What::SerialNumber { window, .. }
             | What::SerialCount { window, .. }
+            | What::SerialSame { window, .. }
+            | What::TurnsOnMs { window, .. }
             | What::Display { window, .. } => Some(window.1),
         }
     }
@@ -418,9 +463,10 @@ impl CheckFile {
     pub fn needs(&self, check: &Check) -> BTreeSet<Kind> {
         let mut kinds = BTreeSet::new();
         kinds.insert(match check.what {
-            What::SerialContains { .. } | What::SerialNumber { .. } | What::SerialCount { .. } => {
-                Kind::Serial
-            }
+            What::SerialContains { .. }
+            | What::SerialNumber { .. }
+            | What::SerialCount { .. }
+            | What::SerialSame { .. } => Kind::Serial,
             What::Display { .. } => Kind::Display,
             _ => Kind::Pins,
         });
@@ -438,10 +484,20 @@ impl CheckFile {
 
     /// What the board calls `pin`: its label, else the pin's own name.
     pub fn label<'a>(&'a self, pin: &'a str) -> &'a str {
+        let own = self.unboarded(pin);
         self.labels
             .iter()
-            .find(|(p, _)| p == pin)
+            .find(|(p, _)| p == pin || p == own)
             .map_or(pin, |(_, l)| l.as_str())
+    }
+
+    /// `pin` without the board label in front of it (`user_led` for
+    /// `A.user_led`), when the file has boards.
+    fn unboarded<'a>(&self, pin: &'a str) -> &'a str {
+        match pin.split_once('.') {
+            Some((b, rest)) if self.boards.iter().any(|x| x == b) => rest,
+            _ => pin,
+        }
     }
 
     /// The text of requirement `req`, if the file names it.
@@ -469,14 +525,86 @@ impl CheckFile {
     }
 
     /// The pins the checks watch, in check order, each once.
+    /// With boards, each pin once per board, as `A.user_led`.
     pub fn watched_pins(&self) -> Vec<String> {
         let mut pins: Vec<String> = Vec::new();
         for pin in self.checks.iter().filter_map(Check::pin) {
-            if !pins.iter().any(|p| p == pin) {
-                pins.push(pin.to_string());
+            let each: Vec<String> = if self.boards.is_empty() {
+                vec![pin.to_string()]
+            } else {
+                self.boards.iter().map(|b| format!("{b}.{pin}")).collect()
+            };
+            for pin in each {
+                if !pins.contains(&pin) {
+                    pins.push(pin);
+                }
             }
         }
         pins
+    }
+
+    /// The setup with a time picked in each `at_ms` range, from `seed`:
+    /// a run's press timing changes from one run to the next. Times are
+    /// whole 10 ms.
+    pub fn pick(&mut self, seed: u64) {
+        let mut x = seed | 1;
+        for &(i, lo, hi) in &self.at_ranges {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let steps = (hi - lo) / 10 + 1;
+            set_at(&mut self.setup[i], lo + (x % steps) * 10);
+        }
+    }
+
+    /// The file with the times a run picked in its `at_ms` ranges, read
+    /// back from the stimuli the run applied: each ranged step takes the
+    /// time of the stimulus on its pin that lies in its range. A step with
+    /// none keeps its time (the run then differs from the setup).
+    pub fn adopt(&self, applied: &[Stimulus]) -> CheckFile {
+        let mut file = self.clone();
+        for &(i, lo, hi) in &self.at_ranges {
+            let pin = setup_pin(&self.setup[i]);
+            let found = applied.iter().find(|s| {
+                (lo..=hi).contains(&s.at_ms)
+                    && match (&s.kind, &self.setup[i]) {
+                        (StimulusKind::Press { name }, Setup::Press { .. })
+                        | (StimulusKind::Release { name }, Setup::Release { .. })
+                        | (StimulusKind::Set { name, .. }, Setup::Set { .. }) => Some(name.as_str()) == pin,
+                        (StimulusKind::Type { name, .. }, Setup::Type { .. }) => {
+                            Some(name.as_str()) == self.setup[i].port()
+                        }
+                        _ => false,
+                    }
+            });
+            if let Some(s) = found {
+                set_at(&mut file.setup[i], s.at_ms);
+            }
+        }
+        file
+    }
+
+    /// The file as judged on board `board` alone: no boards, and every
+    /// check's pin that board's (`A.user_led`), labelled as the file
+    /// labels the pin.
+    pub fn for_board(&self, board: &str) -> CheckFile {
+        let mut file = self.clone();
+        file.boards = Vec::new();
+        file.at_ranges = Vec::new();
+        for check in &mut file.checks {
+            if let Some(pin) = check.pin_mut() {
+                *pin = format!("{board}.{pin}");
+            }
+        }
+        let mut labels = Vec::new();
+        for (pin, label) in &self.labels {
+            labels.push((pin.clone(), label.clone()));
+            if !pin.contains('.') {
+                labels.push((format!("{board}.{pin}"), label.clone()));
+            }
+        }
+        file.labels = labels;
+        file
     }
 
     /// The display parts the checks look at, each once.
@@ -600,10 +728,32 @@ impl CheckFile {
     }
 }
 
+/// The time of setup step `step`.
+fn set_at(step: &mut Setup, t: u64) {
+    match step {
+        Setup::Press { at_ms, .. }
+        | Setup::Release { at_ms, .. }
+        | Setup::Set { at_ms, .. }
+        | Setup::Type { at_ms, .. } => *at_ms = t,
+    }
+}
+
+/// The pin a press, release or set acts on.
+fn setup_pin(step: &Setup) -> Option<&str> {
+    match step {
+        Setup::Press { pin, .. } | Setup::Release { pin, .. } | Setup::Set { pin, .. } => {
+            Some(pin)
+        }
+        Setup::Type { .. } => None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
     timeout_ms: u64,
+    #[serde(default)]
+    boards: Vec<String>,
     #[serde(default)]
     requirements: serde_norway::Mapping,
     #[serde(default)]
@@ -634,8 +784,18 @@ struct RawSetup {
     /// Absent, or present as a number or null.
     #[serde(default, deserialize_with = "present")]
     value: Option<Option<f64>>,
-    at_ms: u64,
+    at_ms: RawAt,
     hold_ms: Option<u64>,
+    /// The board the step acts on, in a file with boards.
+    board: Option<String>,
+}
+
+/// A setup time: a moment, or a range a run picks a moment in.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(untagged)]
+enum RawAt {
+    At(u64),
+    Range([u64; 2]),
 }
 
 #[derive(Deserialize)]
@@ -658,6 +818,8 @@ struct RawCheck {
     serial_number: Option<String>,
     serial_count: Option<String>,
     count: Option<Bounds>,
+    serial_same: Option<String>,
+    turns_on_ms: Option<Bounds>,
     display: Option<String>,
     rows: Option<Vec<String>>,
     inverted_of: Option<String>,
@@ -688,12 +850,59 @@ impl RawFile {
         if self.timeout_ms == 0 {
             return Err("timeout_ms must be a positive number of milliseconds".into());
         }
-        let setup = self
-            .setup
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| s.validate(i))
-            .collect::<Result<Vec<_>, _>>()?;
+        let boards = self.boards;
+        if boards.len() == 1 {
+            return Err("boards: name two boards or more, or leave it out for one".into());
+        }
+        for (n, b) in boards.iter().enumerate() {
+            if b.len() != 1 || !b.chars().all(|c| c.is_ascii_uppercase()) {
+                return Err(format!("boards: {b:?} is not one capital letter"));
+            }
+            if boards[..n].contains(b) {
+                return Err(format!("boards: {b} repeats"));
+            }
+        }
+        let mut at_ranges = Vec::new();
+        let mut setup = Vec::new();
+        for (i, raw) in self.setup.into_iter().enumerate() {
+            let board = raw.board.clone();
+            match (&board, boards.is_empty()) {
+                (Some(_), true) => {
+                    return Err(format!("setup[{i}]: board is for a file with boards"));
+                }
+                (None, false) => {
+                    return Err(format!(
+                        "setup[{i}] needs a board, one of {}",
+                        boards.join(", ")
+                    ));
+                }
+                (Some(b), false) if !boards.contains(b) => {
+                    return Err(format!(
+                        "setup[{i}]: board {b} is not one of {}",
+                        boards.join(", ")
+                    ));
+                }
+                _ => {}
+            }
+            if let RawAt::Range([lo, hi]) = raw.at_ms {
+                if lo >= hi {
+                    return Err(format!("setup[{i}]: at_ms must be [earliest, latest]"));
+                }
+                at_ranges.push((i, lo, hi));
+            }
+            let mut step = raw.validate(i)?;
+            if let Some(b) = board {
+                match &mut step {
+                    Setup::Press { pin, .. } | Setup::Release { pin, .. } | Setup::Set { pin, .. } => {
+                        *pin = format!("{b}.{pin}")
+                    }
+                    Setup::Type { port, .. } => {
+                        *port = Some(format!("{b}.{}", port.as_deref().unwrap_or(CONSOLE_RX)))
+                    }
+                }
+            }
+            setup.push(step);
+        }
         overlapping_typing(&setup)?;
         if self.asserts.is_empty() {
             return Err("the assert list is empty".into());
@@ -741,6 +950,12 @@ impl RawFile {
                 }
                 _ => {}
             }
+            if raw.serial_same.is_some() && boards.is_empty() {
+                return Err(format!(
+                    "check {}: serial_same compares boards; the file has none",
+                    raw.id
+                ));
+            }
             checks.push(raw.validate()?);
         }
         if let Some((id, _)) = requirements
@@ -757,6 +972,8 @@ impl RawFile {
             setup,
             checks,
             live_inputs: None,
+            boards,
+            at_ranges,
         };
         let live_inputs = match self.live.and_then(|live| live.inputs) {
             Some(inputs) => {
@@ -785,7 +1002,8 @@ impl RawFile {
         .concat();
         let mut labels = Vec::new();
         for (pin, label) in self.labels {
-            if !pins.contains(&pin) {
+            let boarded = |b: &String| pins.contains(&format!("{b}.{pin}"));
+            if !pins.contains(&pin) && !file.boards.iter().any(boarded) {
                 return Err(format!(
                     "labels: {pin} is not a pin a check watches or the setup drives"
                 ));
@@ -885,6 +1103,9 @@ fn overlapping_typing(setup: &[Setup]) -> Result<(), String> {
 
 impl RawSetup {
     fn validate(self, i: usize) -> Result<Setup, String> {
+        let at_ms = match self.at_ms {
+            RawAt::At(t) | RawAt::Range([t, _]) => t,
+        };
         let one_of = || format!("setup[{i}] needs exactly one of press, release, set, type");
         if let Some(text) = self.typed {
             if self.press.is_some() || self.release.is_some() || self.set.is_some() {
@@ -917,7 +1138,7 @@ impl RawSetup {
                 text: String::from_utf8(bytes).expect("escapes are ASCII"),
                 port: self.port,
                 baud,
-                at_ms: self.at_ms,
+                at_ms,
             });
         }
         if self.port.is_some() || self.baud.is_some() {
@@ -934,7 +1155,7 @@ impl RawSetup {
                 Some(value) if value.is_none_or(f64::is_finite) => Ok(Setup::Set {
                     pin,
                     value,
-                    at_ms: self.at_ms,
+                    at_ms,
                 }),
                 Some(_) => Err(format!("setup[{i}]: value must be a number")),
                 None => Err(format!("setup[{i}]: set needs a value")),
@@ -950,13 +1171,13 @@ impl RawSetup {
                 }
                 Ok(Setup::Press {
                     pin,
-                    at_ms: self.at_ms,
+                    at_ms,
                     hold_ms: self.hold_ms,
                 })
             }
             (None, Some(pin)) if self.hold_ms.is_none() => Ok(Setup::Release {
                 pin,
-                at_ms: self.at_ms,
+                at_ms,
             }),
             (None, Some(_)) => Err(format!("setup[{i}]: hold_ms is for press only")),
             _ => Err(one_of()),
@@ -991,10 +1212,12 @@ impl RawCheck {
             self.serial_number.is_some(),
             self.serial_count.is_some(),
             self.display.is_some(),
+            self.serial_same.is_some(),
+            self.turns_on_ms.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, serial_count, display"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, serial_count, serial_same, turns_on_ms, display"
                     .into(),
             ));
         }
@@ -1146,6 +1369,29 @@ impl RawCheck {
             };
             What::SerialCount {
                 pattern,
+                bounds: bounds(b)?,
+                window: window()?,
+            }
+        } else if let Some(pattern) = self.serial_same.clone() {
+            if self.pin.is_some() {
+                return Err(err("serial_same takes no pin".into()));
+            }
+            let groups = regex::Regex::new(&pattern)
+                .map_err(|e| err(format!("serial_same is not a regex: {e}")))?
+                .captures_len();
+            if groups < 2 {
+                return Err(err(
+                    "serial_same needs a group around the part to compare, as in 'code (\\d{6})'"
+                        .into(),
+                ));
+            }
+            What::SerialSame {
+                pattern,
+                window: window()?,
+            }
+        } else if let Some(b) = self.turns_on_ms {
+            What::TurnsOnMs {
+                pin: pin()?,
                 bounds: bounds(b)?,
                 window: window()?,
             }

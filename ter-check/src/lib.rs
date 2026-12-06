@@ -60,6 +60,19 @@ pub struct CheckVerdict {
     /// The author's hint, on a failed check that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// In a run on two boards or more, the check on each board; `status`
+    /// and `observed` above sum them up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardVerdict>,
+}
+
+/// One check as judged on one board of a run on several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardVerdict {
+    /// The board's label, `A`.
+    pub board: String,
+    pub status: CheckStatus,
+    pub observed: String,
 }
 
 /// Judge `rec` against the text of a `check.yaml`: the report `ter run`
@@ -87,6 +100,7 @@ mod tests {
             expected_raw: "2 toggles per second".into(),
             observed_raw: "no pin events on this venue".into(),
             hint: None,
+            boards: Vec::new(),
         };
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["status"], "not_observable");

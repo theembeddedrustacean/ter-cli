@@ -49,6 +49,10 @@ pub enum EventKind {
         text: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         span_us: u64,
+        /// The board that printed it, by its label, when the run has more
+        /// than one (`A`, `B`); none on a one-board run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
     },
     Power {
         on: bool,
@@ -90,6 +94,7 @@ impl Event {
             kind: EventKind::Serial {
                 text: text.into(),
                 span_us: 0,
+                board: None,
             },
         }
     }

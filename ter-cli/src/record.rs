@@ -284,6 +284,7 @@ mod tests {
             expected_raw: format!("{id} expected raw"),
             observed_raw: format!("{id} observed raw"),
             hint: None,
+            boards: Vec::new(),
         }
     }
 

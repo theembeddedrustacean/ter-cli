@@ -869,10 +869,23 @@ pub async fn start(
     };
     let (text, elf, recording) = (text.to_string(), elf.to_path_buf(), recording.to_path_buf());
     let play = action == Some(RunAction::Play);
+    let mut file = file.clone();
+    // A setup time given as a range is picked anew for each run.
+    let seed = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64);
+    file.pick(seed);
     // A play run is the learner's own: no input of the check's reaches it.
     let stimuli = if play { Vec::new() } else { file.stimuli() };
-    let file = file.clone();
-    let chip = ter.pins.clone();
+    let file = file;
+    let mut chip = ter.pins.clone();
+    // On a board with several programmed parts, each board's pins under its
+    // label too (`A.user_led` is `A.PA5`).
+    for (label, _) in &venue.plan.boards {
+        for (name, pin) in &ter.pins {
+            chip.insert(format!("{label}.{name}"), format!("{label}.{pin}"));
+        }
+    }
     // The board's other wired pins, shown beside the checks' so the page's
     // logic analyzer has every pin the program drives.
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
@@ -889,7 +902,8 @@ pub async fn start(
         .cloned()
         .chain(venue.plan.watch.iter().map(|w| w.net.clone()))
         .collect();
-    let data_parts = model::data_parts(&board_json, &venue.plan.mcu, &lined);
+    let mut data_parts = model::data_parts(&board_json, &venue.plan.mcu, &lined);
+    data_parts.retain(|p| !venue.plan.programmed().contains(&p.as_str()));
 
     if let Err(e) = venue.prepare(&elf) {
         return posted(built, run::infra(&e), action).await;
@@ -1041,6 +1055,7 @@ pub async fn start(
         onboard: &onboard,
         analog: &analog,
         live_inputs: file.live_inputs.as_deref(),
+        boards: &venue.plan.boards,
     });
 
     let started_at = unix_ms();
@@ -1395,9 +1410,14 @@ impl Drive {
                         Some(LiveLine::Serial { t_ms, source, line }) => {
                             let plain = ter_telemetry::strip_ansi(&line);
                             if program.take(t_ms, &source, &line) && !plain.is_empty() {
+                                let board = program.board(&source);
                                 let now = self.live.now();
-                                self.live.model().heard_serial(now, t_ms, &plain);
-                                self.live.send("serial", json!({"t_ms": t_ms, "line": plain}));
+                                self.live.model().heard_serial(now, t_ms, &plain, board.as_deref());
+                                let mut event = json!({"t_ms": t_ms, "line": plain});
+                                if let Some(board) = board {
+                                    event["board"] = json!(board);
+                                }
+                                self.live.send("serial", event);
                             }
                         }
                         Some(LiveLine::Time { t_ns, behind }) => {
@@ -1920,13 +1940,23 @@ fn page_names(
             .into_iter()
             .filter_map(|(name, net)| Some((net.as_str()?.to_string(), chip.get(&name)?.clone())))
             .collect();
-    let board_pin = |net: &str| -> Option<String> {
-        net.strip_prefix(plan.mcu.as_str())?
-            .strip_prefix('.')
-            .map(str::to_string)
+    // A programmed part's pin on `net`, and the label it is shown under
+    // (`A.`, or nothing with one programmed part).
+    let board_pin = |net: &str| -> Option<(String, String)> {
+        let (part, pin) = net.split_once('.')?;
+        if plan.boards.is_empty() {
+            return (part == plan.mcu).then(|| (String::new(), pin.to_string()));
+        }
+        let (label, _) = plan.boards.iter().find(|(_, p)| p == part)?;
+        Some((format!("{label}."), pin.to_string()))
     };
     // The chip signal a pin of the programmed part is, when ter knows it.
-    let signal = |net: &str, pin: &str| by_net.get(net).or_else(|| signals.get(pin)).cloned();
+    let signal = |net: &str, (label, pin): &(String, String)| {
+        by_net
+            .get(net)
+            .cloned()
+            .or_else(|| signals.get(pin).map(|s| format!("{label}{s}")))
+    };
 
     let mut nets: BTreeMap<String, (String, Option<String>)> = plan
         .watch
@@ -1937,14 +1967,15 @@ fn page_names(
     let mut taken: Vec<String> = Vec::new();
     for (net, (name, pin)) in &nets {
         taken.push(pin.clone().unwrap_or_else(|| name.clone()));
-        if let Some(on) = board_pin(net) {
-            taken.extend(signal(net, &on));
-            taken.push(on);
+        if let Some(at) = board_pin(net) {
+            taken.extend(signal(net, &at));
+            taken.push(format!("{}{}", at.0, at.1));
         }
     }
     for net in shown {
-        let Some(on) = board_pin(net) else { continue };
-        let signal = signal(net, &on);
+        let Some(at) = board_pin(net) else { continue };
+        let signal = signal(net, &at);
+        let on = format!("{}{}", at.0, at.1);
         let page = signal.clone().unwrap_or_else(|| on.clone());
         if nets.contains_key(net) || taken.contains(&page) || taken.contains(&on) {
             continue;
@@ -2321,6 +2352,7 @@ mod tests {
             buttons: BTreeMap::new(),
             ports: BTreeMap::new(),
             displays: Vec::new(),
+            boards: Vec::new(),
         }
     }
 

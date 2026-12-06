@@ -78,6 +78,7 @@ fn tape_manifest(tape: &Tape) -> Manifest {
         onboard: head["onboard"].as_array().unwrap(),
         analog: &analog,
         live_inputs: None,
+        boards: &[],
     })
 }
 
@@ -255,7 +256,7 @@ fn replay(tape: &Tape) -> Replayed {
                     .collect();
                 out.model.heard_behind(&behind);
             }
-            Some(LiveLine::Serial { t_ms, line, .. }) => out.model.heard_serial(now, t_ms, &line),
+            Some(LiveLine::Serial { t_ms, line, .. }) => out.model.heard_serial(now, t_ms, &line, None),
             Some(LiveLine::Data { part, t_ms, state }) => {
                 out.model.heard_part(now, &part, t_ms, state)
             }
@@ -1147,7 +1148,7 @@ fn a_typed_line_is_shown_at_its_board_time_and_kept_by_the_snapshot() {
         if typed_at.is_none() && t >= 1600.0 {
             // The answer to /type comes once the board is past it.
             model.heard_typed(1500.0, "a", 3);
-            model.heard_serial(wall, 1501.0, "Key A 00");
+            model.heard_serial(wall, 1501.0, "Key A 00", None);
             typed_at = Some(model.clock.shown());
         }
         model.tick(wall);

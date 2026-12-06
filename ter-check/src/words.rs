@@ -23,7 +23,10 @@
 
 use ter_telemetry::{Level, Recording};
 
-use crate::eval::{MS, Periods, Pin, Serial, counted, num, periods, readings, shown, unit};
+use crate::eval::{
+    MS, Periods, Pin, Serial, TurnOn, counted, first_group, num, periods, readings, shown, turns_on,
+    unit,
+};
 use crate::spec::{Bounds, Check, CheckFile, Setup, What, When, Window};
 
 /// A check's name as the lesson page shows it, from its id: a leading
@@ -439,6 +442,47 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
                 span(file, *window, false)
             );
             let observed = rec.map(|r| lines_seen(r, pattern, *window));
+            (expected, observed)
+        }
+        What::SerialSame { pattern, window } => {
+            let noun = noun(pattern);
+            let expected = format!(
+                "both boards print the same {noun}, {}",
+                span(file, *window, false)
+            );
+            let observed = rec.map(|r| match first_group(r, pattern, *window) {
+                (Some((g, at)), _) => format!("printed {noun} {g} at {} s", moment(at, *window)),
+                (None, false) => "printed nothing".to_string(),
+                (None, true) => format!("printed no {noun}"),
+            });
+            (expected, observed)
+        }
+        What::TurnsOnMs { bounds, window, .. } => {
+            let when = match (bounds.min, bounds.max) {
+                (Some(lo), Some(hi)) => format!(
+                    "between {} and {} s",
+                    num(lo / 1000.0),
+                    num(hi / 1000.0)
+                ),
+                (Some(lo), None) => format!("after {} s", num(lo / 1000.0)),
+                (None, Some(hi)) => format!("by {} s", num(hi / 1000.0)),
+                (None, None) => "at some point".into(),
+            };
+            let expected = format!(
+                "{label} turns on {when} and stays on to {} s",
+                secs(window.1)
+            );
+            let observed = rec.map(|r| match turns_on(&pin(r), *window) {
+                TurnOn::Never => format!("{label} never turned on"),
+                TurnOn::At(t, None) => {
+                    format!("{label} turned on at {} s and stayed on", moment(t, *window))
+                }
+                TurnOn::At(t, Some(off)) => format!(
+                    "{label} turned on at {} s and off again at {} s",
+                    moment(t, *window),
+                    moment(off, *window)
+                ),
+            });
             (expected, observed)
         }
         What::Display {
@@ -860,6 +904,18 @@ fn times(n: &str) -> String {
         "at most 1" => "at most once".into(),
         "at least 1" => "at least once".into(),
         n => format!("{n} times"),
+    }
+}
+
+/// What a `serial_same` pattern compares, for the sentence: the words
+/// before its group (`'code (\d{6})'` compares a code), else "value".
+fn noun(pattern: &str) -> String {
+    let head = pattern.split('(').next().unwrap_or_default().trim();
+    let head = head.trim_start_matches('^').trim();
+    if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') {
+        head.to_lowercase()
+    } else {
+        "value".into()
     }
 }
 

@@ -201,6 +201,9 @@ pub struct Sources<'a> {
     pub analog: &'a [String],
     /// check.yaml's `live.inputs`.
     pub live_inputs: Option<&'a [String]>,
+    /// On a board with several programmed parts, each one's label and part
+    /// id (`("A", "boardA")`); empty with one.
+    pub boards: &'a [(String, String)],
 }
 
 /// A run's manifest, and what the model reads from it.
@@ -335,10 +338,34 @@ pub fn manifest(src: &Sources) -> Manifest {
             .find(|(n, _)| n == name)
             .map(|(_, l)| l.clone())
     };
+    // With several boards a chip pin carries its board's label (`A.PA5`),
+    // and each board has the same onboard LEDs and buttons.
+    let two = !src.boards.is_empty();
+    let unboard = |pin: &str| -> String {
+        match pin.split_once('.') {
+            Some((label, bare)) if src.boards.iter().any(|(l, _)| l == label) => bare.to_string(),
+            _ => pin.to_string(),
+        }
+    };
+    let programmed = |part: &str| {
+        if two {
+            src.boards.iter().any(|(_, p)| p == part)
+        } else {
+            part == src.mcu
+        }
+    };
+    // The programmed part a net is on, and its label.
+    let board_of_net = |net: &str| -> (&str, Option<&str>) {
+        src.boards
+            .iter()
+            .find(|(_, p)| net.split_once('.').is_some_and(|(part, _)| part == p))
+            .map_or((src.mcu, None), |(l, p)| (p.as_str(), Some(l.as_str())))
+    };
     let onboard_on = |kind: &str, pin: &str| -> Option<String> {
+        let pin = unboard(pin);
         src.onboard
             .iter()
-            .find(|o| o["kind"] == kind && o["pin"] == pin)
+            .find(|o| o["kind"] == kind && o["pin"] == pin.as_str())
             .and_then(|o| o["name"].as_str())
             .map(str::to_string)
     };
@@ -353,9 +380,10 @@ pub fn manifest(src: &Sources) -> Manifest {
         if by_net.contains_key(net) || by_net.values().any(|n| *n == name) {
             return;
         }
-        let mut drives: Vec<String> = wired_to(net, src.mcu, &board)
+        let (mcu, on_board) = board_of_net(net);
+        let mut drives: Vec<String> = wired_to(net, mcu, &board)
             .into_iter()
-            .filter(|p| !has_controls(p))
+            .filter(|p| !has_controls(p) && !programmed(p))
             .filter(|p| {
                 let kind = board_parts(&board)
                     .iter()
@@ -368,7 +396,7 @@ pub fn manifest(src: &Sources) -> Manifest {
             .collect();
         let onboard = pin.as_deref().and_then(|p| onboard_on("led", p));
         if let Some(led) = &onboard {
-            drives.push(format!("{}.{led}", src.mcu));
+            drives.push(format!("{mcu}.{led}"));
         }
         let label = label_of(&name)
             .or(onboard)
@@ -380,6 +408,9 @@ pub fn manifest(src: &Sources) -> Manifest {
         });
         if let Some(label) = label {
             line["label"] = json!(label);
+        }
+        if let Some(on_board) = on_board {
+            line["board"] = json!(on_board);
         }
         by_net.insert(net.to_string(), name);
         lines.push(line);
@@ -462,7 +493,7 @@ pub fn manifest(src: &Sources) -> Manifest {
         let (Some(part), Some(input)) = (v["part"].as_str(), v["input"].as_str()) else {
             continue;
         };
-        if part != src.mcu {
+        if !programmed(part) {
             continue;
         }
         let Some(c) = control_of(part, input) else {
@@ -478,21 +509,38 @@ pub fn manifest(src: &Sources) -> Manifest {
             spec["line"] = json!(name);
         }
         if let (Some(button), Some(pin)) = (onboard, pin) {
-            parts.push(
-                json!({"id": format!("{}.{button}", src.mcu), "type": "onboard-button",
-                              "label": button, "pin": pin, "input": input.id}),
-            );
+            let mut part_json = json!({"id": format!("{part}.{button}"), "type": "onboard-button",
+                              "label": button, "pin": pin, "input": input.id});
+            if let Some(label) = src.boards.iter().find(|(_, p)| p == part).map(|(l, _)| l) {
+                part_json["board"] = json!(label);
+            }
+            parts.push(part_json);
         }
         inputs.push((input, spec));
     }
-    for led in src.onboard.iter().filter(|o| o["kind"] == "led") {
-        let name = led["name"].as_str().unwrap_or_default();
-        parts.push(
-            json!({"id": format!("{}.{name}", src.mcu), "type": "onboard-led",
-                          "label": name, "pin": led["pin"]}),
-        );
+    if two {
+        for (label, part) in src.boards {
+            for led in src.onboard.iter().filter(|o| o["kind"] == "led") {
+                let name = led["name"].as_str().unwrap_or_default();
+                let pin = led["pin"].as_str().map(|p| format!("{label}.{p}"));
+                parts.push(json!({"id": format!("{part}.{name}"), "type": "onboard-led",
+                                  "label": name, "pin": pin, "board": label}));
+            }
+        }
+    } else {
+        for led in src.onboard.iter().filter(|o| o["kind"] == "led") {
+            let name = led["name"].as_str().unwrap_or_default();
+            parts.push(
+                json!({"id": format!("{}.{name}", src.mcu), "type": "onboard-led",
+                              "label": name, "pin": led["pin"]}),
+            );
+        }
     }
-    for part in src.controls.iter().filter(|p| p["id"] != src.mcu) {
+    for part in src
+        .controls
+        .iter()
+        .filter(|p| !p["id"].as_str().is_some_and(programmed))
+    {
         let id = part["id"].as_str().unwrap_or_default();
         for c in part["controls"].as_array().into_iter().flatten() {
             if c["advanced"] == true {
@@ -559,7 +607,7 @@ pub fn manifest(src: &Sources) -> Manifest {
             })
         });
     }
-    let json = json!({
+    let mut json = json!({
         "v": 1, "venue": src.venue, "exercise": src.exercise,
         "parts": parts,
         // As `["part.pin", "part.pin"]` pairs, whatever form the board has.
@@ -572,6 +620,13 @@ pub fn manifest(src: &Sources) -> Manifest {
         "history_ms": HISTORY_MS,
         "action": Value::Null,
     });
+    if two {
+        json["boards"] = src
+            .boards
+            .iter()
+            .map(|(label, part)| json!({"label": label, "part": part}))
+            .collect();
+    }
     Manifest {
         json,
         lines: by_net,
@@ -775,7 +830,8 @@ enum Heard {
         line: String,
         volts: f64,
     },
-    Serial(String),
+    /// A line, and on a board with several, which one printed it.
+    Serial(String, Option<String>),
     /// What the learner typed, under the id it was accepted as.
     Typed {
         text: String,
@@ -881,7 +937,7 @@ pub struct Model {
     displays: BTreeMap<String, Value>,
     /// The check's own inputs, as they happened.
     marks: Vec<Value>,
-    serial: VecDeque<(f64, String)>,
+    serial: VecDeque<(f64, String, Option<String>)>,
     typed: VecDeque<(f64, String, u64)>,
     scored: Value,
     ops: Vec<Value>,
@@ -1083,9 +1139,11 @@ impl Model {
         }
     }
 
-    pub fn heard_serial(&mut self, now: f64, t: f64, text: &str) {
+    /// `board`: the label of the board that printed it, when there are
+    /// several.
+    pub fn heard_serial(&mut self, now: f64, t: f64, text: &str, board: Option<&str>) {
         self.clock.arrived(now, t);
-        self.hear(t, Heard::Serial(text.to_string()));
+        self.hear(t, Heard::Serial(text.to_string(), board.map(str::to_string)));
     }
 
     /// The board took `text`, typed as `/type`'s `id`, at board time `t`.
@@ -1335,12 +1393,16 @@ impl Model {
                             .push(json!(["volts", line, round3(t), round3(volts)]));
                     }
                 }
-                Heard::Serial(text) => {
-                    self.serial.push_back((t, text.clone()));
+                Heard::Serial(text, board) => {
+                    self.serial.push_back((t, text.clone(), board.clone()));
                     while self.serial.len() > SERIAL_KEPT {
                         self.serial.pop_front();
                     }
-                    self.ops.push(json!(["serial", round3(t), text]));
+                    let mut op = json!(["serial", round3(t), text]);
+                    if let (Some(board), Some(op)) = (board, op.as_array_mut()) {
+                        op.push(json!(board));
+                    }
+                    self.ops.push(op);
                 }
                 Heard::Typed { text, id } => {
                     self.typed.push_back((t, text.clone(), id));
@@ -1543,7 +1605,10 @@ impl Model {
         let serial: Vec<Value> = self
             .serial
             .iter()
-            .map(|(t, text)| json!([round3(*t), text]))
+            .map(|(t, text, board)| match board {
+                Some(board) => json!([round3(*t), text, board]),
+                None => json!([round3(*t), text]),
+            })
             .collect();
         let typed: Vec<Value> = self
             .typed

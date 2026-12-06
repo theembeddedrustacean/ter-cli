@@ -110,6 +110,8 @@ fn span_us(file: &CheckFile, check: &Check, rec: &Recording) -> (u64, u64) {
         | What::DutyPct { window: w, .. }
         | What::SerialNumber { window: w, .. }
         | What::SerialCount { window: w, .. }
+        | What::SerialSame { window: w, .. }
+        | What::TurnsOnMs { window: w, .. }
         | What::Display { window: w, .. } => window(*w),
     }
 }
@@ -407,6 +409,8 @@ fn check_span(file: &CheckFile, check: &Check) -> String {
         | What::DutyPct { window, .. }
         | What::SerialNumber { window, .. }
         | What::SerialCount { window, .. }
+        | What::SerialSame { window, .. }
+        | What::TurnsOnMs { window, .. }
         | What::Display { window, .. } => words::span(file, *window, false),
     }
 }

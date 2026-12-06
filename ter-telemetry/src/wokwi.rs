@@ -602,6 +602,7 @@ pub fn serial_events(stdout: &[u8], serial_log: &[u8], end_ms: u64) -> Vec<Event
             kind: EventKind::Serial {
                 text: String::from_utf8_lossy(text).into_owned(),
                 span_us: (until - t) * 1_000,
+                board: None,
             },
         });
     }
@@ -612,6 +613,7 @@ pub fn serial_events(stdout: &[u8], serial_log: &[u8], end_ms: u64) -> Vec<Event
             kind: EventKind::Serial {
                 text: String::from_utf8_lossy(&serial_log[pos..]).into_owned(),
                 span_us: end_ms.saturating_sub(t) * 1_000,
+                board: None,
             },
         });
     }
@@ -1220,7 +1222,7 @@ Read\n[ter-clock] Executing step: @100\n[ter-clock] delay 1050ms\ning: 5\n";
         let serial: Vec<(u64, &str, u64)> = events
             .iter()
             .map(|e| match &e.kind {
-                EventKind::Serial { text, span_us } => (e.t_us, text.as_str(), *span_us),
+                EventKind::Serial { text, span_us, .. } => (e.t_us, text.as_str(), *span_us),
                 _ => unreachable!(),
             })
             .collect();

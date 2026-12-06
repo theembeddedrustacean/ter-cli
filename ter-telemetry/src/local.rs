@@ -491,6 +491,7 @@ impl Venue for Local {
                             kind: EventKind::Serial {
                                 text,
                                 span_us: now_us - from,
+                                board: None,
                             },
                         });
                     }
@@ -630,7 +631,7 @@ mod tests {
             .events
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::Serial { text, span_us } => Some((e.t_us, *span_us, text.as_str())),
+                EventKind::Serial { text, span_us, .. } => Some((e.t_us, *span_us, text.as_str())),
                 _ => None,
             })
             .collect();

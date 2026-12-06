@@ -227,6 +227,34 @@ pub struct Plan {
     /// The display parts the checks look at, board part ids: their
     /// pictures are recorded beside the nets.
     pub displays: Vec<String>,
+    /// A board with two programmed parts or more, which all take the same
+    /// program: each one's label and part id (`A`, `boardA`), from
+    /// pins.json's `boards`. Empty for one programmed part, `mcu`.
+    pub boards: Vec<(String, String)>,
+}
+
+impl Plan {
+    /// The programmed parts: each board's, or `mcu`.
+    pub fn programmed(&self) -> Vec<&str> {
+        if self.boards.is_empty() {
+            vec![self.mcu.as_str()]
+        } else {
+            self.boards.iter().map(|(_, p)| p.as_str()).collect()
+        }
+    }
+
+    /// Whether a serial `source` (`boardA:uart2`) is a programmed part's,
+    /// and, on a board with several, which one's label.
+    pub fn source_board(&self, source: &str) -> Option<Option<&str>> {
+        let part = source.split_once(':').map_or(source, |(p, _)| p);
+        if self.boards.is_empty() {
+            return (part == self.mcu).then_some(None);
+        }
+        self.boards
+            .iter()
+            .find(|(_, p)| p == part)
+            .map(|(l, _)| Some(l.as_str()))
+    }
 }
 
 /// One end of a wire, as `(part, pin)`.
@@ -289,16 +317,36 @@ pub fn plan(
         .filter(|p| p.get("firmware").is_some_and(|f| !f.is_null()))
         .filter_map(|p| p["id"].as_str())
         .collect();
-    let [mcu] = programmed[..] else {
-        return Err(WiringError::Programs(programmed.len()));
-    };
-    let wires = wires(&board)?;
-
     let pins: Value =
         serde_json::from_str(pins_json).map_err(|e| WiringError::BadPins(e.to_string()))?;
     let pins = pins
         .as_object()
         .ok_or_else(|| WiringError::BadPins("not a JSON object".into()))?;
+    // Two programmed parts or more are boards that run one program, when
+    // pins.json names each of them in `boards`.
+    let mut boards: Vec<(String, String)> = Vec::new();
+    let mcu = match programmed[..] {
+        [mcu] => mcu,
+        [_, _, ..] => {
+            if let Some(named) = pins.get("boards").and_then(Value::as_object) {
+                for (label, part) in named {
+                    if let Some(part) = part.as_str() {
+                        boards.push((label.clone(), part.to_string()));
+                    }
+                }
+            }
+            let mut have: Vec<&str> = boards.iter().map(|(_, p)| p.as_str()).collect();
+            let mut want = programmed.clone();
+            have.sort();
+            want.sort();
+            if have != want {
+                return Err(WiringError::Programs(programmed.len()));
+            }
+            programmed[0]
+        }
+        _ => return Err(WiringError::Programs(programmed.len())),
+    };
+    let wires = wires(&board)?;
     let on_board = |pin: &str, part: &str| {
         ids.contains(&part)
             .then_some(())
@@ -384,6 +432,7 @@ pub fn plan(
         buttons,
         ports: BTreeMap::new(),
         displays: Vec::new(),
+        boards,
     })
 }
 
@@ -464,7 +513,7 @@ pub fn wired(board_json: &str, plan: &Plan) -> Vec<String> {
     let mut nets: Vec<String> = Vec::new();
     for [a, b] in &wires {
         for (end, other) in [(a, b), (b, a)] {
-            if end.0 != plan.mcu || other.0 == end.0 || !ids.contains(&other.0.as_str()) {
+            if !plan.programmed().contains(&end.0.as_str()) || other.0 == end.0 || !ids.contains(&other.0.as_str()) {
                 continue;
             }
             if is_power(&end.1) {
@@ -993,28 +1042,28 @@ pub fn events(
     }
     // A board can print the same line on two ports at once (the boot
     // messages of an ESP on its UART and its USB serial): once is enough.
-    let prefix = format!("{}:", plan.mcu);
-    let mut seen: Vec<(u64, &str, &str)> = Vec::new();
+    // Two boards printing the same line are two lines.
+    let mut seen: Vec<(u64, &str, &str, Option<&str>)> = Vec::new();
     for (t_ms, source, line) in &answer.serial {
-        if source != &plan.mcu && !source.starts_with(&prefix) {
+        let Some(board) = plan.source_board(source) else {
             continue;
-        }
+        };
         let t_us = (t_ms.max(0.0) * 1_000.0) as u64;
         if t_us > end_ns / 1_000 {
             continue;
         }
-        if seen
-            .iter()
-            .any(|(t, s, l)| *t == t_us && *l == line.as_str() && *s != source.as_str())
-        {
+        if seen.iter().any(|(t, s, l, b)| {
+            *t == t_us && *l == line.as_str() && *s != source.as_str() && *b == board
+        }) {
             continue;
         }
-        seen.push((t_us, source, line));
+        seen.push((t_us, source, line, board));
         out.push(Event {
             t_us,
             kind: EventKind::Serial {
                 text: format!("{line}\n"),
                 span_us: SERIAL_SPAN_US,
+                board: board.map(str::to_string),
             },
         });
     }
@@ -1244,7 +1293,7 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
 /// rule [`events`] applies to a recording, for lines as they come.
 #[derive(Debug, Clone)]
 pub struct ProgramLines {
-    mcu: String,
+    plan: Plan,
     /// The last few lines let through: time in µs, source, text.
     seen: std::collections::VecDeque<(u64, String, String)>,
 }
@@ -1252,23 +1301,28 @@ pub struct ProgramLines {
 impl ProgramLines {
     pub fn new(plan: &Plan) -> Self {
         Self {
-            mcu: plan.mcu.clone(),
+            plan: plan.clone(),
             seen: Default::default(),
         }
+    }
+
+    /// The label of the board that printed a line from `source`, when the
+    /// board has several programmed parts.
+    pub fn board(&self, source: &str) -> Option<String> {
+        self.plan.source_board(source).flatten().map(str::to_string)
     }
 
     /// Whether to show this line: the programmed part's, and not the same
     /// line again from another of its ports.
     pub fn take(&mut self, t_ms: f64, source: &str, line: &str) -> bool {
-        if source != self.mcu && !source.starts_with(&format!("{}:", self.mcu)) {
+        let Some(board) = self.plan.source_board(source) else {
             return false;
-        }
+        };
         let t_us = (t_ms.max(0.0) * 1_000.0) as u64;
-        if self
-            .seen
-            .iter()
-            .any(|(t, s, l)| *t == t_us && l == line && s != source)
-        {
+        let part = |s: &str| s.split_once(':').map_or(s, |(p, _)| p).to_string();
+        if self.seen.iter().any(|(t, s, l)| {
+            *t == t_us && l == line && s != source && (board.is_none() || part(s) == part(source))
+        }) {
             return false;
         }
         if self.seen.len() == 64 {
@@ -1528,7 +1582,12 @@ impl Sim86 {
         let nets: Vec<&str> = self.plan.watch.iter().map(|w| w.net.as_str()).collect();
         let mut request = json!({
             "board": absolute(&self.board),
-            "firmware": {self.plan.mcu.as_str(): absolute(program)},
+            "firmware": self
+                .plan
+                .programmed()
+                .iter()
+                .map(|p| (p.to_string(), json!(absolute(program))))
+                .collect::<serde_json::Map<String, Value>>(),
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
@@ -2289,6 +2348,7 @@ mod tests {
             kind: EventKind::Serial {
                 text: text.into(),
                 span_us: 1_000,
+                board: None,
             },
         };
         assert_eq!(
