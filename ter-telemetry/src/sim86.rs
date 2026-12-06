@@ -1095,6 +1095,8 @@ pub enum LiveLine {
         net: String,
         level: u8,
         volts: Option<f64>,
+        /// Filled in behind the board: a busy net read in slices.
+        late: bool,
     },
     /// What a part the request names in `data_parts` shows (a display's
     /// pixels, a servo's angle), whole, at `t_ms` of simulated time: said
@@ -1112,7 +1114,12 @@ pub enum LiveLine {
     },
     /// How far the board is, `t_ns` of simulated time: said after each
     /// look at the board that finds it further on, pin change or not.
-    Time { t_ns: u64 },
+    /// `behind`: the shown nets still being read in slices, each with how
+    /// far it is said; their changes up to the board's time come later.
+    Time {
+        t_ns: u64,
+        behind: BTreeMap<String, u64>,
+    },
     /// The check's window, once its time is up: the shape a `run`
     /// answers with.
     Recording(Box<Answer>),
@@ -1191,6 +1198,7 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
             net: text("net")?,
             level: u8::from(v.get("level")?.as_u64()? != 0),
             volts: v.get("volts").and_then(Value::as_f64),
+            late: v.get("late").and_then(Value::as_bool).unwrap_or(false),
         }),
         Some("serial") => Some(LiveLine::Serial {
             t_ms: v.get("t_ms")?.as_f64()?,
@@ -1199,6 +1207,15 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
         }),
         Some("time") => Some(LiveLine::Time {
             t_ns: v.get("t_ns")?.as_u64()?,
+            behind: v
+                .get("behind")
+                .and_then(Value::as_object)
+                .map(|nets| {
+                    nets.iter()
+                        .filter_map(|(net, t)| Some((net.clone(), t.as_u64()?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }),
         Some("recording") => serde_json::from_value(v)
             .ok()
@@ -2627,7 +2644,8 @@ mod tests {
                 t_ns: 1_513_000,
                 net: "mcu.D13".into(),
                 level: 1,
-                volts: None
+                volts: None,
+                late: false
             })
         );
         assert_eq!(
@@ -2636,13 +2654,32 @@ mod tests {
                 t_ns: 0,
                 net: "mcu.A0".into(),
                 level: 0,
-                volts: Some(1.65)
+                volts: Some(1.65),
+                late: false
+            })
+        );
+        assert_eq!(
+            live_line(r#"{"ev": "pin", "t_ns": 7, "net": "mcu.D15", "level": 1, "late": true}"#),
+            Some(LiveLine::Pin {
+                t_ns: 7,
+                net: "mcu.D15".into(),
+                level: 1,
+                volts: None,
+                late: true
             })
         );
         assert_eq!(
             live_line(r#"{"ev": "time", "t_ns": 2500000000}"#),
             Some(LiveLine::Time {
-                t_ns: 2_500_000_000
+                t_ns: 2_500_000_000,
+                behind: BTreeMap::new()
+            })
+        );
+        assert_eq!(
+            live_line(r#"{"ev": "time", "t_ns": 9, "behind": {"mcu.D15": 4}}"#),
+            Some(LiveLine::Time {
+                t_ns: 9,
+                behind: BTreeMap::from([("mcu.D15".to_string(), 4)])
             })
         );
         assert_eq!(live_line(r#"{"ev": "time", "t_ns": "soon"}"#), None);

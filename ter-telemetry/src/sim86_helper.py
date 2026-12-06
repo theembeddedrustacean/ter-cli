@@ -134,12 +134,13 @@ TAIL_NS = 300_000_000
 # A look at a busy net comes back as a summary once its window holds more
 # than sim86 gives edge by edge (a pin toggled at 1 kHz does within half a
 # second): the net is then read on in slices of its own, each cut to hold
-# about EDGES_PER_SLICE edges and at most CATCH_UP_NS long, for at most
-# CATCH_UP_S of wall clock between two looks and CATCH_UP_READS reads a
-# slice. A net more than BEHIND_NS behind the looks skips on to there.
+# about EDGES_PER_SLICE edges and at most CATCH_UP_NS long, CATCH_UP_READS
+# reads a slice, beside the looks (Catcher). A net more than BEHIND_NS
+# behind the looks skips on to there.
 CATCH_UP_NS = 1_000_000_000
-CATCH_UP_S = 0.3
 CATCH_UP_READS = 16
+# A run over on its own waits this long at most for those nets.
+DRAIN_S = 5.0
 BEHIND_NS = 3_000_000_000
 
 # How long what sim86's catalog says of a part is kept beside the helper.
@@ -235,6 +236,8 @@ class Reader:
         self.max_reads = max_reads
         # In time order: ("edges", a, b, trace) or ("lost", a, b, changes).
         self.pieces = []
+        # Where its reads ran out, if they did: nothing past it was read.
+        self.ran_out = None
         # Read in full up to here.
         self.read_to = 0
 
@@ -321,6 +324,8 @@ class Reader:
         if b <= a:
             return
         if self.reads >= self.max_reads:
+            if self.ran_out is None:
+                self.ran_out = a
             self.lose(a, b, None)
             return
         trace = self.window(a, b)
@@ -1357,16 +1362,48 @@ class Looks:
             yield look["snapshot"], look["at"]
 
 
+class Said:
+    """The time line said last, and the pins said against it: a pin at or
+    before it was read on in slices after the time went past it, and says
+    it is late."""
+
+    def __init__(self):
+        self.t_ns = 0
+        self.lock = threading.Lock()
+
+    def time(self, t_ns, behind):
+        """The board is at `t_ns`; `behind` is how far each shown net still
+        being read is heard, so ter holds those nets there."""
+        with self.lock:
+            if t_ns <= self.t_ns:
+                return
+            self.t_ns = t_ns
+            event = {"ev": "time", "t_ns": t_ns}
+            if behind:
+                event["behind"] = behind
+            say(event)
+
+    def pin(self, event):
+        with self.lock:
+            if event["t_ns"] <= self.t_ns:
+                event["late"] = True
+            say(event)
+
+
 class Tail:
     """One net of a running board: each look says what changed since the
     last one. A stretch too busy to come back edge by edge in a look is
-    read on in slices (catch_up), so every change is said, in time order.
+    read on in slices (Catcher), so every change is said, in time order.
     A quiet tail says nothing: it keeps the levels for the net's volts to
-    carry."""
+    carry. The looks and the slices change it under its lock."""
 
-    def __init__(self, pin, quiet=False, run=None):
+    def __init__(self, pin, quiet=False, run=None, times=None):
         self.pin = pin
         self.run = run
+        self.times = times or Said()
+        self.lock = threading.Lock()
+        # Its run is over or reset: nothing more is said.
+        self.gone = False
         # Said up to here.
         self.to_ns = 0
         # How far the looks say the net is recorded: what is past to_ns
@@ -1374,6 +1411,8 @@ class Tail:
         self.want = 0
         # The net's changes a ns in the last slice read; None before one.
         self.rate = None
+        # Its last slice was too busy to say edge by edge.
+        self.dense = False
         self.last_ns = -1
         self.level = None
         self.begun = False
@@ -1384,8 +1423,13 @@ class Tail:
     def said(self, t, level):
         if self.quiet:
             self.changes.append((t, level))
-        else:
-            say({"ev": "pin", "t_ns": t, "net": self.pin, "level": level})
+        elif not self.gone:
+            self.times.pin({"ev": "pin", "t_ns": t, "net": self.pin, "level": level})
+
+    def close(self):
+        """Nothing more is said, once a slice being read is in."""
+        with self.lock:
+            self.gone = True
 
     def level_at(self, t):
         """The level the net had at `t`, as far as the looks said; None
@@ -1406,6 +1450,10 @@ class Tail:
         del self.changes[:keep]
 
     def take(self, trace):
+        with self.lock:
+            self.took(trace)
+
+    def took(self, trace):
         to_ns = int(trace.get("toNs") or 0)
         need = max(0, self.to_ns - OVERLAP_NS)
         exact = (
@@ -1438,29 +1486,55 @@ class Tail:
     def behind(self):
         return self.to_ns < self.want
 
-    def catch_up(self, until):
-        """Read on from to_ns towards what the looks reached, a slice at a
-        time, until it is all said or the wall clock is at `until`."""
-        if self.want - self.to_ns > BEHIND_NS:
-            # Too far behind to catch up: on from close to the looks, the
-            # level there read with the next slice.
-            self.to_ns = self.last_ns = self.want - CATCH_UP_NS
-            self.level = None
-        while self.behind() and time.monotonic() < until:
+    def slice(self):
+        """Read on from to_ns towards what the looks reached, one slice.
+        The read is outside the lock: the looks go on meanwhile, and what
+        they said is not said again."""
+        with self.lock:
+            if self.gone or not self.behind():
+                return
+            if self.want - self.to_ns > BEHIND_NS:
+                # Too far behind to catch up: on from close to the looks,
+                # the level there read with the next slice.
+                self.to_ns = self.last_ns = self.want - CATCH_UP_NS
+                self.level = None
             a = self.to_ns
             span = CATCH_UP_NS
-            if self.rate:
+            if self.rate and not self.dense:
                 span = min(span, max(MIN_SLICE_NS, int(EDGES_PER_SLICE / self.rate)))
             b = min(self.want, a + span)
-            reader = Reader(self.run, self.pin, b, CATCH_UP_READS)
-            try:
-                reader.read(a, b)
-                got = reader.joined()
-            except Exception:  # noqa: BLE001 - a slice not read is skipped
-                self.to_ns = b
+        reader = Reader(self.run, self.pin, b, CATCH_UP_READS)
+        try:
+            reader.read(a, b)
+            if reader.ran_out is not None and reader.ran_out > a:
+                # Busier than its rate said: what was read is said, the
+                # next slice reads on from there.
+                b = reader.ran_out
+                reader.pieces = [p for p in reader.pieces if p[1] < b]
+            got = reader.joined()
+        except Exception:  # noqa: BLE001 - a slice not read is skipped
+            got = None
+        with self.lock:
+            if self.gone:
+                return
+            if got is None:
+                if self.to_ns == a:
+                    self.level = None
+                self.to_ns = max(self.to_ns, b)
+                return
+            changes = len(got.get("edges") or []) + sum(c or 0 for _, _, c in got.get("lost") or [])
+            self.rate = changes / (b - a) if changes else None
+            # A slice denser than the recording reads edge by edge is not
+            # said either, as it would flood ter: lost to the live view,
+            # its level read again after it, and the next slice wide.
+            self.dense = changes >= DENSE_MIN and changes * 1_000_000 > DENSE_PER_MS * (b - a)
+            if self.dense:
                 self.level = None
-                continue
-            level = got.get("initial")
+                self.last_ns = max(self.last_ns, b)
+                self.to_ns = max(self.to_ns, b)
+                return
+            # The level at a is news only while nothing past a was said.
+            level = got.get("initial") if self.to_ns == a else None
             if not self.begun and level is not None:
                 self.begun = True
                 self.said(a, level)
@@ -1468,18 +1542,124 @@ class Tail:
             elif level is not None and self.level is None:
                 self.level = level
                 self.said(a, level)
-            changes = 0
             for t, new in got.get("edges") or []:
-                changes += 1
                 if t <= self.last_ns:
                     continue
                 self.last_ns = t
                 if new != self.level:
                     self.level = new
                     self.said(t, new)
-            changes += sum(c or 0 for _, _, c in got.get("lost") or [])
-            self.rate = changes / (b - a) if changes else None
-            self.to_ns = b
+            self.to_ns = max(self.to_ns, b)
+
+
+class Catcher(threading.Thread):
+    """Reads the nets too busy for a look on, a slice at a time, most
+    behind first, beside the looks: a net being caught up never holds a
+    look back, and a shown one never holds the time."""
+
+    def __init__(self, tails):
+        super().__init__(daemon=True)
+        self.tails = tails
+        self.done = threading.Event()
+        self.kick = threading.Event()
+
+    def run(self):
+        while not self.done.is_set():
+            behind = sorted((t for t in self.tails.values() if t.behind()), key=lambda t: t.to_ns)
+            if not behind:
+                self.kick.wait(POLL_S)
+                self.kick.clear()
+                continue
+            for tail in behind:
+                if self.done.is_set():
+                    break
+                tail.slice()
+
+    def drain(self, limit_s):
+        """Until every net is said up to where the looks reached, or for
+        `limit_s` at most."""
+        until = time.monotonic() + limit_s
+        self.kick.set()
+        while time.monotonic() < until and any(t.behind() for t in self.tails.values()):
+            time.sleep(0.02)
+
+    def close(self):
+        """Its tails say nothing more, once a slice being read is in."""
+        self.done.set()
+        self.kick.set()
+        for tail in self.tails.values():
+            tail.close()
+
+
+class Recorder(threading.Thread):
+    """Reads the watched nets' recording beside the looks, as the board
+    makes it, while sim86 still holds every piece, and a little behind the
+    board; says what it read so far, so ter can end the run once its
+    checks are decided, and the whole of it once it is in."""
+
+    def __init__(self, run, watch, end_ns, mine, shows):
+        super().__init__(daemon=True)
+        self.sim = run
+        self.watch = watch
+        self.end_ns = end_ns
+        self.mine = mine
+        self.shows = shows
+        self.readers = {pin: Reader(run, pin, end_ns) for pin in watch}
+        self.cond = threading.Condition()
+        self.ready = 0
+        self.done = False
+        # What stopped it, raised where the looks are.
+        self.error = None
+
+    def offer(self, ready):
+        """The board is recorded up to `ready`."""
+        with self.cond:
+            if ready > self.ready:
+                self.ready = ready
+                self.cond.notify()
+
+    def run(self):
+        read_to = 0
+        read_at = time.monotonic()
+        while True:
+            with self.cond:
+                while not self.done:
+                    ready = min(self.end_ns, self.ready)
+                    wall = time.monotonic()
+                    if ready > read_to and (
+                        ready >= self.end_ns or ready - read_to >= READ_AHEAD_NS or wall - read_at >= PART_EVERY_S
+                    ):
+                        break
+                    self.cond.wait(POLL_S)
+                if self.done:
+                    return
+            try:
+                for reader in self.readers.values():
+                    reader.upto(ready)
+                pins = {pin: reader.joined() for pin, reader in self.readers.items()}
+                if ready < self.end_ns:
+                    # So ter can judge what is in, and end the run once
+                    # its checks are decided.
+                    said = recording(self.sim, self.watch, ready, pins, "part", self.mine, self.shows)
+                else:
+                    said = recording(self.sim, self.watch, self.end_ns, pins, mine=self.mine, shows=self.shows)
+            except Exception as e:  # noqa: BLE001 - raised where the looks are
+                self.error = e
+                return
+            with self.cond:
+                if self.done:
+                    return
+                say(said)
+            read_to = ready
+            read_at = time.monotonic()
+            if read_to >= self.end_ns:
+                return
+
+    def close(self):
+        """Nothing more is said, once a read under way is in."""
+        with self.cond:
+            self.done = True
+            self.cond.notify()
 
 
 class Volts:
@@ -1683,17 +1863,19 @@ def live(request):
         run.resume()
 
         def fresh():
-            tails = {pin: Tail(pin, quiet=pin in analog, run=run) for pin in observed}
+            said = Said()
+            tails = {pin: Tail(pin, quiet=pin in analog, run=run, times=said) for pin in observed}
             volts = {pin: Volts(tails[pin]) for pin in observed if pin in analog}
-            return tails, volts, {pin: Reader(run, pin, end_ns) for pin in watch}
+            catcher = Catcher(tails)
+            catcher.start()
+            recorder = Recorder(run, watch, end_ns, told.worker.mine, shows)
+            if watch:
+                recorder.start()
+            return said, tails, volts, catcher, recorder
 
-        tails, volts, readers = fresh()
+        said, tails, volts, catcher, recorder = fresh()
         looks = Looks(run)
-        read_to = 0
-        read_at = time.monotonic()
-        recorded = False
         now_ns = 0
-        time_said = 0
         looked = time.monotonic()
         while True:
             # A look every POLL_S, whatever the last one took.
@@ -1704,6 +1886,8 @@ def live(request):
                 break
             reset = told.take_reset()
             if reset is not None:
+                catcher.close()
+                recorder.close()
                 told.detach()
                 try:
                     run.stop()
@@ -1726,14 +1910,10 @@ def live(request):
                 lines.follow(run)
                 shows.follow(run)
                 run.resume()
-                tails, volts, readers = fresh()
+                said, tails, volts, catcher, recorder = fresh()
                 # The old run's looks still out are left to it.
                 looks = Looks(run)
-                read_to = 0
-                read_at = time.monotonic()
-                recorded = False
                 now_ns = 0
-                time_said = 0
                 looked = time.monotonic()
                 continue
             try:
@@ -1757,11 +1937,9 @@ def live(request):
                                 net = volts.get(wire.get("id"))
                                 if net is not None and isinstance(wire.get("analog"), dict):
                                     net.take(wire["analog"])
-                        # The nets too busy for a look, most behind first.
-                        until = time.monotonic() + CATCH_UP_S
-                        for tail in sorted(tails.values(), key=lambda t: t.to_ns):
-                            if tail.behind():
-                                tail.catch_up(until)
+                        # The nets too busy for a look are read on beside it.
+                        if any(tail.behind() for tail in tails.values()):
+                            catcher.kick.set()
                     # How far the board is: the watched nets' looks, so a
                     # shown net that never comes back holds nothing up.
                     if watch:
@@ -1772,32 +1950,17 @@ def live(request):
                             now_ns = board_ns
                     else:
                         now_ns = run.status().time_ns
-                    # Not past a net still being read in slices, so no
-                    # change is said after a time later than it.
-                    now_ns = min([now_ns] + [t.to_ns for t in tails.values() if t.behind()])
+                    # A shown net still being read holds nothing up: ter is
+                    # told how far it is heard, and its changes said after
+                    # this time are late.
                     looked = wall
-                    if now_ns > time_said:
-                        say({"ev": "time", "t_ns": now_ns})
-                        time_said = now_ns
+                    said.time(now_ns, {pin: t.to_ns for pin, t in tails.items()
+                                       if pin not in watch and not t.quiet and t.to_ns < now_ns})
                 lines.heard(run)
-                # The recording is read as the board makes it, while sim86
-                # still holds every piece, and a little behind the board.
-                ready = min(end_ns, now_ns - TAIL_NS)
-                wall = time.monotonic()
-                if not recorded and run.ended is None and ready > read_to and (
-                    ready >= end_ns or ready - read_to >= READ_AHEAD_NS or wall - read_at >= PART_EVERY_S
-                ):
-                    for reader in readers.values():
-                        reader.upto(ready)
-                    read_to = ready
-                    read_at = wall
-                    if read_to < end_ns:
-                        # So ter can judge what is in, and end the run
-                        # once its checks are decided.
-                        say(recording(run, watch, read_to, {pin: r.joined() for pin, r in readers.items()}, "part", told.worker.mine, shows))
-                if not recorded and run.ended is None and read_to >= end_ns:
-                    say(recording(run, watch, end_ns, {pin: reader.joined() for pin, reader in readers.items()}, mine=told.worker.mine, shows=shows))
-                    recorded = True
+                if run.ended is None:
+                    recorder.offer(now_ns - TAIL_NS)
+                if recorder.error is not None:
+                    raise recorder.error
             except Exception:
                 # A run that ended, or was stopped, under a request is an
                 # ended run.
@@ -1805,6 +1968,12 @@ def live(request):
                     raise
             if run.ended is not None:
                 break
+        if not told.stop.is_set():
+            # A run over on its own: the nets still being read are said to
+            # its end first.
+            catcher.drain(DRAIN_S)
+        catcher.close()
+        recorder.close()
         ended = run.ended
         if told.stop.is_set():
             reason = "stopped"
@@ -1818,6 +1987,11 @@ def live(request):
         return {"run": run.id}
     finally:
         # Nothing of the run is said after its end, or after the answer.
+        try:
+            catcher.close()
+            recorder.close()
+        except NameError:
+            pass
         lines.leave()
         shows.leave()
         try:

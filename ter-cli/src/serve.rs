@@ -330,7 +330,8 @@ async fn handle(
     // Taken with the turn, so two runs asked for at once cannot both find
     // none to stop.
     let before = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(before) = before.filter(|live| !live.ended()) {
+    // One over that still plays out its end is shown to its end at once.
+    if let Some(before) = before {
         before.stop("replaced");
         let _ = tokio::time::timeout(REPLACE_PATIENCE, before.over()).await;
     }
@@ -460,7 +461,7 @@ async fn handle(
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .replace(live);
-                                    if let Some(before) = before.filter(|live| !live.ended()) {
+                                    if let Some(before) = before {
                                         before.stop("replaced");
                                     }
                                     Err(answer)

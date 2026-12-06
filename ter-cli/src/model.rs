@@ -589,6 +589,8 @@ pub struct Clock {
     last: Option<f64>,
     /// The board time it is held at, while paused or restarting.
     held: Option<f64>,
+    /// The board time it plays out to, once the run is over.
+    ending: Option<f64>,
 }
 
 impl Default for Clock {
@@ -602,6 +604,7 @@ impl Default for Clock {
             late: VecDeque::new(),
             last: None,
             held: None,
+            ending: None,
         }
     }
 }
@@ -663,6 +666,12 @@ impl Clock {
         self.arrived(now, t);
     }
 
+    /// Something of board time `t` arrived, filled in late or on a line
+    /// too fast to time: it does not set the playout delay.
+    pub fn seen(&mut self, t: f64) {
+        self.latest = self.latest.max(t);
+    }
+
     /// Something of board time `t` arrived at `now`: how late it is sets
     /// the playout delay.
     pub fn arrived(&mut self, now: f64, t: f64) {
@@ -706,7 +715,11 @@ impl Clock {
             return;
         };
         let dt = (now - last).max(0.0) * 1000.0;
-        let step = if let Some(at) = self.held {
+        let step = if let Some(end) = self.ending {
+            // Over: what was heard plays out at the board's speed, a
+            // little faster, to its end.
+            (end - self.shown).clamp(0.0, dt * self.speed() * CATCH_UP)
+        } else if let Some(at) = self.held {
             // Held: shown runs on to where the board stopped, and stops.
             (at - self.shown).clamp(0.0, dt)
         } else {
@@ -723,9 +736,23 @@ impl Clock {
         self.shown = (self.shown + step).min(self.complete).max(self.shown);
     }
 
-    /// The run is over: everything heard is shown.
+    /// The run is over: what was heard plays out to its end, at most
+    /// board time `upto`.
+    pub fn finish(&mut self, upto: f64) {
+        let end = self.complete.max(self.latest).max(upto);
+        self.complete = end;
+        self.ending = Some(end);
+    }
+
+    /// Whether the run is over and all of it shown.
+    pub fn finished(&self) -> bool {
+        self.ending.is_some_and(|end| self.shown >= end)
+    }
+
+    /// The run is over: everything heard is shown, at once.
     pub fn end(&mut self) {
         self.shown = self.shown.max(self.complete).max(self.latest);
+        self.ending = Some(self.shown);
         self.held = Some(self.shown);
     }
 }
@@ -765,6 +792,9 @@ struct Line {
     edges: VecDeque<(f64, u8)>,
     summary: Option<Value>,
     fast: bool,
+    /// When it went fast: its changes up to then are sent, so the level
+    /// the page holds until its first summary is the one it is at.
+    fast_at: f64,
     /// The bucket of board time being counted, from its start.
     bucket: f64,
     count: usize,
@@ -772,6 +802,29 @@ struct Line {
     high_ms: f64,
     /// When the level last changed, in this bucket.
     since: f64,
+    /// How far it is heard, while the producer is behind on it (a busy
+    /// net read in slices); `None` while it is up with the board.
+    heard_to: Option<f64>,
+    /// The bucket its changes are counted in as they are heard, and how
+    /// many it holds; whether the bucket before was fast.
+    heard_bucket: f64,
+    heard_count: usize,
+    heard_fast: bool,
+}
+
+impl Line {
+    /// A change heard at `t`: whether the line is fast as it is heard.
+    fn heard(&mut self, t: f64) -> bool {
+        let bucket = (t / BUCKET_MS).floor() * BUCKET_MS;
+        if bucket > self.heard_bucket {
+            self.heard_fast = (bucket - self.heard_bucket - BUCKET_MS).abs() < 1e-6
+                && self.heard_count > FAST_EDGES;
+            self.heard_bucket = bucket;
+            self.heard_count = 0;
+        }
+        self.heard_count += 1;
+        self.heard_fast || self.heard_count > FAST_EDGES
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -826,6 +879,8 @@ pub struct Model {
     /// changes a line keeps; `None` keeps none.
     keep: Option<(PathBuf, u64)>,
     record: Option<edges::Record>,
+    /// Why the run ended, while what was heard still plays out.
+    ending: Option<(String, String)>,
 }
 
 impl Model {
@@ -859,6 +914,7 @@ impl Model {
             tx,
             keep: None,
             record: None,
+            ending: None,
         };
         model.clear();
         model
@@ -918,6 +974,7 @@ impl Model {
     /// The state as the epoch starts: nothing heard, inputs at their starts.
     fn clear(&mut self) {
         self.clock = Clock::default();
+        self.ending = None;
         self.heard.clear();
         self.ops.clear();
         self.ring.clear();
@@ -958,12 +1015,28 @@ impl Model {
     }
 
     /// A level (and on an analog line, volts) on net `net` at board time
-    /// `t`, heard at wall time `now`. A net not shown is left out.
-    pub fn heard_edge(&mut self, now: f64, net: &str, t: f64, level: u8, volts: Option<f64>) {
+    /// `t`, heard at wall time `now`; `late` when the producer filled it
+    /// in behind the board (a busy net read in slices). A net not shown
+    /// is left out. A late change, or one of a line too fast to time,
+    /// does not set the playout delay.
+    pub fn heard_edge(
+        &mut self,
+        now: f64,
+        net: &str,
+        t: f64,
+        level: u8,
+        volts: Option<f64>,
+        late: bool,
+    ) {
         let Some(line) = self.manifest.lines.get(net).cloned() else {
             return;
         };
-        self.clock.arrived(now, t);
+        let fast = self.lines.get_mut(&line).is_some_and(|l| l.heard(t));
+        if late || fast {
+            self.clock.seen(t);
+        } else {
+            self.clock.arrived(now, t);
+        }
         if let Some(volts) = volts {
             self.hear(
                 t,
@@ -979,6 +1052,20 @@ impl Model {
     /// Everything up to board time `t` has been heard.
     pub fn heard_time(&mut self, now: f64, t: f64) {
         self.clock.report(now, t);
+    }
+
+    /// The nets the producer is behind on, each with how far it is heard;
+    /// every other line is up with the board. A line behind is summed up
+    /// only as far as it is heard, and its changes are let in as they
+    /// come, at their own times.
+    pub fn heard_behind(&mut self, behind: &BTreeMap<String, f64>) {
+        let to: BTreeMap<String, f64> = behind
+            .iter()
+            .filter_map(|(net, t)| Some((self.manifest.lines.get(net)?.clone(), *t)))
+            .collect();
+        for (name, line) in self.lines.iter_mut() {
+            line.heard_to = to.get(name).copied();
+        }
     }
 
     pub fn heard_serial(&mut self, now: f64, t: f64, text: &str) {
@@ -1129,26 +1216,57 @@ impl Model {
         self.hear(at_ms, Heard::Scored(scored));
     }
 
-    /// The run is over: everything heard is shown at once.
+    /// The producer is done: the run is over. A running board's last
+    /// stretch, heard but not shown yet, plays out at its speed first,
+    /// and the run is `ended` (its score with it) once the shown clock is
+    /// at its end; one the learner stopped, or that was not running,
+    /// ends at once.
     pub fn ended(&mut self, reason: &str, detail: &str) {
+        if self.run.status == "ended" || self.ending.is_some() {
+            return;
+        }
+        // Nothing more comes: every line is heard to the end.
+        for line in self.lines.values_mut() {
+            line.heard_to = None;
+        }
         // The window's score can be past the last board time heard.
-        if let Some((t, _, _)) = self.heard.last() {
-            self.clock.latest = self.clock.latest.max(*t);
+        let upto = self.heard.last().map_or(0.0, |(t, _, _)| *t);
+        self.clock.finish(upto);
+        self.ending = Some((reason.to_string(), detail.to_string()));
+        if self.run.status != "running" || matches!(reason, "user-stop" | "replaced") {
+            self.end_now();
+        } else {
+            self.flush();
+        }
+    }
+
+    /// Whether the run is over and its last stretch still plays out.
+    pub fn finishing(&self) -> bool {
+        self.ending.is_some() && self.run.status != "ended"
+    }
+
+    /// End the run now: what is left of it is shown at once.
+    pub fn end_now(&mut self) {
+        let Some((reason, detail)) = self.ending.clone() else {
+            return;
+        };
+        if self.run.status == "ended" {
+            return;
         }
         self.clock.end();
         self.release_upto(f64::INFINITY);
         self.roll_lines(self.clock.shown);
         self.push_clock(true);
         self.run.status = "ended";
-        self.run.reason = Some(reason.to_string());
-        self.run.detail = Some(detail.to_string());
+        self.run.reason = Some(reason);
+        self.run.detail = Some(detail);
         self.run.pause_ends_at = None;
         self.set_run();
         self.flush();
     }
 
     /// Move the shown clock on to `now`, let what it passed into the
-    /// state, and send the diff.
+    /// state, and send the diff; a run over ends once all of it is shown.
     pub fn tick(&mut self, now: f64) {
         if self.run.status != "ended" {
             self.clock.advance(now);
@@ -1156,6 +1274,9 @@ impl Model {
             self.release_upto(shown);
             self.roll_lines(shown);
             self.push_clock(false);
+            if self.clock.finished() {
+                self.end_now();
+            }
         }
         self.flush();
     }
@@ -1250,8 +1371,11 @@ impl Model {
         }
         if !line.fast && line.count > FAST_EDGES {
             line.fast = true;
+            line.fast_at = t;
         }
-        if !line.fast {
+        // The change that makes it fast is sent, with any at the same
+        // time: a zero-length pulse is never cut in two.
+        if !line.fast || t <= line.fast_at {
             line.sent = Some(level);
             line.edges.push_back((t, level));
             self.ops.push(json!(["edge", name, round3(t), level]));
@@ -1259,8 +1383,12 @@ impl Model {
     }
 
     fn roll_lines(&mut self, upto: f64) {
-        let names: Vec<String> = self.lines.keys().cloned().collect();
-        for name in names {
+        let names: Vec<(String, f64)> = self
+            .lines
+            .iter()
+            .map(|(name, l)| (name.clone(), upto.min(l.heard_to.unwrap_or(upto))))
+            .collect();
+        for (name, upto) in names {
             self.roll_line(&name, upto);
         }
         let from = upto - HISTORY_MS;

@@ -235,10 +235,18 @@ fn replay(tape: &Tape) -> Replayed {
                 net,
                 level,
                 volts,
+                late,
             }) => out
                 .model
-                .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts),
-            Some(LiveLine::Time { t_ns }) => out.model.heard_time(now, t_ns as f64 / 1e6),
+                .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts, late),
+            Some(LiveLine::Time { t_ns, behind }) => {
+                out.model.heard_time(now, t_ns as f64 / 1e6);
+                let behind = behind
+                    .into_iter()
+                    .map(|(net, t)| (net, t as f64 / 1e6))
+                    .collect();
+                out.model.heard_behind(&behind);
+            }
             Some(LiveLine::Serial { t_ms, line, .. }) => out.model.heard_serial(now, t_ms, &line),
             Some(LiveLine::Data { part, t_ms, state }) => {
                 out.model.heard_part(now, &part, t_ms, state)
@@ -260,8 +268,17 @@ fn replay(tape: &Tape) -> Replayed {
             }
             Some(LiveLine::Ended { reason }) => {
                 out.model.ended(&reason, "");
-                out.shown.push(out.model.clock.shown());
-                drain(&mut out, &mut rx);
+                // What was heard plays out to its end, as live.rs ticks it.
+                while out.model.run.status != "ended" {
+                    wall += 0.033;
+                    let seq = out.model.seq;
+                    out.model.tick(wall);
+                    out.shown.push(out.model.clock.shown());
+                    drain(&mut out, &mut rx);
+                    if out.model.seq != seq {
+                        out.states.push(out.model.state());
+                    }
+                }
                 out.states.push(out.model.state());
             }
             other => panic!("unexpected line {other:?}: {line}"),
@@ -633,12 +650,12 @@ fn a_fast_line_is_sent_as_summaries_and_its_edges_again_once_slow() {
     let mut t = 0.0;
     while t < 3000.0 {
         if t < 1000.0 {
-            model.heard_edge(wall, "mcu.D13", t, 1, None);
-            model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None);
+            model.heard_edge(wall, "mcu.D13", t, 1, None, false);
+            model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None, false);
             t += 1.0;
         } else {
-            model.heard_edge(wall, "mcu.D13", t, 1, None);
-            model.heard_edge(wall, "mcu.D13", t + 250.0, 0, None);
+            model.heard_edge(wall, "mcu.D13", t, 1, None, false);
+            model.heard_edge(wall, "mcu.D13", t + 250.0, 0, None, false);
             t += 500.0;
         }
         model.heard_time(wall, t);
@@ -690,8 +707,8 @@ fn a_fast_lines_changes_are_kept_on_disk_up_to_the_shown_time() {
     // 1 kHz, 25% high, for 2 s of board time, all heard at once.
     for i in 0..2000 {
         let t = f64::from(i);
-        model.heard_edge(0.0, "mcu.D13", t, 1, None);
-        model.heard_edge(0.0, "mcu.D13", t + 0.25, 0, None);
+        model.heard_edge(0.0, "mcu.D13", t, 1, None, false);
+        model.heard_edge(0.0, "mcu.D13", t + 0.25, 0, None, false);
     }
     model.heard_time(0.0, 2000.0);
     let mut wall = 0.0;
@@ -823,7 +840,7 @@ fn a_matrix_state_is_a_picture_of_rows() {
     model.heard_part(0.1, "u1", 100.0, checker.clone());
     model.heard_part(0.2, "u1", 200.0, checker.clone());
     model.heard_part(0.3, "u1", 300.0, dark);
-    model.ended("stopped", "");
+    model.ended("user-stop", "");
     let mut displays = 0;
     while let Ok(event) = rx.try_recv() {
         let diff: Value = serde_json::from_str(&event.data).unwrap();
@@ -847,7 +864,7 @@ fn the_checks_inputs_are_marked_by_check_and_the_pages_by_learner() {
     model.heard_control(&press, 100.0, None);
     model.pending("mcu.button", "c1", value);
     model.heard_control(&release, 200.0, Some("c1".into()));
-    model.ended("stopped", "");
+    model.ended("user-stop", "");
     let marks = model.state()["marks"].clone();
     assert_eq!(marks.as_array().unwrap().len(), 1);
     assert_eq!(marks[0]["by"], "check");
@@ -864,4 +881,243 @@ fn the_checks_inputs_are_marked_by_check_and_the_pages_by_learner() {
         }
     }
     assert_eq!(by, ["check", "learner"]);
+}
+
+fn ops_of(rx: &mut broadcast::Receiver<ModelEvent>) -> Vec<Value> {
+    let mut ops = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        ops.extend(diff["ops"].as_array().cloned().unwrap_or_default());
+    }
+    ops
+}
+
+/// A board heard well ahead of what is shown when its run ends: the
+/// shown clock plays the rest out at the board's speed (a little faster),
+/// never jumps, and the run is `ended`, its score with it, only at the end.
+#[test]
+fn an_end_with_the_playout_behind_plays_out_to_the_end_at_board_speed() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    // A 1 Hz blink, heard in bursts a second apart: the playout grows.
+    while wall < 2.0 {
+        wall += 0.033;
+        let t = wall * 1000.0;
+        if ((wall * 1000.0) as u64) % 1000 < 33 {
+            model.heard_time(wall, t);
+            model.heard_edge(
+                wall,
+                "mcu.D13",
+                t,
+                u8::from(t as u64 % 2000 < 1000),
+                None,
+                false,
+            );
+        }
+        model.tick(wall);
+    }
+    // All of the 2 s run is heard, then it is over.
+    model.heard_time(wall, 2000.0);
+    model.scored(&json!({"check_status": "pass", "verdicts": []}), 2000.0);
+    let before = model.clock.shown();
+    assert!(before < 1700.0, "shown {before}");
+    model.ended("checked", "");
+    let speed = model.clock.speed();
+    let mut ops = ops_of(&mut rx);
+    assert!(
+        !ops.iter().any(|o| o[0] == "run" || o[0] == "scored"),
+        "ended at once"
+    );
+    let mut last = before;
+    let mut ended_at = None;
+    while model.run.status != "ended" {
+        wall += 0.033;
+        model.tick(wall);
+        let shown = model.clock.shown();
+        assert!(shown >= last, "{last} then {shown}");
+        assert!(
+            shown - last <= 33.0 * speed * CATCH_UP + 1e-6,
+            "jumped {last} -> {shown}"
+        );
+        last = shown;
+        let now = ops_of(&mut rx);
+        if model.run.status == "ended" {
+            ended_at = Some(shown);
+            assert!(now.iter().any(|o| o[0] == "scored"));
+            assert!(
+                now.iter()
+                    .any(|o| o[0] == "run" && o[1]["status"] == "ended")
+            );
+        } else {
+            assert!(!now.iter().any(|o| o[0] == "scored" || o[0] == "run"));
+            assert_eq!(model.state()["run"]["status"], "running");
+        }
+        ops.extend(now);
+        assert!(wall < 10.0, "never ended");
+    }
+    // The end is the last time heard, 2 s or the last burst's.
+    let end = ended_at.unwrap();
+    assert!((2000.0..2034.0).contains(&end), "ended at {end}");
+    assert_eq!(model.state()["run"]["reason"], "checked");
+    assert_eq!(model.state()["scored"]["status"], "pass");
+}
+
+/// The learner's stop, or a run that was not running, ends at once; so
+/// does a stop while the end still plays out.
+#[test]
+fn a_stop_by_the_learner_ends_at_once() {
+    for (reason, pause) in [("user-stop", false), ("limit", true), ("checked", false)] {
+        let mut model = led_model();
+        let mut wall = 0.0;
+        while wall < 1.0 {
+            wall += 0.033;
+            model.heard_time(wall, wall * 1000.0 + 1500.0);
+            model.tick(wall);
+        }
+        if pause {
+            model.paused(2500.0, 0);
+        }
+        model.ended(reason, "");
+        if reason == "checked" {
+            assert!(model.finishing());
+            model.end_now();
+        }
+        assert_eq!(model.run.status, "ended", "{reason}");
+        assert!(model.clock.shown() >= 2500.0 - 1e-6, "{reason}");
+        assert!(!model.finishing());
+    }
+}
+
+/// A PWM at 0% made of zero-length pulses: the change that makes the line
+/// fast is sent, with the rest of its instant, so the last level the page
+/// has before the first summary is low (the LED does not flash).
+#[test]
+fn a_zero_duty_pwm_leaves_the_line_low_before_its_first_summary() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    model.heard_edge(0.0, "mcu.D13", 1.582, 0, None, false);
+    // Zero-length pulses every 3.5 ms, a rise then a fall at one time.
+    let mut t = 5.0;
+    while t < 400.0 {
+        model.heard_edge(0.0, "mcu.D13", t, 1, None, false);
+        model.heard_edge(0.0, "mcu.D13", t, 0, None, false);
+        t += 3.5;
+    }
+    model.heard_time(0.0, 400.0);
+    let mut wall = 0.0;
+    let mut checked = 0;
+    let mut ops = Vec::new();
+    while wall < 0.6 {
+        wall += 0.01;
+        model.tick(wall);
+        ops.extend(ops_of(&mut rx));
+        // Every diff leaves the line at its true level: low.
+        if let Some(level) = ops
+            .iter()
+            .rev()
+            .find(|o| (o[0] == "edge" || o[0] == "summary") && o[1] == "user_led")
+            .map(|o| {
+                if o[0] == "edge" {
+                    o[3].clone()
+                } else {
+                    o[6].clone()
+                }
+            })
+        {
+            assert_eq!(level, 0, "at {}", model.clock.shown());
+            checked += 1;
+        }
+        assert_ne!(model.state()["lines"]["user_led"]["level"], 1);
+    }
+    assert!(checked > 10);
+    let summaries: Vec<&Value> = ops.iter().filter(|o| o[0] == "summary").collect();
+    assert!(!summaries.is_empty());
+    assert_eq!(summaries[0][4], 0.0);
+}
+
+/// Changes filled in late, and those of a line too fast to time, do not
+/// raise the playout delay; a line heard behind the board is summed up
+/// as its changes come, at their own times, never past the shown time.
+#[test]
+fn late_and_fast_changes_do_not_grow_the_playout() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut wall: f64 = 0.0;
+    let step = |model: &mut Model, wall: f64| {
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    };
+    while wall < 4.0 {
+        wall += 0.1;
+        step(&mut model, wall);
+    }
+    let settled = model.clock.playout();
+    // The producer is behind on D13 from just past the shown time, then
+    // fills in a second of it at 1 kHz,
+    // late, in one batch.
+    let from = (model.clock.shown() / 100.0).ceil() * 100.0 + 100.0;
+    let behind = BTreeMap::from([("mcu.D13".to_string(), from)]);
+    model.heard_behind(&behind);
+    while wall < 5.0 {
+        wall += 0.1;
+        step(&mut model, wall);
+        model.heard_behind(&behind);
+    }
+    let mut t = from;
+    while t < from + 1000.0 {
+        model.heard_edge(wall, "mcu.D13", t, 1, None, true);
+        model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None, true);
+        t += 1.0;
+    }
+    // And a line fast as heard, though on time.
+    model.heard_behind(&BTreeMap::new());
+    let mut t = from + 1000.0;
+    while wall < 7.0 {
+        wall += 0.1;
+        let upto = wall * 1000.0 - 1500.0;
+        while t < upto {
+            model.heard_edge(wall, "mcu.D13", t, 1, None, false);
+            model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None, false);
+            t += 1.0;
+        }
+        step(&mut model, wall);
+        assert!(
+            model.clock.playout() <= settled + 1.0,
+            "playout {} from {settled}",
+            model.clock.playout()
+        );
+    }
+    let mut shown: f64 = 0.0;
+    let mut summaries = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let diff: Value = serde_json::from_str(&event.data).unwrap();
+        let ops = diff["ops"].as_array().cloned().unwrap_or_default();
+        for op in &ops {
+            if op[0] == "clock" {
+                shown = op[1].as_f64().unwrap();
+            }
+        }
+        for op in &ops {
+            if let Some(t) = op_time(op.as_array().unwrap()) {
+                assert!(t <= shown + 1e-6, "{op} at shown {shown}");
+            }
+            if op[0] == "summary" {
+                summaries.push(op.clone());
+            }
+        }
+    }
+    // The late second is summed up whole, 25% at 1 kHz, bucket by bucket.
+    let late: Vec<&Value> = summaries
+        .iter()
+        .filter(|s| s[2].as_f64().unwrap() >= from && s[3].as_f64().unwrap() <= from + 1000.0)
+        .collect();
+    assert!(late.len() >= 9, "{} late summaries", late.len());
+    for s in &late[1..] {
+        assert_eq!(
+            (s[4].as_f64(), s[5].as_f64()),
+            (Some(0.25), Some(1000.0)),
+            "{s}"
+        );
+    }
 }

@@ -470,6 +470,10 @@ impl Live {
 
     /// Stop the run; `reason` is what its `ended` event says.
     pub fn stop(&self, reason: &'static str) {
+        // A run over that still plays out its last stretch: shown at once.
+        if self.ended() {
+            self.model().end_now();
+        }
         let _ = self.stop.send(reason);
     }
 
@@ -486,6 +490,12 @@ impl Live {
     ) -> Result<Value, CliError> {
         let over = || CliError::new("ended", "This live run is over.");
         if self.ended() {
+            // The learner acts on a run whose end still plays out: the
+            // rest is shown at once, as a stop would.
+            let mut model = self.model();
+            if model.finishing() {
+                model.end_now();
+            }
             return Err(over());
         }
         if self.state().restarting() {
@@ -1132,11 +1142,12 @@ fn tick_model(live: Weak<Live>) {
         loop {
             tick.tick().await;
             let Some(live) = live.upgrade() else { break };
-            if live.ended() {
+            let now = live.now();
+            let mut model = live.model();
+            model.tick(now);
+            if model.run.status == "ended" {
                 break;
             }
-            let now = live.now();
-            live.model().tick(now);
         }
     });
 }
@@ -1361,10 +1372,12 @@ impl Drive {
                         let _ = writeln!(tape, "{}", json!({"w": self.live.now(), "line": line}));
                     }
                     match sim86::live_line(&line) {
-                        Some(LiveLine::Pin { t_ns, net, level, volts }) => {
+                        Some(LiveLine::Pin { t_ns, net, level, volts, late }) => {
                             self.setup_upto(t_ns as f64 / 1e6);
                             let now = self.live.now();
-                            self.live.model().heard_edge(now, &net, t_ns as f64 / 1e6, level, volts);
+                            self.live
+                                .model()
+                                .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts, late);
                             // A net left out as a pin already shown is not sent.
                             if let Some((name, pin)) = self.nets.get(&net).cloned() {
                                 let mut event = json!({
@@ -1387,11 +1400,17 @@ impl Drive {
                                 self.live.send("serial", json!({"t_ms": t_ms, "line": plain}));
                             }
                         }
-                        Some(LiveLine::Time { t_ns }) => {
+                        Some(LiveLine::Time { t_ns, behind }) => {
                             self.setup_upto(t_ns as f64 / 1e6);
                             self.board.heard(t_ns as f64 / 1e6);
                             let now = self.live.now();
-                            self.live.model().heard_time(now, t_ns as f64 / 1e6);
+                            let behind = behind
+                                .into_iter()
+                                .map(|(net, t)| (net, t as f64 / 1e6))
+                                .collect();
+                            let mut model = self.live.model();
+                            model.heard_time(now, t_ns as f64 / 1e6);
+                            model.heard_behind(&behind);
                         }
                         Some(LiveLine::Data { part, t_ms, state }) => {
                             if let Some(frame) = model::display_frame(&part, t_ms, &state)
