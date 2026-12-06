@@ -131,6 +131,13 @@ OVERLAP_NS = 300_000_000
 # 0.2): this many are out at once, so one still leaves every POLL_S.
 LOOKS = 2
 TAIL_NS = 300_000_000
+# sim86 takes at most 10 observations a second from a run (or what its
+# package says it takes), and refuses more: the looks and the reads beside
+# them leave one fewer in any OBSERVE_S. While a read waits, the looks
+# keep LOOKS_SHARE of those and the reads have the rest.
+OBSERVES_PER_S = 10
+OBSERVE_S = 1.0
+LOOKS_SHARE = 0.5
 # A look at a busy net comes back as a summary once its window holds more
 # than sim86 gives edge by edge (a pin toggled at 1 kHz does within half a
 # second): the net is then read on in slices of its own, each cut to hold
@@ -230,8 +237,10 @@ class Reader:
     edge by edge, or that sim86 no longer holds, is kept as lost: its
     span and how many changes sim86 counted in it, when it says."""
 
-    def __init__(self, run, pin, end_ns, max_reads=MAX_READS):
+    def __init__(self, run, pin, end_ns, max_reads=MAX_READS, gate=None, kind="record"):
         self.run, self.pin, self.end_ns = run, pin, end_ns
+        # A live run's reads wait for room at its Gate.
+        self.gate, self.kind = gate, kind
         self.reads = 0
         self.max_reads = max_reads
         # In time order: ("edges", a, b, trace) or ("lost", a, b, changes).
@@ -256,7 +265,15 @@ class Reader:
         observe = getattr(self.run, "_observe", None)
         if observe is None:
             raise self.incomplete("this sim86 package cannot read a recording in slices")
-        snapshot = observe(b - a, end_ns=b)
+        for attempt in range(3):
+            if self.gate is not None:
+                self.gate.read(self.kind)
+            try:
+                snapshot = observe(b - a, end_ns=b)
+                break
+            except Exception as e:  # noqa: BLE001 - one too many is asked again
+                if self.gate is None or not limited(e) or attempt == 2:
+                    raise
         wire = next((w for w in snapshot.get("wires", []) if w.get("id") == self.pin), None)
         return self.trace(wire)
 
@@ -1304,17 +1321,78 @@ def analog_nets(board, client, pins):
     return found
 
 
+class Gate:
+    """The observations a run is sent, one fewer than sim86 takes in any
+    OBSERVE_S. A look leaves only when there is room and is otherwise left
+    out (the next one reaches back further); a read waits for room, the
+    recording's before the slices'."""
+
+    def __init__(self, sent=0, per_s=OBSERVES_PER_S):
+        self.most = max(2, int(per_s) - 1)
+        self.kept = max(1, int(self.most * LOOKS_SHARE))
+        self.cond = threading.Condition()
+        # When each observation in the last OBSERVE_S left, and whether it
+        # was a look.
+        self.sent = [(time.monotonic(), False)] * sent
+        # The reads waiting, by kind.
+        self.waiting = {"record": 0, "slice": 0}
+
+    def room(self, now):
+        while self.sent and now - self.sent[0][0] >= OBSERVE_S:
+            self.sent.pop(0)
+        return self.most - len(self.sent)
+
+    def look(self):
+        """Whether a look may leave now; counted if it may."""
+        with self.cond:
+            now = time.monotonic()
+            room = self.room(now)
+            if room <= 0:
+                return False
+            if any(self.waiting.values()) and sum(1 for _, look in self.sent if look) >= self.kept:
+                return False
+            self.sent.append((now, True))
+            return True
+
+    def read(self, kind):
+        """Wait until a read of `kind` may leave; counted when it does."""
+        with self.cond:
+            self.waiting[kind] += 1
+            try:
+                while True:
+                    now = time.monotonic()
+                    room = self.room(now)
+                    looks = sum(1 for _, look in self.sent if look)
+                    # The looks' share is kept for them.
+                    room = min(room, self.most - self.kept - (len(self.sent) - looks))
+                    if room > 0 and (kind == "record" or not self.waiting["record"]):
+                        self.sent.append((now, False))
+                        return
+                    wait = OBSERVE_S - (now - self.sent[0][0]) if self.sent else POLL_S
+                    self.cond.wait(max(0.005, min(wait, POLL_S)))
+            finally:
+                self.waiting[kind] -= 1
+
+
+def limited(e):
+    """Whether sim86 refused an observation as one too many."""
+    return "limited to" in str(e)
+
+
 class Looks:
     """The looks at a run's nets: one leaves every POLL_S, up to LOOKS out
     at once, and they are taken in the order they left, each with the time
     it came back."""
 
-    def __init__(self, run):
+    def __init__(self, run, gate=None):
         self.run = run
+        self.gate = gate
         self.out = []
         self.lock = threading.Lock()
         self.back = threading.Event()
         self.left = time.monotonic()
+        # When the gate last left a look out.
+        self.held = 0.0
 
     def send(self):
         """Another look, if fewer than LOOKS are out; reaching back over
@@ -1322,6 +1400,9 @@ class Looks:
         with self.lock:
             now = time.monotonic()
             if len(self.out) >= LOOKS or now - self.left < POLL_S - 0.002:
+                return
+            if self.gate is not None and not self.gate.look():
+                self.held = now
                 return
             reach = int((now - self.left) * 1.5e9) + OVERLAP_NS + 500_000_000
             self.left = now
@@ -1332,7 +1413,8 @@ class Looks:
             try:
                 look["snapshot"] = self.run._observe(min(MAX_WINDOW_NS, reach))
             except Exception as e:  # noqa: BLE001 - raised where it is taken
-                look["error"] = e
+                if not limited(e):
+                    look["error"] = e
             look["at"] = time.monotonic()
             with self.lock:
                 look["done"] = True
@@ -1345,6 +1427,8 @@ class Looks:
         with self.lock:
             full = len(self.out) >= LOOKS
         due = POLL_S if full else self.left + POLL_S - time.monotonic()
+        # A look the gate left out is tried again a little later.
+        due = max(due, self.held + POLL_S / 2 - time.monotonic())
         if due > 0:
             self.back.wait(due)
         self.back.clear()
@@ -1359,6 +1443,9 @@ class Looks:
         for look in done:
             if "error" in look:
                 raise look["error"]
+            if "snapshot" not in look:
+                # Refused as one too many: the next look reaches back.
+                continue
             yield look["snapshot"], look["at"]
 
 
@@ -1397,9 +1484,10 @@ class Tail:
     A quiet tail says nothing: it keeps the levels for the net's volts to
     carry. The looks and the slices change it under its lock."""
 
-    def __init__(self, pin, quiet=False, run=None, times=None):
+    def __init__(self, pin, quiet=False, run=None, times=None, gate=None):
         self.pin = pin
         self.run = run
+        self.gate = gate
         self.times = times or Said()
         self.lock = threading.Lock()
         # Its run is over or reset: nothing more is said.
@@ -1503,7 +1591,7 @@ class Tail:
             if self.rate and not self.dense:
                 span = min(span, max(MIN_SLICE_NS, int(EDGES_PER_SLICE / self.rate)))
             b = min(self.want, a + span)
-        reader = Reader(self.run, self.pin, b, CATCH_UP_READS)
+        reader = Reader(self.run, self.pin, b, CATCH_UP_READS, self.gate, "slice")
         try:
             reader.read(a, b)
             if reader.ran_out is not None and reader.ran_out > a:
@@ -1597,14 +1685,14 @@ class Recorder(threading.Thread):
     board; says what it read so far, so ter can end the run once its
     checks are decided, and the whole of it once it is in."""
 
-    def __init__(self, run, watch, end_ns, mine, shows):
+    def __init__(self, run, watch, end_ns, mine, shows, gate=None):
         super().__init__(daemon=True)
         self.sim = run
         self.watch = watch
         self.end_ns = end_ns
         self.mine = mine
         self.shows = shows
-        self.readers = {pin: Reader(run, pin, end_ns) for pin in watch}
+        self.readers = {pin: Reader(run, pin, end_ns, gate=gate) for pin in watch}
         self.cond = threading.Condition()
         self.ready = 0
         self.done = False
@@ -1864,17 +1952,22 @@ def live(request):
 
         def fresh():
             said = Said()
-            tails = {pin: Tail(pin, quiet=pin in analog, run=run, times=said) for pin in observed}
+            # The run's observations so far: one for each list observed.
+            import sim86
+
+            gate = Gate(sum(1 for pins in (watch, shown) if pins), getattr(sim86, "OBSERVES_PER_S", OBSERVES_PER_S))
+            tails = {pin: Tail(pin, quiet=pin in analog, run=run, times=said, gate=gate) for pin in observed}
             volts = {pin: Volts(tails[pin]) for pin in observed if pin in analog}
             catcher = Catcher(tails)
             catcher.start()
-            recorder = Recorder(run, watch, end_ns, told.worker.mine, shows)
-            if watch:
-                recorder.start()
-            return said, tails, volts, catcher, recorder
+            # With no net watched too: its parts carry what the parts
+            # showed and the serial lines, which checks judge.
+            recorder = Recorder(run, watch, end_ns, told.worker.mine, shows, gate)
+            recorder.start()
+            return said, tails, volts, catcher, recorder, gate
 
-        said, tails, volts, catcher, recorder = fresh()
-        looks = Looks(run)
+        said, tails, volts, catcher, recorder, gate = fresh()
+        looks = Looks(run, gate)
         now_ns = 0
         looked = time.monotonic()
         while True:
@@ -1910,9 +2003,9 @@ def live(request):
                 lines.follow(run)
                 shows.follow(run)
                 run.resume()
-                said, tails, volts, catcher, recorder = fresh()
+                said, tails, volts, catcher, recorder, gate = fresh()
                 # The old run's looks still out are left to it.
-                looks = Looks(run)
+                looks = Looks(run, gate)
                 now_ns = 0
                 looked = time.monotonic()
                 continue

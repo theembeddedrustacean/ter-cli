@@ -36,6 +36,10 @@ change what it does:
     late-line     a run stopped prints one more line ("late") this many
                   seconds after, from a thread the process waits for
 
+As sim86 takes at most 10 observations a second of a run, it says it
+takes OBSERVES_PER_S: 10, or 10 for each step of a `speed` over 1, so a
+board run faster is read as a real one at its own speed is.
+
 and where it writes `runs` (a line per run made), `stopped` (a line per
 run stopped through the account, as `stop_run` does), `events` (a line
 per event sent to a part, with the board's time it takes hold at) and
@@ -91,6 +95,12 @@ class OutOfCredits(ApiError):
 
 class RunEnded(Sim86Error):
     pass
+
+
+def __getattr__(name):
+    if name == "OBSERVES_PER_S":
+        return int(10 * max(1.0, float(_setting("speed") or 1)))
+    raise AttributeError(name)
 
 
 def _here():
