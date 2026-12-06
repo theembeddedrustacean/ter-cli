@@ -92,11 +92,15 @@ pub fn has_board(dir: &Path) -> bool {
 /// Find the nets and buttons `file`'s checks need on the board whose two
 /// files are given as text.
 pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringError> {
-    let watch: Vec<String> = file
-        .checks
-        .iter()
-        .filter_map(|c| c.pin().map(str::to_string))
-        .collect();
+    // On several boards each check watches its pin on every board.
+    let watch: Vec<String> = if file.boards.is_empty() {
+        file.checks
+            .iter()
+            .filter_map(|c| c.pin().map(str::to_string))
+            .collect()
+    } else {
+        file.watched_pins()
+    };
     let mut plan = sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())?;
     let ports = file.typed_ports();
     if !ports.is_empty() {
