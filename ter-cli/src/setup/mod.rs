@@ -359,7 +359,7 @@ pub async fn sim86(dir: &Path, json: bool) -> Result<(), CliError> {
         "sim86 runs on your own sim86 account, and this machine is not signed in to it."
     } else {
         // A key is there: ask sim86 whether it takes it, and the package.
-        match crate::sim86::installed().map(|h| h.balance()) {
+        match crate::sim86::installed().map(|h| crate::sim86::balance(&h)) {
             Some(Err(f)) if f.kind == FailureKind::Version => {
                 return blocking(move || install::sim86_upgrade(json)).await;
             }

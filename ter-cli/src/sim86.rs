@@ -8,6 +8,8 @@
 //! `venue_unavailable`, with nothing posted.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ter_check::CheckFile;
 use ter_flash::Tool;
@@ -74,6 +76,33 @@ pub fn installed() -> Option<Helper> {
         script: home.join(HELPER_FILE),
         key: key(),
     })
+}
+
+/// How long an account answer with credits stands: a run asks for it
+/// twice (its setup, then `ready`) a second apart, and each ask is a call
+/// to sim86 of about half a second.
+const BALANCE_KEEP: Duration = Duration::from_secs(5);
+
+/// The account's plan and credits, from sim86 once for the asks of one
+/// run: an answer with credits is kept BALANCE_KEEP for the same helper
+/// and key; a refusal or an empty account is asked again every time.
+pub fn balance(helper: &Helper) -> Result<Balance, Failure> {
+    static KEPT: Mutex<Option<(Instant, Helper, Balance)>> = Mutex::new(None);
+    if let Ok(kept) = KEPT.lock()
+        && let Some((at, by, said)) = kept.as_ref()
+        && by == helper
+        && at.elapsed() < BALANCE_KEEP
+    {
+        return Ok(said.clone());
+    }
+    let answer = helper.balance();
+    if let Ok(said) = &answer
+        && said.credits > 0
+        && let Ok(mut kept) = KEPT.lock()
+    {
+        *kept = Some((Instant::now(), helper.clone(), said.clone()));
+    }
+    answer
 }
 
 /// Write the helper this ter ships, unless that is what is there.
@@ -304,7 +333,7 @@ pub fn setup() -> Result<(), CliError> {
 pub fn ready(dir: &Path, plan: Plan) -> Result<Ready, CliError> {
     let helper = helper()?;
     let image = image(dir)?;
-    account(helper.balance())?;
+    account(balance(&helper))?;
     Ok(Ready {
         helper,
         board: dir.join(BOARD_FILE),
