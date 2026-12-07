@@ -177,6 +177,15 @@ pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringE
         }
         plan.displays.push(part);
     }
+    for (part, field) in file.state_fields() {
+        if !ids.contains(&part) {
+            return Err(WiringError::NoPart {
+                pin: format!("{part}.{field}"),
+                part,
+            });
+        }
+        plan.states.push((part, field));
+    }
     Ok(plan)
 }
 

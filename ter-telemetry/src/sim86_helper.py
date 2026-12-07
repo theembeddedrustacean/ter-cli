@@ -89,7 +89,7 @@ import threading
 import time
 import warnings
 
-HELPER = 22
+HELPER = 23
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -725,8 +725,14 @@ class Shows:
     while it changes), said whole each time it is new. Only the followed
     run's: none of a run replaced."""
 
-    def __init__(self, parts, keep=(), quiet=False):
-        self.keep = set(keep)
+    def __init__(self, parts, keep=(), quiet=False, fields=None):
+        # "state_fields": {part: [field]}, the fields of a part's state the
+        # checks read. Its parts are kept too, with those fields whole
+        # (a field is a key, or a dotted path whose first key is kept).
+        self.fields = {}
+        for part, names in (fields or {}).items():
+            self.fields[str(part)] = {str(n).split(".")[0] for n in names or []}
+        self.keep = set(keep) | set(self.fields)
         self.parts = set(parts) | self.keep
         self.quiet = quiet
         self.lock = threading.Lock()
@@ -765,7 +771,12 @@ class Shows:
                 if state != self.state.get(part):
                     self.state[part] = state
                     if part in self.keep:
-                        kept = {k: v for k, v in state.items() if k not in ("display_buffer", "text")}
+                        wanted = self.fields.get(part, ())
+                        kept = {
+                            k: v
+                            for k, v in state.items()
+                            if k not in ("display_buffer", "text") or k in wanted
+                        }
                         self.kept.setdefault(part, []).append([t, kept])
                     if not self.quiet:
                         say({"ev": "data", "part": part, "t_ms": t, "state": state})
@@ -867,7 +878,7 @@ def record(request):
         )
     if told is not None:
         told.attach(run)
-    shows = Shows([], request.get("display_parts") or [], quiet=True)
+    shows = Shows([], request.get("display_parts") or [], quiet=True, fields=request.get("state_fields"))
     if shows.parts:
         run._frame_listener = lambda frame: shows.heard(run, frame)
     try:
@@ -1903,7 +1914,9 @@ def live(request):
         lit = onboard(catalog(client, next(p.type for p in board.parts if p.id == mcu)))
     except Exception:  # noqa: BLE001 - the board's own LEDs are a nicety
         lit = []
-    shows = Shows(request.get("data_parts") or [], request.get("display_parts") or [])
+    shows = Shows(
+        request.get("data_parts") or [], request.get("display_parts") or [], fields=request.get("state_fields")
+    )
     try:
         analog = analog_nets(board, client, watch + shown)
     except Exception:  # noqa: BLE001 - volts are a nicety

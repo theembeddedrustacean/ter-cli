@@ -46,7 +46,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 22;
+pub const HELPER_VERSION: u64 = 23;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -227,6 +227,10 @@ pub struct Plan {
     /// The display parts the checks look at, board part ids: their
     /// pictures are recorded beside the nets.
     pub displays: Vec<String>,
+    /// The part state fields the checks read, `(part, field)`, each once:
+    /// a field is a key of the part's sim86 state, or a dotted path into
+    /// it (`chips.0.intensity`). Recorded beside the nets, each change.
+    pub states: Vec<(String, String)>,
     /// A board with two programmed parts or more, which all take the same
     /// program: each one's label and part id (`A`, `boardA`), from
     /// pins.json's `boards`. Empty for one programmed part, `mcu`.
@@ -452,6 +456,7 @@ pub fn plan(
         buttons,
         ports: BTreeMap::new(),
         displays: Vec::new(),
+        states: Vec::new(),
         boards,
         console,
         programs: BTreeMap::new(),
@@ -917,8 +922,8 @@ pub struct Answer {
     pub serial: Vec<(f64, String, String)>,
     #[serde(default)]
     pub applied: Vec<Applied>,
-    /// What each of the request's `display_parts` showed: `[simulated
-    /// ms, sim86 state]`, each time it changed.
+    /// What each of the request's `display_parts` and `state_fields`
+    /// parts showed: `[simulated ms, sim86 state]`, each time it changed.
     #[serde(default)]
     pub displays: BTreeMap<String, Vec<(f64, Value)>>,
     #[serde(default)]
@@ -1112,8 +1117,38 @@ pub fn events(
             });
         }
     }
+    for (part, field) in &plan.states {
+        let mut last: Option<&Value> = None;
+        for (t_ms, state) in answer.displays.get(part).into_iter().flatten() {
+            let t_us = (t_ms.max(0.0) * 1_000.0).round() as u64;
+            let Some(value) = state_field(state, field) else {
+                continue;
+            };
+            if t_us > end_ns / 1_000 || last == Some(value) {
+                continue;
+            }
+            last = Some(value);
+            out.push(Event {
+                t_us,
+                kind: EventKind::PartState {
+                    part: part.clone(),
+                    field: field.clone(),
+                    value: value.clone(),
+                },
+            });
+        }
+    }
     out.sort_by_key(|e| e.t_us);
     Ok(out)
+}
+
+/// The field `field` of a part's sim86 state: a key, or a dotted path
+/// through objects and lists (`chips.0.intensity`).
+pub fn state_field<'a>(state: &'a Value, field: &str) -> Option<&'a Value> {
+    field.split('.').try_fold(state, |v, key| match v {
+        Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+        _ => v.get(key),
+    })
 }
 
 /// Where a run keeps the program of one board's binary `bin`, without its
@@ -1587,12 +1622,13 @@ pub struct Sim86 {
 }
 
 impl Sim86 {
-    pub const PROVIDES: [Kind; 5] = [
+    pub const PROVIDES: [Kind; 6] = [
         Kind::Serial,
         Kind::Pins,
         Kind::Reset,
         Kind::Stimulus,
         Kind::Display,
+        Kind::PartState,
     ];
 
     /// How long sim86 may spend on `timeout_ms` of simulated time, on its
@@ -1650,6 +1686,17 @@ impl Sim86 {
         let typing = typed(stimuli, &self.plan.ports);
         if !typing.is_empty() {
             request["type"] = json!(typing);
+        }
+        // Only a run whose checks read a part's state sends "state_fields".
+        if !self.plan.states.is_empty() {
+            let mut fields = serde_json::Map::new();
+            for (part, field) in &self.plan.states {
+                let list = fields.entry(part.clone()).or_insert_with(|| json!([]));
+                if let Some(list) = list.as_array_mut() {
+                    list.push(json!(field));
+                }
+            }
+            request["state_fields"] = Value::Object(fields);
         }
         request
     }
@@ -2284,6 +2331,73 @@ mod tests {
         assert_eq!(
             sim.request(&[], Path::new("x.elf"))["display_parts"],
             json!([])
+        );
+    }
+
+    #[test]
+    fn a_parts_state_fields_are_events_once_each_change() {
+        let text = r#"{"helper": 23, "ok": true, "started_ns": 0, "paused_at_start": true, "end_ns": 1000000000,
+          "pins": {}, "serial": [], "applied": [],
+          "displays": {"u1": [
+            [2.5, {"chips": [{"intensity": 0}], "display_buffer": "CAg="}],
+            [40, {"chips": [{"intensity": 0}], "display_buffer": "CAg=", "powered": true}],
+            [140, {"chips": [{"intensity": 1}], "display_buffer": "GBg="}],
+            [1200, {"chips": [{"intensity": 2}], "display_buffer": "KCg="}]
+          ]}}"#;
+        let answer = parse(&text.replace('\n', " ")).unwrap();
+        let mut p = nucleo_plan();
+        p.watch.clear();
+        p.states = vec![
+            ("u1".into(), "display_buffer".into()),
+            ("u1".into(), "chips.0.intensity".into()),
+        ];
+        let got = events(&answer, &p, &[], 1000).unwrap();
+        let said = |e: &Event| match &e.kind {
+            EventKind::PartState { part, field, value } => {
+                (e.t_us, format!("{part}.{field}"), value.clone())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got[0], Event::reset(0));
+        assert_eq!(
+            got[1..].iter().map(said).collect::<Vec<_>>(),
+            vec![
+                (2_500, "u1.display_buffer".to_string(), json!("CAg=")),
+                (2_500, "u1.chips.0.intensity".to_string(), json!(0)),
+                (140_000, "u1.display_buffer".to_string(), json!("GBg=")),
+                (140_000, "u1.chips.0.intensity".to_string(), json!(1)),
+            ]
+        );
+        assert_eq!(
+            state_field(&json!({"a": [{"b": 3}]}), "a.0.b"),
+            Some(&json!(3))
+        );
+        assert_eq!(state_field(&json!({"a": [1]}), "a.1"), None);
+        // Only a run whose checks read a state field asks for it.
+        let mut sim = Sim86 {
+            helper: Helper {
+                python: "python".into(),
+                script: "ter_sim86.py".into(),
+                key: None,
+            },
+            board: PathBuf::from("b.json"),
+            run_dir: PathBuf::from("."),
+            plan: p,
+            image: Image::Elf,
+            timeout_ms: 1000,
+            capture: Capture::default(),
+            program: None,
+            decide: None,
+        };
+        assert_eq!(
+            sim.request(&[], Path::new("x.elf"))["state_fields"],
+            json!({"u1": ["display_buffer", "chips.0.intensity"]})
+        );
+        sim.plan.states.clear();
+        assert!(
+            sim.request(&[], Path::new("x.elf"))
+                .get("state_fields")
+                .is_none()
         );
     }
 

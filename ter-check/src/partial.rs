@@ -16,8 +16,11 @@
 
 use ter_telemetry::{Decision, Lost, Recording};
 
-use crate::eval::{MS, Periods, Pin, counted, judge, num, periods, readings, verdicts};
-use crate::spec::{Check, CheckFile, What, When, Window};
+use crate::eval::{
+    MS, Periods, Pin, Spread, counted, judge, num, outside, periods, readings, state_values,
+    verdicts,
+};
+use crate::spec::{Check, CheckFile, Measure, What, When, Window};
 use crate::{CheckStatus, words};
 
 /// A serial line is said to ter a little after the board prints it: a
@@ -112,7 +115,8 @@ fn span_us(file: &CheckFile, check: &Check, rec: &Recording) -> (u64, u64) {
         | What::SerialCount { window: w, .. }
         | What::SerialSame { window: w, .. }
         | What::TurnsOnMs { window: w, .. }
-        | What::Display { window: w, .. } => window(*w),
+        | What::Display { window: w, .. }
+        | What::PartState { window: w, .. } => window(*w),
     }
 }
 
@@ -323,6 +327,30 @@ fn decisive(
                 None
             }
         }
+        // A value recorded by the cut out of bounds fails; as many
+        // different values, or as wide a spread, as a min with no max asks
+        // for passes.
+        What::PartState {
+            part,
+            field,
+            measure,
+            window,
+        } => {
+            let seen = state_values(rec, part, field, *window);
+            let b = measure.bounds();
+            let reached = Spread::of(&seen).is_some_and(|s| match measure {
+                Measure::Distinct(_) => b.contains(s.distinct as f64),
+                Measure::Spread(_) => b.contains(s.hi - s.lo),
+                Measure::Values(_) => false,
+            });
+            if matches!(measure, Measure::Values(_)) && outside(&seen, &b).is_some() {
+                normal(CheckStatus::Fail)
+            } else if reached && b.max.is_none() {
+                normal(CheckStatus::Pass)
+            } else {
+                None
+            }
+        }
         What::SerialContains { .. } | What::Display { .. } => {
             let (pass, _) = judge(check, rec);
             if pass && open {
@@ -411,7 +439,8 @@ fn check_span(file: &CheckFile, check: &Check) -> String {
         | What::SerialCount { window, .. }
         | What::SerialSame { window, .. }
         | What::TurnsOnMs { window, .. }
-        | What::Display { window, .. } => words::span(file, *window, false),
+        | What::Display { window, .. }
+        | What::PartState { window, .. } => words::span(file, *window, false),
     }
 }
 

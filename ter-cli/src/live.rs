@@ -2360,6 +2360,7 @@ mod tests {
             buttons: BTreeMap::new(),
             ports: BTreeMap::new(),
             displays: Vec::new(),
+            states: Vec::new(),
             boards: Vec::new(),
             console: None,
             programs: BTreeMap::new(),

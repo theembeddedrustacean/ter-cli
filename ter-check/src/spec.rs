@@ -150,6 +150,29 @@
 //!     window_ms: [800, 1200]
 //! ```
 //!
+//! `part_state` reads a field of a part's state as the simulator gives
+//! it, over the run (sim86 only): `field` is a key of the state, or a
+//! dotted path into it (`chips.0.intensity`). A number reads as itself; a
+//! list of numbers, or a buffer in base64 (a MAX7219 matrix's
+//! `display_buffer`, one byte per dot), reads as its largest number, the
+//! brightest dot, and a buffer of zeros (nothing lit) as no value. The
+//! value on as the window opens counts. One of three asks, each
+//! `{min, max}` (either or both): `values`, every value in the window
+//! (and there is one); `distinct`, how many different values it takes;
+//! `spread`, its largest less its smallest. "The brightness goes through
+//! all 16 levels":
+//!
+//! ```yaml
+//! labels:
+//!   u1.display_buffer: "the matrix's brightness"
+//! assert:
+//!   - id: r2-brightness-fades
+//!     part_state: u1
+//!     field: display_buffer
+//!     distinct: { min: 16 }
+//!     window_ms: [0, 3200]
+//! ```
+//!
 //! `live.inputs` names what the page may press or set while the board runs
 //! live, when that is less than every input the board has: an input
 //! (`btn1.pressed`), a part (`us1`) or a pins.json name (`user_button`).
@@ -341,6 +364,42 @@ pub enum What {
         bounds: Bounds,
         window: Window,
     },
+    /// The values the field `field` of the part `part`'s state takes in
+    /// the window (see [`crate::eval::state_value`]) meet `measure`.
+    PartState {
+        part: String,
+        field: String,
+        measure: Measure,
+        window: Window,
+    },
+}
+
+/// What a `part_state` check asks of the values its field takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Measure {
+    /// Every value in the window is inside the bounds, and there is one.
+    Values(Bounds),
+    /// The count of different values in the window is inside the bounds.
+    Distinct(Bounds),
+    /// The largest value less the smallest is inside the bounds.
+    Spread(Bounds),
+}
+
+impl Measure {
+    pub fn bounds(&self) -> Bounds {
+        match self {
+            Measure::Values(b) | Measure::Distinct(b) | Measure::Spread(b) => *b,
+        }
+    }
+
+    /// The ask as `check.yaml` spells it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Measure::Values(_) => "values",
+            Measure::Distinct(_) => "distinct",
+            Measure::Spread(_) => "spread",
+        }
+    }
 }
 
 /// When a `serial_contains` or `is` check applies, in ms after reset.
@@ -376,7 +435,8 @@ impl Check {
             | What::SerialNumber { .. }
             | What::SerialCount { .. }
             | What::SerialSame { .. }
-            | What::Display { .. } => None,
+            | What::Display { .. }
+            | What::PartState { .. } => None,
             What::Is { pin, .. }
             | What::TurnsOnMs { pin, .. }
             | What::TogglesPerS { pin, .. }
@@ -395,7 +455,8 @@ impl Check {
             | What::SerialNumber { .. }
             | What::SerialCount { .. }
             | What::SerialSame { .. }
-            | What::Display { .. } => None,
+            | What::Display { .. }
+            | What::PartState { .. } => None,
             What::Is { pin, .. }
             | What::TurnsOnMs { pin, .. }
             | What::TogglesPerS { pin, .. }
@@ -423,6 +484,7 @@ impl Check {
             What::Display { .. } => "display",
             What::SerialSame { .. } => "serial_same",
             What::TurnsOnMs { .. } => "turns_on_ms",
+            What::PartState { .. } => "part_state",
         }
     }
 
@@ -451,7 +513,8 @@ impl Check {
             | What::SerialCount { window, .. }
             | What::SerialSame { window, .. }
             | What::TurnsOnMs { window, .. }
-            | What::Display { window, .. } => Some(window.1),
+            | What::Display { window, .. }
+            | What::PartState { window, .. } => Some(window.1),
         }
     }
 }
@@ -476,6 +539,7 @@ impl CheckFile {
             | What::SerialCount { .. }
             | What::SerialSame { .. } => Kind::Serial,
             What::Display { .. } => Kind::Display,
+            What::PartState { .. } => Kind::PartState,
             _ => Kind::Pins,
         });
         let acts = self.setup.iter().any(|s| match s {
@@ -627,6 +691,19 @@ impl CheckFile {
             }
         }
         parts
+    }
+
+    /// The part state fields the checks read, `(part, field)`, each once.
+    pub fn state_fields(&self) -> Vec<(String, String)> {
+        let mut fields: Vec<(String, String)> = Vec::new();
+        for c in &self.checks {
+            if let What::PartState { part, field, .. } = &c.what
+                && !fields.iter().any(|(p, f)| p == part && f == field)
+            {
+                fields.push((part.clone(), field.clone()));
+            }
+        }
+        fields
     }
 
     /// The pins the setup presses and releases, each once.
@@ -833,6 +910,11 @@ struct RawCheck {
     serial_same: Option<String>,
     turns_on_ms: Option<Bounds>,
     display: Option<String>,
+    part_state: Option<String>,
+    field: Option<String>,
+    values: Option<Bounds>,
+    distinct: Option<Bounds>,
+    spread: Option<Bounds>,
     rows: Option<Vec<String>>,
     inverted_of: Option<String>,
     not: Option<String>,
@@ -1039,6 +1121,10 @@ impl RawFile {
             file.driven_pins(),
             file.set_pins(),
             file.display_parts(),
+            file.state_fields()
+                .into_iter()
+                .flat_map(|(part, field)| [format!("{part}.{field}"), part])
+                .collect(),
         ]
         .concat();
         let mut labels = Vec::new();
@@ -1255,11 +1341,22 @@ impl RawCheck {
             self.display.is_some(),
             self.serial_same.is_some(),
             self.turns_on_ms.is_some(),
+            self.part_state.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(err(
-                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, serial_count, serial_same, turns_on_ms, display"
+                "needs exactly one of serial_contains, is, toggles_per_s, edge_count, pulse_width_ms, off_time_ms, period_ms, duty_pct, serial_number, serial_count, serial_same, turns_on_ms, display, part_state"
                     .into(),
+            ));
+        }
+        if self.part_state.is_none()
+            && (self.field.is_some()
+                || self.values.is_some()
+                || self.distinct.is_some()
+                || self.spread.is_some())
+        {
+            return Err(err(
+                "field, values, distinct and spread are for part_state".into()
             ));
         }
         if self.display.is_none()
@@ -1332,7 +1429,43 @@ impl RawCheck {
             Ok(b)
         };
 
-        let what = if let Some(part) = self.display.clone() {
+        let what = if let Some(part) = self.part_state.clone() {
+            if self.pin.is_some() {
+                return Err(err("part_state takes no pin; it names the part".into()));
+            }
+            let part = part.trim().to_string();
+            let named = |s: &str| {
+                !s.is_empty()
+                    && s.split('.').all(|k| {
+                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+            };
+            if part.is_empty() || part.contains(['.', ' ']) {
+                return Err(err("part_state names a part id of the board, as u1".into()));
+            }
+            let Some(field) = self.field.clone().filter(|f| named(f)) else {
+                return Err(err(
+                    "part_state needs a field of the part's state: a key, or a dotted path as chips.0.intensity"
+                        .into(),
+                ));
+            };
+            let measure = match (self.values, self.distinct, self.spread) {
+                (Some(b), None, None) => Measure::Values(bounds(b)?),
+                (None, Some(b), None) => Measure::Distinct(bounds(b)?),
+                (None, None, Some(b)) => Measure::Spread(bounds(b)?),
+                _ => {
+                    return Err(err(
+                        "part_state needs exactly one of values, distinct, spread".into(),
+                    ));
+                }
+            };
+            What::PartState {
+                part,
+                field,
+                measure,
+                window: window()?,
+            }
+        } else if let Some(part) = self.display.clone() {
             if self.pin.is_some() {
                 return Err(err("display takes no pin; it names the part".into()));
             }
@@ -2104,6 +2237,133 @@ assert:
             })
             .collect();
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn a_part_state_check_names_a_part_a_field_and_one_ask() {
+        let f = CheckFile::parse(
+            r#"timeout_ms: 3200
+labels:
+  u1.display_buffer: "the matrix's brightness"
+assert:
+  - id: fades
+    part_state: u1
+    field: display_buffer
+    distinct: { min: 16 }
+    window_ms: [0, 3200]
+  - id: swings
+    part_state: u1
+    field: chips.0.intensity
+    spread: { min: 15, max: 15 }
+    window_ms: [0, 3200]
+  - id: in-range
+    part_state: u1
+    field: display_buffer
+    values: { max: 247 }
+    window_ms: [0, 3200]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.checks[0].what,
+            What::PartState {
+                part: "u1".into(),
+                field: "display_buffer".into(),
+                measure: Measure::Distinct(Bounds {
+                    min: Some(16.0),
+                    max: None
+                }),
+                window: Window(0, 3200),
+            }
+        );
+        assert!(matches!(
+            f.checks[1].what,
+            What::PartState {
+                measure: Measure::Spread(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            f.checks[2].what,
+            What::PartState {
+                measure: Measure::Values(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            f.state_fields(),
+            [
+                ("u1".to_string(), "display_buffer".to_string()),
+                ("u1".to_string(), "chips.0.intensity".to_string()),
+            ]
+        );
+        assert!(f.display_parts().is_empty());
+        assert_eq!(f.needs(&f.checks[0]), [Kind::PartState].into());
+        assert!(f.needs_sim());
+        assert_eq!(f.checks[0].kind_name(), "part_state");
+        assert_eq!(f.checks[0].ends_ms(), Some(3200));
+        assert_eq!(f.label("u1.display_buffer"), "the matrix's brightness");
+
+        let bad =
+            |a: &str| CheckFile::parse(&format!("timeout_ms: 3200\nassert:\n{a}")).unwrap_err();
+        let w = "window_ms: [0, 3200]";
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1, distinct: {{min: 2}}, {w}}}"
+            ))
+            .contains("needs a field")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1, field: 'a..b', distinct: {{min: 2}}, {w}}}"
+            ))
+            .contains("needs a field")
+        );
+        assert!(
+            bad(&format!("  - {{id: a, part_state: u1, field: f, {w}}}"))
+                .contains("exactly one of values, distinct, spread")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1, field: f, values: {{min: 1}}, spread: {{min: 1}}, {w}}}"
+            ))
+            .contains("exactly one of values, distinct, spread")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1, field: f, distinct: {{}}, {w}}}"
+            ))
+            .contains("bounds must be")
+        );
+        assert!(
+            bad("  - {id: a, part_state: u1, field: f, distinct: {min: 2}}").contains("window_ms")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1, pin: p, field: f, distinct: {{min: 2}}, {w}}}"
+            ))
+            .contains("takes no pin")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, part_state: u1.x, field: f, distinct: {{min: 2}}, {w}}}"
+            ))
+            .contains("part id")
+        );
+        assert!(
+            bad(&format!(
+                "  - {{id: a, display: u1, rows: [\"1\"], field: f, {w}}}"
+            ))
+            .contains("are for part_state")
+        );
+        // A label names the field as part.field.
+        assert!(
+            CheckFile::parse(&format!(
+                "timeout_ms: 3200\nlabels:\n  u1.other: x\nassert:\n  - {{id: a, part_state: u1, field: f, distinct: {{min: 2}}, {w}}}"
+            ))
+            .unwrap_err()
+            .contains("labels: u1.other")
+        );
     }
 
     #[test]

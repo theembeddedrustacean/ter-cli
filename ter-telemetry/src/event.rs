@@ -64,6 +64,14 @@ pub enum EventKind {
         part: String,
         rows: Vec<String>,
     },
+    /// A field of a part's state from now (`display_buffer` of a MAX7219
+    /// matrix, its `chips.0.intensity`), as the venue says it: a number,
+    /// a list, or a buffer's bytes in base64.
+    PartState {
+        part: String,
+        field: String,
+        value: serde_json::Value,
+    },
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -153,6 +161,8 @@ pub enum Kind {
     Stimulus,
     /// The pictures display parts show.
     Display,
+    /// The fields of a part's state, over the run.
+    PartState,
 }
 
 impl fmt::Display for Kind {
@@ -164,6 +174,7 @@ impl fmt::Display for Kind {
             Kind::Reset => "reset",
             Kind::Stimulus => "stimulus",
             Kind::Display => "display",
+            Kind::PartState => "part_state",
         })
     }
 }

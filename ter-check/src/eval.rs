@@ -22,11 +22,12 @@
 //! window when the whole of it is; a line that crosses an end is in
 //! neither. A serial line is the text up to its `\n`, judged without its
 //! line end, so an empty line is the empty text. The duty cycle is the
-//! time high over the window's length.
+//! time high over the window's length. A part's state field counts from
+//! the value on as its window opens, and reads as [`state_value`] says.
 
 use ter_telemetry::{EventKind, Kind, Level, Recording};
 
-use crate::spec::{Bounds, Check, CheckFile, What, When, Window};
+use crate::spec::{Bounds, Check, CheckFile, Measure, What, When, Window};
 use crate::{BoardVerdict, CheckStatus, CheckVerdict, partial, words};
 
 /// One verdict per check, in `check.yaml` order.
@@ -369,6 +370,20 @@ pub fn expected(check: &Check) -> String {
             bounds_text(bounds),
             window_text(*window)
         ),
+        What::PartState {
+            part,
+            field,
+            measure,
+            window,
+        } => {
+            let b = measure.bounds();
+            let ask = match measure {
+                Measure::Values(_) => format!("every value {}", bounds_text(&b)),
+                Measure::Distinct(_) => format!("{} different values", bounds_text(&b)),
+                Measure::Spread(_) => format!("largest less smallest {}", bounds_text(&b)),
+            };
+            format!("{part} {field}: {ask} {}", window_text(*window))
+        }
     }
 }
 
@@ -670,6 +685,131 @@ pub(crate) fn judge(check: &Check, rec: &Recording) -> (bool, String) {
                 Some((t, r)) => (false, format!("shown at {} ms: {}", ms(*t), r.join("/"))),
             },
         },
+        What::PartState {
+            part,
+            field,
+            measure,
+            window,
+        } => {
+            let seen = state_values(rec, part, field, *window);
+            let Some(spread) = Spread::of(&seen) else {
+                let observed = if seen.is_empty() {
+                    "nothing recorded"
+                } else {
+                    "no value: nothing lit"
+                };
+                return (false, observed.into());
+            };
+            let b = measure.bounds();
+            match measure {
+                Measure::Values(_) => match outside(&seen, &b) {
+                    Some((t, v)) => (false, format!("{} at {} ms", num(v), ms(t))),
+                    None => (true, spread.text()),
+                },
+                Measure::Distinct(_) => (b.contains(spread.distinct as f64), spread.text()),
+                Measure::Spread(_) => (b.contains(spread.hi - spread.lo), spread.text()),
+            }
+        }
+    }
+}
+
+/// The number a part's state value reads as: a number as itself, `true`
+/// and `false` as 1 and 0, a list of numbers or a text (a buffer in
+/// base64, one byte a dot) as its largest number, the brightest dot. A
+/// list or buffer with nothing above 0 (nothing lit), and any other
+/// value, reads as none.
+pub fn state_value(v: &serde_json::Value) -> Option<f64> {
+    use base64::Engine;
+    use serde_json::Value;
+    let largest = |items: &mut dyn Iterator<Item = f64>| {
+        items
+            .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
+            .filter(|m| *m > 0.0)
+    };
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Array(items) => largest(&mut items.iter().filter_map(Value::as_f64)),
+        Value::String(text) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text.trim())
+                .ok()?;
+            largest(&mut bytes.into_iter().map(f64::from))
+        }
+        _ => None,
+    }
+}
+
+/// The values field `field` of part `part` takes in the window, each from
+/// when it is on in it (the one on as the window opens, at the window's
+/// start), in µs; `None` where it reads as no value.
+pub(crate) fn state_values(
+    rec: &Recording,
+    part: &str,
+    field: &str,
+    Window(a, b): Window,
+) -> Vec<(u64, Option<f64>)> {
+    let mut out: Vec<(u64, Option<f64>)> = Vec::new();
+    for e in &rec.events {
+        let EventKind::PartState {
+            part: p,
+            field: f,
+            value,
+        } = &e.kind
+        else {
+            continue;
+        };
+        if p != part || f != field || e.t_us > b * MS {
+            continue;
+        }
+        if e.t_us <= a * MS {
+            out.clear();
+            out.push((a * MS, state_value(value)));
+        } else {
+            out.push((e.t_us, state_value(value)));
+        }
+    }
+    out
+}
+
+/// The first value outside `bounds`, and when it came.
+pub(crate) fn outside(seen: &[(u64, Option<f64>)], bounds: &Bounds) -> Option<(u64, f64)> {
+    seen.iter()
+        .find_map(|(t, v)| v.filter(|v| !bounds.contains(*v)).map(|v| (*t, v)))
+}
+
+/// The values a part state field took: the smallest, the largest and how
+/// many different ones.
+pub(crate) struct Spread {
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    pub(crate) distinct: usize,
+}
+
+impl Spread {
+    /// `None` when no value was seen.
+    pub(crate) fn of(seen: &[(u64, Option<f64>)]) -> Option<Spread> {
+        let mut values: Vec<f64> = seen.iter().filter_map(|(_, v)| *v).collect();
+        values.sort_by(f64::total_cmp);
+        values.dedup();
+        Some(Spread {
+            lo: *values.first()?,
+            hi: *values.last()?,
+            distinct: values.len(),
+        })
+    }
+
+    fn text(&self) -> String {
+        if self.distinct == 1 {
+            format!("1 value: {}", num(self.lo))
+        } else {
+            format!(
+                "{} different values, {} to {}",
+                self.distinct,
+                num(self.lo),
+                num(self.hi)
+            )
+        }
     }
 }
 
@@ -1980,6 +2120,212 @@ assert:
                 .iter()
                 .all(|v| v.status == NotObservable)
         );
+    }
+
+    const FADE_CHECKS: &str = r#"timeout_ms: 3200
+labels:
+  u1: the matrix
+  u1.display_buffer: "the matrix's brightness"
+assert:
+  - id: r2-brightness-fades
+    part_state: u1
+    field: display_buffer
+    distinct: { min: 16 }
+    window_ms: [0, 3200]
+  - id: dots-in-range
+    part_state: u1
+    field: display_buffer
+    values: { min: 8, max: 247 }
+    window_ms: [100, 3200]
+  - id: swings
+    part_state: u1
+    field: chips.0.intensity
+    spread: { min: 15 }
+    window_ms: [0, 3200]
+"#;
+
+    /// The matrix with its diagonal lit at MAX7219 intensity `n`, as
+    /// sim86 says it: a dot's level is (2n+1)/32 of 255, one byte a dot.
+    fn lit(t_ms: u64, n: u8) -> Vec<Event> {
+        use base64::Engine;
+        let level = (((2 * u32::from(n) + 1) * 255 * 2 + 32) / 64) as u8;
+        let mut buffer = [0u8; 64];
+        for i in 0..8 {
+            buffer[i * 8 + i] = level;
+        }
+        let at = |field: &str, value: serde_json::Value| Event {
+            t_us: t_ms * MS,
+            kind: EventKind::PartState {
+                part: "u1".into(),
+                field: field.into(),
+                value,
+            },
+        };
+        vec![
+            at(
+                "display_buffer",
+                serde_json::json!(base64::engine::general_purpose::STANDARD.encode(buffer)),
+            ),
+            at("chips.0.intensity", serde_json::json!(n)),
+        ]
+    }
+
+    /// Dots at level 5, dimmer than any MAX7219 intensity, as a list.
+    fn dim(t_ms: u64) -> Event {
+        Event {
+            t_us: t_ms * MS,
+            kind: EventKind::PartState {
+                part: "u1".into(),
+                field: "display_buffer".into(),
+                value: serde_json::json!([0, 5]),
+            },
+        }
+    }
+
+    fn state_rec(events: Vec<Event>) -> Recording {
+        let mut r = rec(events, 3200);
+        r.capture.venue = "sim86".into();
+        r.capture.provides.insert(Kind::PartState);
+        r
+    }
+
+    /// Intensity 0 up to 15 and back, one step every 100 ms.
+    fn fade() -> Vec<Event> {
+        let mut events = vec![Event::reset(0)];
+        for (i, n) in (0..=15u8).chain((0..15).rev()).enumerate() {
+            events.extend(lit(5 + 100 * i as u64, n));
+        }
+        events
+    }
+
+    #[test]
+    fn a_state_value_is_a_number_or_the_largest_in_a_list_or_buffer() {
+        use serde_json::json;
+        assert_eq!(state_value(&json!(7)), Some(7.0));
+        assert_eq!(state_value(&json!(true)), Some(1.0));
+        assert_eq!(state_value(&json!([3, 9, 1])), Some(9.0));
+        // "CAAY" is the bytes 8, 0, 24: the brightest dot is 24.
+        assert_eq!(state_value(&json!("CAAY")), Some(24.0));
+        // Nothing lit, or nothing to read, is no value.
+        assert_eq!(state_value(&json!("AAAA")), None);
+        assert_eq!(state_value(&json!([0, 0])), None);
+        assert_eq!(state_value(&json!("not base64!")), None);
+        assert_eq!(state_value(&json!({"a": 1})), None);
+    }
+
+    #[test]
+    fn a_part_state_check_judges_the_values_in_its_window() {
+        let file = CheckFile::parse(FADE_CHECKS).unwrap();
+        let v = evaluate(&file, &state_rec(fade()));
+        assert!(v.iter().all(|v| v.status == Pass), "{v:?}");
+        assert_eq!(v[0].observed_raw, "16 different values, 8 to 247");
+        assert_eq!(
+            v[0].observed,
+            "the matrix's brightness took 16 different values, from 8 to 247"
+        );
+        assert_eq!(
+            v[0].expected,
+            "the matrix's brightness takes at least 16 different values, in the first 3.2 s"
+        );
+        assert_eq!(v[0].title, "R2: brightness fades");
+        assert_eq!(v[2].observed_raw, "16 different values, 0 to 15");
+
+        // One brightness all run long: the fade is missing.
+        let mut constant = vec![Event::reset(0)];
+        constant.extend(lit(5, 0));
+        let v = evaluate(&file, &state_rec(constant));
+        assert_eq!(v[0].status, Fail);
+        assert_eq!(v[0].observed_raw, "1 value: 8");
+        assert_eq!(
+            v[0].observed,
+            "the matrix's brightness never changed: it stayed at 8"
+        );
+        assert_eq!(v[1].status, Pass);
+        assert_eq!(v[2].status, Fail);
+        assert_eq!(
+            v[2].observed,
+            "the matrix's chips.0.intensity never changed: it stayed at 0"
+        );
+        assert!(
+            crate::hints::hint(&file, &file.checks[0], &v[0])
+                .unwrap()
+                .contains("Which writes in your program set it")
+        );
+
+        // Dots dimmer than the min: 5 from the window's start on.
+        let v = evaluate(&file, &state_rec(vec![Event::reset(0), dim(5)]));
+        assert_eq!(v[1].status, Fail);
+        assert_eq!(v[1].observed_raw, "5 at 100 ms");
+        assert_eq!(v[1].observed, "the matrix's brightness was 5 at 0.1 s");
+
+        // A dark matrix has no brightness; a part never seen says so.
+        let dark = state_rec(vec![
+            Event::reset(0),
+            Event {
+                t_us: 5 * MS,
+                kind: EventKind::PartState {
+                    part: "u1".into(),
+                    field: "display_buffer".into(),
+                    value: serde_json::json!("AAAA"),
+                },
+            },
+        ]);
+        let v = evaluate(&file, &dark);
+        assert_eq!(v[0].status, Fail);
+        assert_eq!(v[0].observed_raw, "no value: nothing lit");
+        assert_eq!(v[0].observed, "nothing on the matrix was lit");
+        assert_eq!(
+            v[2].observed,
+            "the matrix's chips.0.intensity was never seen"
+        );
+
+        // A venue that cannot see a part's state does not judge it.
+        let mut wokwi = state_rec(fade());
+        wokwi.capture.provides.remove(&Kind::PartState);
+        assert!(
+            evaluate(&file, &wokwi)
+                .iter()
+                .all(|v| v.status == NotObservable)
+        );
+    }
+
+    #[test]
+    fn a_part_state_check_in_a_recording_cut_short_waits_passes_or_fails() {
+        let file = CheckFile::parse(FADE_CHECKS).unwrap();
+        // Cut at 1.2 s: 12 levels so far, none out of range.
+        let mut r = state_rec(
+            fade()
+                .into_iter()
+                .filter(|e| e.t_us <= 1_200 * MS)
+                .collect(),
+        );
+        r.capture.cut = Some("checked".into());
+        r.capture.end_us = 1_200 * MS;
+        let v = verdicts(&file, &r);
+        assert!(
+            v.iter()
+                .all(|(v, pending)| *pending && v.status == NotObservable),
+            "{v:?}"
+        );
+        // Cut at 1.7 s: all 16 levels are in, the dots stay in range.
+        let mut r = state_rec(
+            fade()
+                .into_iter()
+                .filter(|e| e.t_us <= 1_700 * MS)
+                .collect(),
+        );
+        r.capture.cut = Some("checked".into());
+        r.capture.end_us = 1_700 * MS;
+        let v = verdicts(&file, &r);
+        assert_eq!((v[0].0.status, v[0].1), (Pass, false));
+        assert!(v[1].1);
+        assert_eq!((v[2].0.status, v[2].1), (Pass, false));
+        // A dot out of range by the cut fails at once.
+        let mut r = state_rec(vec![Event::reset(0), dim(5)]);
+        r.capture.cut = Some("checked".into());
+        r.capture.end_us = 500 * MS;
+        let v = verdicts(&file, &r);
+        assert_eq!((v[1].0.status, v[1].1), (Fail, false));
     }
 
     #[test]

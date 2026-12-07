@@ -24,10 +24,10 @@
 use ter_telemetry::{Level, Recording};
 
 use crate::eval::{
-    MS, Periods, Pin, Serial, TurnOn, counted, first_group, num, periods, readings, shown, turns_on,
-    unit,
+    MS, Periods, Pin, Serial, Spread, TurnOn, counted, first_group, num, outside, periods,
+    readings, shown, state_values, turns_on, unit,
 };
-use crate::spec::{Bounds, Check, CheckFile, Setup, What, When, Window};
+use crate::spec::{Bounds, Check, CheckFile, Measure, Setup, What, When, Window};
 
 /// A check's name as the lesson page shows it, from its id: a leading
 /// requirement id is set off ("r2-..." is "R2: ..."), hyphens are spaces,
@@ -526,7 +526,86 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             });
             (expected, observed)
         }
+        What::PartState {
+            part,
+            field,
+            measure,
+            window,
+        } => {
+            let key = format!("{part}.{field}");
+            let label = if file.labels.iter().any(|(p, _)| *p == key) {
+                file.label(&key).to_string()
+            } else {
+                format!("{}'s {field}", file.label(part))
+            };
+            let b = measure.bounds();
+            let ask = match measure {
+                Measure::Values(_) => format!("stays {}", value_range(&b)),
+                Measure::Distinct(_) => format!(
+                    "takes {} different {}",
+                    count_range(&b),
+                    if single(&b) { "value" } else { "values" }
+                ),
+                Measure::Spread(_) => format!(
+                    "changes by {} from its lowest to its highest",
+                    count_range(&b)
+                ),
+            };
+            let expected = format!("{label} {ask}, {}", span(file, *window, false));
+            let observed = rec.map(|r| {
+                let seen = state_values(r, part, field, *window);
+                let Some(s) = Spread::of(&seen) else {
+                    return if seen.is_empty() {
+                        format!("{label} was never seen")
+                    } else {
+                        format!("nothing on {} was lit", file.label(part))
+                    };
+                };
+                if let Measure::Values(_) = measure
+                    && let Some((t, v)) = outside(&seen, &b)
+                {
+                    return format!("{label} was {} at {} s", num(v), moment(t, *window));
+                }
+                if s.distinct == 1 {
+                    format!("{label} never changed: it stayed at {}", num(s.lo))
+                } else {
+                    format!(
+                        "{label} took {} different values, from {} to {}",
+                        s.distinct,
+                        num(s.lo),
+                        num(s.hi)
+                    )
+                }
+            });
+            (expected, observed)
+        }
     }
+}
+
+/// "between 8 and 247", "at least 8", "at 0".
+fn value_range(b: &Bounds) -> String {
+    match (b.min, b.max) {
+        (Some(lo), Some(hi)) if lo == hi => format!("at {}", num(lo)),
+        (Some(lo), Some(hi)) => format!("between {} and {}", num(lo), num(hi)),
+        (Some(lo), None) => format!("at {} or more", num(lo)),
+        (None, Some(hi)) => format!("at {} or less", num(hi)),
+        (None, None) => "at any value".into(),
+    }
+}
+
+/// "at least 16", "2 to 4", "exactly 1".
+fn count_range(b: &Bounds) -> String {
+    match (b.min, b.max) {
+        (Some(lo), Some(hi)) if lo == hi => num(lo),
+        (Some(lo), Some(hi)) => format!("{} to {}", num(lo), num(hi)),
+        (Some(lo), None) => format!("at least {}", num(lo)),
+        (None, Some(hi)) => format!("at most {}", num(hi)),
+        (None, None) => "any number of".into(),
+    }
+}
+
+fn single(b: &Bounds) -> bool {
+    matches!((b.min, b.max), (Some(1.0), Some(1.0)) | (None, Some(1.0)))
 }
 
 /// Cycles a second above which a line is too fast to see as a blink.

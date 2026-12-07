@@ -74,6 +74,10 @@ pub fn advice(file: &CheckFile, check: &Check) -> String {
             "The check looks at when {pin} first turns on and whether it stays on. Which condition in your program turns {pin} on, and is it the one the requirement names?"
         ),
         What::Display { .. } => "The check reads the rows the display shows: row 0 at the top, the left pixel first. Which bytes does your program send for each row, and in which order are the bits?".to_string(),
+        What::PartState { part, .. } => format!(
+            "The check reads what {} shows over that time. Which writes in your program set it, and do they run as often, and with the values, the requirement names?",
+            file.label(part)
+        ),
     }
 }
 

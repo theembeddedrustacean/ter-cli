@@ -81,6 +81,8 @@ fn shown_within(
                     value["text"] = json!(plain);
                 }
                 EventKind::Reset | EventKind::Power { .. } | EventKind::Display { .. } => {}
+                // A part's state is for the checks, not the page.
+                EventKind::PartState { .. } => return None,
             }
             Some((event.t_us, text_len, value))
         })
