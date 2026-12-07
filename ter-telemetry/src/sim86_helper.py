@@ -27,6 +27,13 @@ change and at most once per 50 ms of simulated time),
 the board that finds it further on (ten times a second or so), "data"
 with what a part of the request's "data_parts" shows ("part", "t_ms",
 "state", the whole of it) each time sim86 says it changed,
+"lane" (the shown nets measured in buckets, said once sim86 measures
+them, before any of their pins and again after a reset), "bucket" (one
+lane net's 100 ms of simulated time, said in order once the board is
+past it: "from_ns", "to_ns", "edges", "rises", "duty", the "start" and
+end "level", and its "changes" [t_ns, level] while it has fewer than 21;
+a lane net's pins then carry "record": ter keeps them, and shows the net
+from its buckets),
 "recording" once the check's time is up (its window in full, in the shape
 `run` answers with; a run that ends sooner has none) and "ended". It runs with no simulated-time limit and stops the run when it
 reads the line `stop` on standard input, or when standard input closes, so
@@ -131,6 +138,12 @@ OVERLAP_NS = 300_000_000
 # 0.2): this many are out at once, so one still leaves every POLL_S.
 LOOKS = 2
 TAIL_NS = 300_000_000
+# A shown net measured a bucket at a time (Lane): this long a bucket, as
+# ter sums a fast line up (model.rs BUCKET_MS), at most this many asked for
+# a net in one look, each listing its changes up to this many.
+BUCKET_NS = 100_000_000
+BUCKETS_A_LOOK = 15
+BUCKET_LIST = 21
 # sim86 takes at most 10 observations a second from a run (or what its
 # package says it takes), and refuses more: the looks and the reads beside
 # them leave one fewer in any OBSERVE_S. While a read waits, the looks
@@ -762,6 +775,10 @@ class Shows:
                 try:
                     t, value = float(sample[0]), sample[1]
                 except (TypeError, ValueError, IndexError):
+                    continue
+                if value is None:
+                    # sim86 sends a part's state, then a lone null a frame
+                    # later (a MAX7219, 18 ms on): not a state of its own.
                     continue
                 state = dict(self.state.get(part, {}))
                 if isinstance(value, dict):
@@ -1401,9 +1418,10 @@ class Looks:
     at once, and they are taken in the order they left, each with the time
     it came back."""
 
-    def __init__(self, run, gate=None):
+    def __init__(self, run, gate=None, lane=None):
         self.run = run
         self.gate = gate
+        self.lane = lane
         self.out = []
         self.lock = threading.Lock()
         self.back = threading.Event()
@@ -1425,10 +1443,27 @@ class Looks:
             self.left = now
             look = {"done": False}
             self.out.append(look)
+        lane = self.lane
+        specs = lane.specs(now) if lane is not None and lane.on is not False else None
 
         def go():
             try:
-                look["snapshot"] = self.run._observe(min(MAX_WINDOW_NS, reach))
+                if specs:
+                    try:
+                        snapshot = self.run._observe(min(MAX_WINDOW_NS, reach), measure=specs)
+                    except TypeError:
+                        # A package with no measure: the lane is off.
+                        lane.on = False
+                        snapshot = self.run._observe(min(MAX_WINDOW_NS, reach))
+                    except Exception as e:  # noqa: BLE001 - a measure refused turns the lane off
+                        if limited(e) or lane.on:
+                            raise
+                        lane.on = False
+                        snapshot = self.run._observe(min(MAX_WINDOW_NS, reach))
+                    snapshot["_specs"] = specs
+                else:
+                    snapshot = self.run._observe(min(MAX_WINDOW_NS, reach))
+                look["snapshot"] = snapshot
             except Exception as e:  # noqa: BLE001 - raised where it is taken
                 if not limited(e):
                     look["error"] = e
@@ -1464,6 +1499,119 @@ class Looks:
                 # Refused as one too many: the next look reaches back.
                 continue
             yield look["snapshot"], look["at"]
+
+
+class Lane:
+    """The shown nets measured a bucket of BUCKET_NS at a time, beside the
+    looks: each look asks sim86 for the buckets from where each net is
+    said to on past the board's time, and every bucket that comes back
+    whole is said as "bucket" (its changes, its rising edges, its duty,
+    the level it ends at, and its changes one by one while there are few),
+    in order. ter shows a lane net from its buckets only, so its time line
+    never passes a bucket it has not had: what it draws is never drawn
+    again. The nets' pins are still said, for ter's record of them, with
+    "record". A package or sim86 that does not measure turns it off, and
+    the nets are said by their pins alone, as before."""
+
+    def __init__(self, nets):
+        self.nets = list(nets)
+        self.lock = threading.Lock()
+        # None until the first look says whether sim86 measures.
+        self.on = None
+        self.to_ns = {net: 0 for net in self.nets}
+        self.board_ns = 0
+        self.board_at = time.monotonic()
+
+    def restart(self):
+        """A new run from 0: the same nets, measured the same way."""
+        with self.lock:
+            self.to_ns = {net: 0 for net in self.nets}
+            self.board_ns = 0
+            self.board_at = time.monotonic()
+
+    def saw(self, board_ns, at):
+        with self.lock:
+            if board_ns >= self.board_ns:
+                self.board_ns, self.board_at = board_ns, at
+
+    def specs(self, now):
+        """The buckets a look asks for: each net's from where it is said
+        to a little past where the board should be by the time the look
+        is answered."""
+        with self.lock:
+            est = self.board_ns + int(max(0.0, now - self.board_at) * 1.5e9) + 2 * BUCKET_NS
+            out = []
+            for net in self.nets:
+                a = self.to_ns[net]
+                for _ in range(BUCKETS_A_LOOK):
+                    out.append({"wire": net, "fromNs": a, "toNs": a + BUCKET_NS, "list": BUCKET_LIST})
+                    a += BUCKET_NS
+                    if a >= est:
+                        break
+            return out
+
+    def took(self, snapshot):
+        """What a look back measured, said bucket by bucket. The first
+        look says whether sim86 measures at all."""
+        specs = snapshot.get("_specs")
+        measured = snapshot.get("measured")
+        if not specs:
+            return
+        with self.lock:
+            if self.on is None:
+                self.on = isinstance(measured, list)
+                if self.on:
+                    say({"ev": "lane", "nets": self.nets})
+            if not self.on or not isinstance(measured, list):
+                return
+            for spec, got in zip(specs, measured):
+                net = spec["wire"]
+                if not isinstance(got, dict) or got.get("wire", net) != net:
+                    continue
+                if spec["fromNs"] != self.to_ns.get(net):
+                    continue
+                bucket = whole_bucket(spec, got)
+                if bucket is None:
+                    continue
+                say(bucket)
+                self.to_ns[net] = spec["toNs"]
+
+
+def whole_bucket(spec, got):
+    """A bucket sim86 measured, as it is said; None when it is not whole
+    yet (the board is not past its end)."""
+    try:
+        if got.get("partial") or int(got.get("fromNs")) != spec["fromNs"] or int(got.get("toNs")) != spec["toNs"]:
+            return None
+        if int(got.get("measuredToNs", spec["toNs"])) < spec["toNs"]:
+            return None
+        level = 1 if got.get("level") == "high" else 0
+        edges = int(got.get("edges") or 0)
+        rises = int(got.get("rising") or 0)
+        falls = int(got.get("falling") or 0)
+    except (TypeError, ValueError):
+        return None
+    duty = got.get("duty")
+    duty = float(level) if duty is None else max(0.0, min(1.0, float(duty)))
+    # The level it starts at: one rise more than falls ends it high.
+    start = level if rises == falls else (0 if rises > falls else 1)
+    bucket = {"ev": "bucket", "net": spec["wire"], "from_ns": spec["fromNs"], "to_ns": spec["toNs"],
+              "edges": edges, "rises": rises, "duty": duty, "start": start, "level": level}
+    listed = got.get("listed")
+    if edges < BUCKET_LIST and isinstance(listed, list):
+        changes, now = [], start
+        for item in listed:
+            try:
+                t = int(item.get("timeNs"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            new = 1 if item.get("level") == "high" else 0
+            if spec["fromNs"] <= t < spec["toNs"] and new != now:
+                changes.append([t, new])
+                now = new
+        if len(changes) <= edges and now == level:
+            bucket["changes"] = changes
+    return bucket
 
 
 class Said:
@@ -1526,12 +1674,18 @@ class Tail:
         self.quiet = quiet
         # A quiet tail's levels, [(t_ns, level)], oldest first.
         self.changes = []
+        # Its net is shown from its buckets (Lane): its pins are for ter's
+        # record of it only.
+        self.record = False
 
     def said(self, t, level):
         if self.quiet:
             self.changes.append((t, level))
         elif not self.gone:
-            self.times.pin({"ev": "pin", "t_ns": t, "net": self.pin, "level": level})
+            event = {"ev": "pin", "t_ns": t, "net": self.pin, "level": level}
+            if self.record:
+                event["record"] = True
+            self.times.pin(event)
 
     def close(self):
         """Nothing more is said, once a slice being read is in."""
@@ -1982,6 +2136,8 @@ def live(request):
 
             gate = Gate(sum(1 for pins in (watch, shown) if pins), getattr(sim86, "OBSERVES_PER_S", OBSERVES_PER_S))
             tails = {pin: Tail(pin, quiet=pin in analog, run=run, times=said, gate=gate) for pin in observed}
+            for pin in lane.nets:
+                tails[pin].record = bool(lane.on)
             volts = {pin: Volts(tails[pin]) for pin in observed if pin in analog}
             catcher = Catcher(tails)
             catcher.start()
@@ -1991,8 +2147,10 @@ def live(request):
             recorder.start()
             return said, tails, volts, catcher, recorder, gate
 
+        # The shown nets that are not analog are measured in buckets.
+        lane = Lane([pin for pin in shown if pin not in analog])
         said, tails, volts, catcher, recorder, gate = fresh()
-        looks = Looks(run, gate)
+        looks = Looks(run, gate, lane if lane.nets else None)
         now_ns = 0
         looked = time.monotonic()
         while True:
@@ -2025,12 +2183,16 @@ def live(request):
                     break
                 observed = watch + shown
                 say({"ev": "reset", "id": reset, "run": run.id})
+                lane.nets = [pin for pin in lane.nets if pin in shown]
+                lane.restart()
+                if lane.on and lane.nets:
+                    say({"ev": "lane", "nets": lane.nets})
                 lines.follow(run)
                 shows.follow(run)
                 run.resume()
                 said, tails, volts, catcher, recorder, gate = fresh()
                 # The old run's looks still out are left to it.
-                looks = Looks(run, gate)
+                looks = Looks(run, gate, lane if lane.nets else None)
                 now_ns = 0
                 looked = time.monotonic()
                 continue
@@ -2044,6 +2206,13 @@ def live(request):
                             if isinstance(snapshot.get("simulationTimeNs"), int):
                                 board_ns = snapshot["simulationTimeNs"]
                                 told.saw(run, board_ns, back)
+                                lane.saw(board_ns, back)
+                            # The buckets first: a lane net's pins after
+                            # them are for the record.
+                            lane.took(snapshot)
+                            if lane.on:
+                                for pin in lane.nets:
+                                    tails[pin].record = True
                             wires = snapshot.get("wires", [])
                             for wire in wires:
                                 tail = tails.get(wire.get("id"))
@@ -2073,7 +2242,8 @@ def live(request):
                     # this time are late.
                     looked = wall
                     said.time(now_ns, {pin: t.to_ns for pin, t in tails.items()
-                                       if pin not in watch and not t.quiet and t.to_ns < now_ns})
+                                       if pin not in watch and not t.quiet and not t.record
+                                       and t.to_ns < now_ns})
                 lines.heard(run)
                 if run.ended is None:
                     recorder.offer(now_ns - TAIL_NS)

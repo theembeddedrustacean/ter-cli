@@ -36,11 +36,19 @@
 //! (`/live/<id>/edges`) when it is zoomed in far enough to draw them. The
 //! ops and the snapshot do not carry them.
 //!
+//! A line the producer measures in buckets (a lane line, see
+//! [`Model::heard_bucket`]) is sent ahead of the shown clock: a fast
+//! bucket's summary as soon as it is heard, a slow one's changes in the
+//! diff right after the clock passes them. The shown clock never passes
+//! the end of the last bucket heard of any lane line, so the page has each
+//! lane line's summary or changes before it draws that time, and never
+//! draws a stretch one way and then again another.
+//!
 //! The producer is the live run's helper today (see `live.rs`); a
 //! hardware run would be another, calling the same `heard_*` methods with
 //! device times. Lines a venue cannot see are `observed: false`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -78,6 +86,15 @@ const BUCKET_MS: f64 = 100.0;
 const MARKS_KEPT: usize = 200;
 const FAST_EDGES: usize = 20;
 const SLOW_EDGES: usize = 10;
+/// How far the shown clock may run past a lane line's last bucket before
+/// it stops waiting for it: a producer that stops measuring never holds
+/// the clock for good.
+const LANE_GIVE_UP_MS: f64 = 3_000.0;
+/// A fast lane bucket alike enough to the one before is sent with the
+/// same duty and rate, so the page joins them into one band that is never
+/// drawn again in another shade: the page joins two under 0.02 of duty
+/// apart (and close in rate), and these are a little wider.
+const SAME_DUTY: f64 = 0.021;
 
 pub mod edges;
 
@@ -653,6 +670,9 @@ pub struct Clock {
     held: Option<f64>,
     /// The board time it plays out to, once the run is over.
     ending: Option<f64>,
+    /// The board time every lane line is heard up to: the shown time
+    /// stays there while the run goes on.
+    known: Option<f64>,
 }
 
 impl Default for Clock {
@@ -667,6 +687,7 @@ impl Default for Clock {
             last: None,
             held: None,
             ending: None,
+            known: None,
         }
     }
 }
@@ -795,7 +816,11 @@ impl Clock {
             };
             dt * self.speed() * rate
         };
-        self.shown = (self.shown + step).min(self.complete).max(self.shown);
+        let mut cap = self.complete;
+        if let (Some(known), None, None) = (self.known, self.held, self.ending) {
+            cap = cap.min(known.max(self.complete - LANE_GIVE_UP_MS));
+        }
+        self.shown = (self.shown + step).min(cap).max(self.shown);
     }
 
     /// The run is over: what was heard plays out to its end, at most
@@ -823,6 +848,17 @@ impl Clock {
 #[derive(Debug, Clone)]
 enum Heard {
     Edge {
+        line: String,
+        level: u8,
+    },
+    /// A change of a lane line, from its bucket: sent as it is shown.
+    Lane {
+        line: String,
+        level: u8,
+    },
+    /// A change of a lane line for its record only: the page has it from
+    /// the line's buckets.
+    Record {
         line: String,
         level: u8,
     },
@@ -878,6 +914,16 @@ struct Line {
     heard_bucket: f64,
     heard_count: usize,
     heard_fast: bool,
+    /// Shown from its buckets (a lane line): how far they are heard, the
+    /// level the last ends at, whether it was fast, and the duty and rate
+    /// the last fast one was sent with.
+    lane: bool,
+    lane_to: f64,
+    lane_level: Option<u8>,
+    lane_fast: bool,
+    band: Option<(f64, f64)>,
+    /// The level its record last took.
+    rec_level: Option<u8>,
 }
 
 impl Line {
@@ -950,6 +996,8 @@ pub struct Model {
     record: Option<edges::Record>,
     /// Why the run ended, while what was heard still plays out.
     ending: Option<(String, String)>,
+    /// The lines the producer measures in buckets, for the whole run.
+    lane: BTreeSet<String>,
 }
 
 impl Model {
@@ -985,6 +1033,7 @@ impl Model {
             keep: None,
             record: None,
             ending: None,
+            lane: BTreeSet::new(),
         };
         model.clear();
         model
@@ -1058,8 +1107,15 @@ impl Model {
             .manifest
             .lines
             .values()
-            .map(|name| (name.clone(), Line::default()))
+            .map(|name| {
+                let line = Line {
+                    lane: self.lane.contains(name),
+                    ..Line::default()
+                };
+                (name.clone(), line)
+            })
             .collect();
+        self.lane_known();
         self.inputs = self
             .manifest
             .inputs
@@ -1118,6 +1174,148 @@ impl Model {
             );
         }
         self.hear(t, Heard::Edge { line, level });
+    }
+
+    /// A change of lane net `net` at board time `t`, for the line's record
+    /// only: the page has it from the line's buckets. On a line that is not
+    /// a lane line, it is a change as [`Self::heard_edge`] takes it, late.
+    pub fn heard_record(&mut self, now: f64, net: &str, t: f64, level: u8) {
+        let Some(line) = self.manifest.lines.get(net).cloned() else {
+            return;
+        };
+        if !self.lane.contains(&line) {
+            self.heard_edge(now, net, t, level, None, true);
+            return;
+        }
+        self.clock.seen(t);
+        self.hear(t, Heard::Record { line, level });
+    }
+
+    /// The producer measures nets `nets` in buckets from now on, for the
+    /// whole run: each is shown from its buckets (see [`Self::heard_bucket`]).
+    pub fn heard_lane(&mut self, nets: &[String]) {
+        for net in nets {
+            let Some(name) = self.manifest.lines.get(net).cloned() else {
+                continue;
+            };
+            if let Some(line) = self.lines.get_mut(&name) {
+                line.lane = true;
+            }
+            self.lane.insert(name);
+        }
+        self.lane_known();
+    }
+
+    /// One bucket of lane net `net`, board time `from` to `to`, heard at
+    /// wall time `now`, in order: `edges` changes, `rises` of them rising,
+    /// high for `duty` of it, starting at level `start` and ending at
+    /// `level`; `changes`, each with its time, while it holds few. A fast
+    /// one (FAST_EDGES changes or more, or SLOW_EDGES or more right after
+    /// a fast one, or one with no changes said) is sent at once as its
+    /// summary; a slow one's changes are sent as the shown clock passes
+    /// them, after the level it starts at, at its start, whenever the line
+    /// was fast or that level is news. The shown clock waits for buckets:
+    /// how late they arrive sets the playout delay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heard_bucket(
+        &mut self,
+        now: f64,
+        net: &str,
+        from: f64,
+        to: f64,
+        edges: u64,
+        rises: u64,
+        duty: f64,
+        start: u8,
+        level: u8,
+        changes: Option<&[(f64, u8)]>,
+    ) {
+        let Some(name) = self.manifest.lines.get(net).cloned() else {
+            return;
+        };
+        let Some(line) = self.lines.get_mut(&name) else {
+            return;
+        };
+        if !line.lane || from < line.lane_to - 1e-6 || to <= from {
+            return;
+        }
+        let edges = edges as usize;
+        let fast =
+            changes.is_none() || edges >= FAST_EDGES || (line.lane_fast && edges >= SLOW_EDGES);
+        if fast {
+            let hz = rises as f64 * 1000.0 / (to - from);
+            let duty = round3(duty.clamp(0.0, 1.0));
+            let (duty, hz) = match line.band {
+                Some((d0, h0))
+                    if line.lane_fast
+                        && (from - line.lane_to).abs() < 1.0
+                        && (duty - d0).abs() < SAME_DUTY
+                        && (hz - h0).abs() <= (hz.max(h0) * 0.02).max(1.0) + 0.5 =>
+                {
+                    (d0, h0)
+                }
+                _ => (duty, hz),
+            };
+            line.band = Some((duty, hz));
+            line.sent = Some(level);
+            line.summary = Some(json!({"from_ms": round3(from), "to_ms": round3(to),
+                                       "duty": duty, "hz": hz}));
+            line.lane_fast = true;
+            self.ops.push(json!([
+                "summary",
+                name,
+                round3(from),
+                round3(to),
+                duty,
+                hz,
+                level
+            ]));
+        } else {
+            let mut at = Vec::new();
+            if line.lane_fast || line.lane_level != Some(start) {
+                at.push((from, start));
+            }
+            let mut now_level = start;
+            for &(t, new) in changes.unwrap_or_default() {
+                if t >= from && t < to && new != now_level {
+                    at.push((t, new));
+                    now_level = new;
+                }
+            }
+            line.lane_fast = false;
+            line.band = None;
+            for (t, level) in at {
+                self.hear(
+                    t,
+                    Heard::Lane {
+                        line: name.clone(),
+                        level,
+                    },
+                );
+            }
+        }
+        if let Some(line) = self.lines.get_mut(&name) {
+            line.lane_level = Some(level);
+            line.lane_to = to;
+        }
+        self.clock.arrived(now, from);
+        self.lane_known();
+    }
+
+    /// Whether line `line` is shown from its buckets.
+    pub fn lane_line(&self, line: &str) -> bool {
+        self.lane.contains(line)
+    }
+
+    /// The shown clock waits for the lane line heard least far.
+    fn lane_known(&mut self) {
+        let known = self
+            .lines
+            .values()
+            .filter(|l| l.lane)
+            .map(|l| l.lane_to)
+            .fold(f64::INFINITY, f64::min);
+        self.clock.known = known.is_finite().then_some(known);
     }
 
     /// Everything up to board time `t` has been heard.
@@ -1358,7 +1556,17 @@ impl Model {
     /// state, and send the diff; a run over ends once all of it is shown.
     pub fn tick(&mut self, now: f64) {
         if self.run.status != "ended" {
-            self.clock.advance(now);
+            if !self.lane.is_empty() {
+                // The lane lines' summaries heard since go out before the
+                // clock that reaches them, and the clock before the
+                // changes it passed: the page places each at its own time.
+                self.flush();
+                self.clock.advance(now);
+                self.push_clock(false);
+                self.flush();
+            } else {
+                self.clock.advance(now);
+            }
             let shown = self.clock.shown;
             self.release_upto(shown);
             self.roll_lines(shown);
@@ -1384,6 +1592,17 @@ impl Model {
         for (t, _, what) in items {
             match what {
                 Heard::Edge { line, level } => self.edge(&line, t, level),
+                Heard::Lane { line, level } => self.lane_edge(&line, t, level),
+                Heard::Record { line, level } => {
+                    if let Some(l) = self.lines.get_mut(&line)
+                        && l.rec_level != Some(level)
+                    {
+                        l.rec_level = Some(level);
+                        if let Some(record) = self.record.as_mut() {
+                            record.edge(&line, t, level);
+                        }
+                    }
+                }
                 Heard::Volts { line, volts } => {
                     if let Some(l) = self.lines.get_mut(&line)
                         && l.volts.is_none_or(|v| (v - volts).abs() > 1e-3)
@@ -1482,10 +1701,26 @@ impl Model {
         }
     }
 
+    /// A lane line's change from its bucket, as the shown clock passes
+    /// it: always sent, as the page ends the line's band with it.
+    fn lane_edge(&mut self, name: &str, t: f64, level: u8) {
+        let Some(line) = self.lines.get_mut(name) else {
+            return;
+        };
+        line.level = Some(level);
+        line.sent = Some(level);
+        line.summary = None;
+        if line.edges.back().is_none_or(|(_, l)| *l != level) {
+            line.edges.push_back((t, level));
+        }
+        self.ops.push(json!(["edge", name, round3(t), level]));
+    }
+
     fn roll_lines(&mut self, upto: f64) {
         let names: Vec<(String, f64)> = self
             .lines
             .iter()
+            .filter(|(_, l)| !l.lane)
             .map(|(name, l)| (name.clone(), upto.min(l.heard_to.unwrap_or(upto))))
             .collect();
         for (name, upto) in names {

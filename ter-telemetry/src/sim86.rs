@@ -1212,6 +1212,28 @@ pub enum LiveLine {
         volts: Option<f64>,
         /// Filled in behind the board: a busy net read in slices.
         late: bool,
+        /// A lane net's (see [`LiveLine::Lane`]): for ter's record of the
+        /// net only, as the net is shown from its buckets.
+        record: bool,
+    },
+    /// The shown nets the helper measures in buckets of 100 ms, said
+    /// before any of their pins (and again after a reset).
+    Lane { nets: Vec<String> },
+    /// One bucket of a lane net, `from_ns` to `to_ns` of simulated time,
+    /// said in order once the board is past it: how many changes it
+    /// holds, how many of them rise, the share of it the net is high,
+    /// the level it starts and ends at, and while it holds few changes,
+    /// each of them.
+    Bucket {
+        net: String,
+        from_ns: u64,
+        to_ns: u64,
+        edges: u64,
+        rises: u64,
+        duty: f64,
+        start: u8,
+        level: u8,
+        changes: Option<Vec<(u64, u8)>>,
     },
     /// What a part the request names in `data_parts` shows (a display's
     /// pixels, a servo's angle), whole, at `t_ms` of simulated time: said
@@ -1314,7 +1336,37 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
             level: u8::from(v.get("level")?.as_u64()? != 0),
             volts: v.get("volts").and_then(Value::as_f64),
             late: v.get("late").and_then(Value::as_bool).unwrap_or(false),
+            record: v.get("record").and_then(Value::as_bool).unwrap_or(false),
         }),
+        Some("lane") => Some(LiveLine::Lane {
+            nets: v
+                .get("nets")?
+                .as_array()?
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect(),
+        }),
+        Some("bucket") => {
+            let bit = |k: &str| v.get(k).and_then(Value::as_u64).map(|l| u8::from(l != 0));
+            Some(LiveLine::Bucket {
+                net: text("net")?,
+                from_ns: v.get("from_ns")?.as_u64()?,
+                to_ns: v.get("to_ns")?.as_u64()?,
+                edges: v.get("edges")?.as_u64()?,
+                rises: v.get("rises").and_then(Value::as_u64).unwrap_or(0),
+                duty: v.get("duty")?.as_f64()?.clamp(0.0, 1.0),
+                level: bit("level")?,
+                start: bit("start").or_else(|| bit("level"))?,
+                changes: v.get("changes").and_then(Value::as_array).map(|changes| {
+                    changes
+                        .iter()
+                        .filter_map(|c| {
+                            Some((c.get(0)?.as_u64()?, u8::from(c.get(1)?.as_u64()? != 0)))
+                        })
+                        .collect()
+                }),
+            })
+        }
         Some("serial") => Some(LiveLine::Serial {
             t_ms: v.get("t_ms")?.as_f64()?,
             source: text("source")?,
@@ -2900,6 +2952,53 @@ mod tests {
             })
         );
         assert_eq!(
+            live_line(r#"{"ev": "pin", "t_ns": 9, "net": "mcu.D13", "level": 1, "record": true}"#),
+            Some(LiveLine::Pin {
+                t_ns: 9,
+                net: "mcu.D13".into(),
+                level: 1,
+                volts: None,
+                late: false,
+                record: true
+            })
+        );
+        assert_eq!(
+            live_line(r#"{"ev": "lane", "nets": ["mcu.D13", "mcu.D11"]}"#),
+            Some(LiveLine::Lane {
+                nets: vec!["mcu.D13".into(), "mcu.D11".into()]
+            })
+        );
+        assert_eq!(
+            live_line(
+                r#"{"ev": "bucket", "net": "mcu.D13", "from_ns": 100000000, "to_ns": 200000000,
+                    "edges": 2, "rises": 1, "duty": 0.25, "start": 0, "level": 0,
+                    "changes": [[150000000, 1], [175000000, 0]]}"#
+            ),
+            Some(LiveLine::Bucket {
+                net: "mcu.D13".into(),
+                from_ns: 100_000_000,
+                to_ns: 200_000_000,
+                edges: 2,
+                rises: 1,
+                duty: 0.25,
+                start: 0,
+                level: 0,
+                changes: Some(vec![(150_000_000, 1), (175_000_000, 0)])
+            })
+        );
+        // A busy bucket says no changes one by one.
+        assert!(matches!(
+            live_line(
+                r#"{"ev": "bucket", "net": "mcu.D13", "from_ns": 0, "to_ns": 100000000,
+                    "edges": 400, "rises": 200, "duty": 0.5, "start": 1, "level": 1}"#
+            ),
+            Some(LiveLine::Bucket {
+                changes: None,
+                edges: 400,
+                ..
+            })
+        ));
+        assert_eq!(
             live_line(r#"{"ev": "data", "part": "sv1", "t_ms": 120.5, "state": {"angle": 90}}"#),
             Some(LiveLine::Data {
                 part: "sv1".into(),
@@ -2914,7 +3013,8 @@ mod tests {
                 net: "mcu.D13".into(),
                 level: 1,
                 volts: None,
-                late: false
+                late: false,
+                record: false
             })
         );
         assert_eq!(
@@ -2924,7 +3024,8 @@ mod tests {
                 net: "mcu.A0".into(),
                 level: 0,
                 volts: Some(1.65),
-                late: false
+                late: false,
+                record: false
             })
         );
         assert_eq!(
@@ -2934,7 +3035,8 @@ mod tests {
                 net: "mcu.D15".into(),
                 level: 1,
                 volts: None,
-                late: true
+                late: true,
+                record: false
             })
         );
         assert_eq!(

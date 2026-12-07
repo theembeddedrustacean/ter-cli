@@ -5768,6 +5768,93 @@ async fn a_live_runs_busy_pin_is_summed_up_for_the_whole_run() {
     }
 }
 
+/// With a sim86 that measures, a live run's LED is shown from its 100 ms
+/// buckets: each summary is sent before the shown clock reaches it, each
+/// slow change once the clock has passed it, so the page never draws a
+/// stretch of it twice. Its changes are still kept for the page to read
+/// edge by edge, while a view following the run is told to draw the
+/// buckets.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_runs_measured_pin_is_sent_in_step_with_the_shown_clock() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    std::fs::write(
+        m.sim86_bin().join("flood"),
+        "[1000000000, 4000000000, 500000]",
+    )
+    .unwrap();
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    std::fs::write(m.sim86_bin().join("measure"), "1").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut model = LiveStream::open_model(&served, &id).await;
+    let (mut clock, mut summed, mut slow) = (0.0_f64, Vec::new(), Vec::new());
+    while clock < 4500.0 {
+        let (name, data) = tokio::time::timeout(Duration::from_secs(30), model.next())
+            .await
+            .unwrap_or_else(|_| panic!("the clock stopped at {clock}"))
+            .unwrap();
+        if name != "diff" {
+            continue;
+        }
+        for op in data["ops"].as_array().unwrap() {
+            match (op[0].as_str(), op[1].as_str()) {
+                (Some("clock"), _) => clock = clock.max(op[1].as_f64().unwrap()),
+                (Some("summary"), Some("user_led")) => {
+                    let from = op[2].as_f64().unwrap();
+                    assert!(from >= clock - 1e-6, "summary at {from}, clock {clock}");
+                    summed.push((from, op[4].as_f64().unwrap(), op[5].as_f64().unwrap()));
+                }
+                (Some("edge"), Some("user_led")) => {
+                    let t = op[2].as_f64().unwrap();
+                    assert!(t <= clock + 1e-6, "edge at {t}, clock {clock}");
+                    slow.push(t);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        !m.sim86_saw("measures").is_empty(),
+        "sim86 was not asked to measure"
+    );
+    let full: Vec<&(f64, f64, f64)> = summed
+        .iter()
+        .filter(|s| (1100.0..3900.0).contains(&s.0))
+        .collect();
+    assert_eq!(full.len(), 28, "{summed:?}");
+    for (from, duty, hz) in &full {
+        assert!(
+            (duty - 0.5).abs() < 0.02 && (hz - 1000.0).abs() <= 10.0,
+            "{from}: {summed:?}"
+        );
+    }
+    // The heartbeat before the flood is sent change by change.
+    assert!(slow.iter().any(|t| *t < 1000.0), "{slow:?}");
+    assert!(
+        slow.iter().all(|t| !(1100.0..3900.0).contains(t)),
+        "{slow:?}"
+    );
+
+    // Its changes are kept, edge by edge.
+    let (status, w) = served
+        .live_edges(&id, "line=user_led&from_ms=1200.25&to_ms=1205.25&epoch=1")
+        .await;
+    assert_eq!((status, &w["status"]), (200, &json!("ok")), "{w}");
+    assert_eq!(w["edges"].as_array().unwrap().len(), 10, "{w}");
+    // A view following the run draws the buckets instead.
+    let (_, w) = served
+        .live_edges(&id, "line=user_led&from_ms=1000&to_ms=1000000&epoch=1")
+        .await;
+    assert_eq!(w["status"], "too_many", "{w}");
+    assert_eq!(w["to_ms"].as_f64(), Some(1_000_000.0), "{w}");
+    served.live_post(&id, "stop", json!({})).await;
+}
+
 impl Served {
     /// What `/live/<id>/edges` answers the lesson page with for `query`.
     async fn live_edges(&self, id: &str, query: &str) -> (u16, Value) {

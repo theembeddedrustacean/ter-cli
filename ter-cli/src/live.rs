@@ -292,6 +292,9 @@ type Reply = oneshot::Sender<Result<Value, CliError>>;
 /// model command it was asked as, if any.
 type Asked = (LiveControl, Reply, Option<String>);
 
+/// A window asked this far past the shown time follows the run as it goes.
+const FOLLOWING_MS: f64 = 30_000.0;
+
 /// How long a run's model can still be read once the run is over.
 const MODEL_KEPT: Duration = Duration::from_secs(600);
 /// How often the model's shown clock moves on.
@@ -645,9 +648,10 @@ impl Live {
                 format!("Live run {} is over and its record is gone.", self.id),
             ));
         }
-        let (epoch, found) = {
+        let (epoch, found, lane) = {
             let mut model = self.model();
-            (model.epoch, model.record_of(&ask.line))
+            let lane = model.lane_line(&ask.line) && model.run.status != "ended";
+            (model.epoch, model.record_of(&ask.line), lane)
         };
         let Some((kept, shown)) = found else {
             return Err(CliError::new(
@@ -661,6 +665,16 @@ impl Live {
                                 "from_ms": model::round3(from), "to_ms": model::round3(to)});
         if ask.epoch.is_some_and(|e| e != epoch) {
             answer["status"] = json!("stale");
+            return Ok(answer);
+        }
+        if lane && ask.to_ms > shown + FOLLOWING_MS {
+            // A view following a lane line as the run goes: the page draws
+            // the model's buckets, which are sent ahead of the shown time,
+            // and never redraws them from the record as it catches up.
+            // Held for the window asked, so it is not asked again until the
+            // view leaves it.
+            answer["status"] = json!("too_many");
+            answer["to_ms"] = json!(model::round3(ask.to_ms));
             return Ok(answer);
         }
         if let Some(at) = kept.stopped_at
@@ -1395,12 +1409,36 @@ impl Drive {
                         let _ = writeln!(tape, "{}", json!({"w": self.live.now(), "line": line}));
                     }
                     match sim86::live_line(&line) {
-                        Some(LiveLine::Pin { t_ns, net, level, volts, late }) => {
+                        Some(LiveLine::Lane { nets }) => {
+                            self.live.model().heard_lane(&nets);
+                        }
+                        Some(LiveLine::Bucket { net, from_ns, to_ns, edges, rises, duty, start, level, changes }) => {
+                            let now = self.live.now();
+                            let changes: Option<Vec<(f64, u8)>> = changes
+                                .map(|c| c.into_iter().map(|(t, l)| (t as f64 / 1e6, l)).collect());
+                            self.live.model().heard_bucket(
+                                now,
+                                &net,
+                                from_ns as f64 / 1e6,
+                                to_ns as f64 / 1e6,
+                                edges,
+                                rises,
+                                duty,
+                                start,
+                                level,
+                                changes.as_deref(),
+                            );
+                        }
+                        Some(LiveLine::Pin { t_ns, net, level, volts, late, record }) => {
                             self.setup_upto(t_ns as f64 / 1e6);
                             let now = self.live.now();
-                            self.live
-                                .model()
-                                .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts, late);
+                            if record {
+                                self.live.model().heard_record(now, &net, t_ns as f64 / 1e6, level);
+                            } else {
+                                self.live
+                                    .model()
+                                    .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts, late);
+                            }
                             // A net left out as a pin already shown is not sent.
                             if let Some((name, pin)) = self.nets.get(&net).cloned() {
                                 let mut event = json!({

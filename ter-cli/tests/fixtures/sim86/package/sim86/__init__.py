@@ -353,6 +353,33 @@ def _beat_trace(start, to, held, flood):
             "initialState": initial, "edges": [], "buckets": buckets}
 
 
+def _measured(spec, now):
+    """One bucket of a net as `_observe(measure=...)` measures it: the
+    LED's edges in [fromNs, toNs), any other net low throughout; partial
+    while the board is not past its end."""
+    a, b = int(spec["fromNs"]), int(spec["toNs"])
+    got = {"wire": spec["wire"], "fromNs": a, "toNs": b}
+    if b > now:
+        got.update(partial=True, measuredToNs=now)
+        return got
+    if spec["wire"] == "mcu.D1":
+        flood = _flood()
+        edges = _beat_edges(a - 1, b - 1, flood) or []
+        level = _beat_level(b - 1, flood)
+        at, now_level, high = a, _beat_level(a - 1, flood) if a > 0 else _beat_level(0, flood), 0
+        for t, new in edges:
+            high += (t - at) * now_level
+            at, now_level = t, new
+        high += (b - at) * now_level
+        duty = high / (b - a)
+    else:
+        edges, level, duty = [], 0, 0.0
+    got.update(measuredToNs=b, edges=len(edges), rising=sum(1 for _, v in edges if v),
+               falling=sum(1 for _, v in edges if not v), duty=duty, level="high" if level else "low",
+               listed=[{"timeNs": t, "level": "high" if v else "low"} for t, v in edges[:int(spec.get("list", 0))]])
+    return got
+
+
 class PartHandle:
     def __init__(self, run, part_id):
         self._run, self.id = run, part_id
@@ -578,7 +605,11 @@ class Run:
             _note("looks", str(int(time.time() * 1000)))
         if slow is not None and not self._paused:
             time.sleep(float(slow) / 1000)
-        return {"simulationTimeNs": now, "wires": wires}
+        out = {"simulationTimeNs": now, "wires": wires}
+        if measure is not None and _setting("measure") is not None:
+            _note("measures", json.dumps([[m["wire"], m["fromNs"]] for m in measure]))
+            out["measured"] = [_measured(m, now) for m in measure]
+        return out
 
     def stop(self):
         if self._ended is None:

@@ -245,9 +245,40 @@ fn replay(tape: &Tape) -> Replayed {
                 level,
                 volts,
                 late,
+                record: false,
             }) => out
                 .model
                 .heard_edge(now, &net, t_ns as f64 / 1e6, level, volts, late),
+            Some(LiveLine::Pin {
+                t_ns, net, level, ..
+            }) => out.model.heard_record(now, &net, t_ns as f64 / 1e6, level),
+            Some(LiveLine::Lane { nets }) => out.model.heard_lane(&nets),
+            Some(LiveLine::Bucket {
+                net,
+                from_ns,
+                to_ns,
+                edges,
+                rises,
+                duty,
+                start,
+                level,
+                changes,
+            }) => {
+                let changes: Option<Vec<(f64, u8)>> =
+                    changes.map(|c| c.into_iter().map(|(t, l)| (t as f64 / 1e6, l)).collect());
+                out.model.heard_bucket(
+                    now,
+                    &net,
+                    from_ns as f64 / 1e6,
+                    to_ns as f64 / 1e6,
+                    edges,
+                    rises,
+                    duty,
+                    start,
+                    level,
+                    changes.as_deref(),
+                )
+            }
             Some(LiveLine::Time { t_ns, behind }) => {
                 out.model.heard_time(now, t_ns as f64 / 1e6);
                 let behind = behind
@@ -1178,4 +1209,245 @@ fn a_typed_line_is_shown_at_its_board_time_and_kept_by_the_snapshot() {
     );
     model.reset(0);
     assert_eq!(model.state()["typed"], json!([]));
+}
+
+/// The board's LED for the lane tests: a slow blink (a change every
+/// 150 ms) for the first second, 1 kHz at 25% for the second, slow again
+/// after; its changes in [a, b).
+fn lane_changes(a: f64, b: f64) -> Vec<(f64, u8)> {
+    let mut out = Vec::new();
+    let mut t = 0.0;
+    while t < b {
+        let fast = (1000.0..2000.0).contains(&t);
+        let (step, high) = if fast { (1.0, 0.25) } else { (300.0, 150.0) };
+        for (at, level) in [(t, 1), (t + high, 0)] {
+            if at >= a && at < b {
+                out.push((at, level));
+            }
+        }
+        t += step;
+    }
+    out
+}
+
+/// The LED's bucket [a, a + 100) as the producer says it.
+fn lane_bucket(model: &mut Model, now: f64, a: f64) {
+    let b = a + 100.0;
+    let changes = lane_changes(a, b);
+    let mut level = lane_changes(0.0, a).last().map_or(0, |c| c.1);
+    let start = level;
+    let (mut high, mut at) = (0.0, a);
+    for &(t, l) in &changes {
+        high += (t - at) * f64::from(level);
+        (at, level) = (t, l);
+    }
+    high += (b - at) * f64::from(level);
+    let rises = changes.iter().filter(|c| c.1 == 1).count() as u64;
+    let listed = (changes.len() < 21).then_some(changes.as_slice());
+    model.heard_bucket(
+        now,
+        "mcu.D13",
+        a,
+        b,
+        changes.len() as u64,
+        rises,
+        high / 100.0,
+        start,
+        level,
+        listed,
+    );
+}
+
+/// A lane line's buckets arrive in bursts, 150 to 400 ms after the board
+/// is past them, its changes for the record as they happen. Returns the
+/// ops of each tick, with the lane's known end at that tick.
+fn lane_run(seconds: f64, lag: f64) -> (Model, Vec<(f64, f64, Vec<Value>)>) {
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = model.subscribe();
+    let mut ticks = Vec::new();
+    let (mut wall, mut next, mut look) = (0.0, 0.0, 0.0);
+    while wall < seconds {
+        wall += 0.033;
+        let board = wall * 1000.0;
+        model.heard_time(wall, board);
+        for (t, level) in lane_changes(board - 33.0, board) {
+            model.heard_record(wall, "mcu.D13", t, level);
+        }
+        // A look every 250 ms, answered `lag` later: every bucket whole by
+        // then.
+        if wall >= look + 0.25 {
+            look = wall;
+            while next + 100.0 <= board - lag {
+                lane_bucket(&mut model, wall, next);
+                next += 100.0;
+            }
+        }
+        model.tick(wall);
+        ticks.push((wall, next, ops_of(&mut rx)));
+    }
+    (model, ticks)
+}
+
+/// A lane line is drawn in step with the shown clock and never again:
+/// each summary is sent before the clock reaches it, each change once the
+/// clock has just passed it, the clock never runs past the buckets heard,
+/// and a slow bucket never sends a fast line's changes one by one.
+#[test]
+fn a_lane_line_is_sent_by_the_time_the_shown_clock_passes_it() {
+    let (model, ticks) = lane_run(6.0, 150.0);
+    let (mut clock, mut before) = (0.0_f64, 0.0_f64);
+    let mut moved = Vec::new();
+    let (mut summaries, mut edges) = (0, 0);
+    let mut per_bucket = std::collections::BTreeMap::<u64, usize>::new();
+    for (wall, known, ops) in &ticks {
+        for op in ops {
+            match op[0].as_str() {
+                Some("clock") => {
+                    let shown = op[1].as_f64().unwrap();
+                    assert!(shown >= clock, "the clock went back");
+                    assert!(
+                        shown <= known + 1e-6,
+                        "clock {shown} past the buckets heard ({known})"
+                    );
+                    if shown > clock {
+                        (before, clock) = (clock, shown);
+                        moved.push((*wall, shown));
+                    }
+                }
+                Some("summary") if op[1] == "user_led" => {
+                    summaries += 1;
+                    let from = op[2].as_f64().unwrap();
+                    assert!(
+                        from >= clock - 1e-6,
+                        "summary at {from} sent with the clock at {clock}"
+                    );
+                }
+                Some("edge") if op[1] == "user_led" => {
+                    edges += 1;
+                    let t = op[2].as_f64().unwrap();
+                    assert!(
+                        t > before - 1e-6 && t <= clock + 1e-6,
+                        "edge at {t} sent with the clock at {clock} (before {before})"
+                    );
+                    *per_bucket.entry((t / 100.0) as u64).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(summaries >= 8, "{summaries} summaries");
+    assert!(edges >= 10, "{edges} edges");
+    assert!(
+        per_bucket.values().all(|n| *n < FAST_EDGES),
+        "{per_bucket:?}"
+    );
+    // The clock starts within a look and a lag, and runs on smoothly.
+    let started = moved.first().unwrap().0;
+    assert!(started < 0.8, "started at {started} s");
+    let end = moved.last().unwrap().1;
+    assert!(end > 5000.0, "only {end} ms shown");
+    for pair in moved.windows(2) {
+        let step = pair[1].1 - pair[0].1;
+        assert!(step < 150.0, "the clock jumped {step} ms at {}", pair[1].0);
+    }
+    drop(model);
+}
+
+/// Buckets alike are sent with the same duty and frequency, so the page
+/// draws them as one band; a real change of duty is a new band.
+#[test]
+fn alike_buckets_of_a_lane_line_keep_one_duty() {
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = model.subscribe();
+    for (i, (duty, rises)) in [
+        (0.25, 100),
+        (0.26, 101),
+        (0.245, 99),
+        (0.30, 100),
+        (0.29, 100),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = i as f64 * 100.0;
+        model.heard_bucket(
+            0.0,
+            "mcu.D13",
+            a,
+            a + 100.0,
+            2 * rises,
+            rises,
+            duty,
+            0,
+            0,
+            None,
+        );
+    }
+    model.flush();
+    let sent: Vec<(f64, f64)> = ops_of(&mut rx)
+        .iter()
+        .filter(|o| o[0] == "summary")
+        .map(|o| (o[4].as_f64().unwrap(), o[5].as_f64().unwrap()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (0.25, 1000.0),
+            (0.25, 1000.0),
+            (0.25, 1000.0),
+            (0.3, 1000.0),
+            (0.3, 1000.0)
+        ]
+    );
+}
+
+/// A lane line whose buckets stop coming does not hold the shown clock
+/// for good: it runs on, LANE_GIVE_UP_MS behind the board.
+#[test]
+fn the_clock_gives_up_waiting_for_a_lane_line() {
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut wall = 0.0;
+    while wall < 6.0 {
+        wall += 0.033;
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    }
+    let shown = model.clock.shown;
+    assert!((2500.0..3200.0).contains(&shown), "shown {shown}");
+}
+
+/// A lane net's changes go to the line's record, not to the ops.
+#[test]
+fn a_lane_nets_changes_are_kept_but_not_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut model = led_model();
+    model.keep_edges(tmp.path().to_path_buf());
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    let mut next = 0.0;
+    while wall < 2.0 {
+        wall += 0.033;
+        let board = wall * 1000.0;
+        model.heard_time(wall, board);
+        for (t, level) in lane_changes(board - 33.0, board) {
+            model.heard_record(wall, "mcu.D13", t, level);
+        }
+        while next + 100.0 <= board {
+            lane_bucket(&mut model, wall, next);
+            next += 100.0;
+        }
+        model.tick(wall);
+    }
+    let ops = ops_of(&mut rx);
+    let edge_ops = ops.iter().filter(|o| o[0] == "edge").count();
+    assert!(edge_ops < 30, "{edge_ops} edge ops");
+    let (kept, shown) = model.record_of("user_led").unwrap();
+    let edges::Window::TooMany { count } = kept.window(0.0, shown, 100).unwrap() else {
+        panic!("the fast second is kept change by change")
+    };
+    assert!(count > 500, "{count} kept");
 }
