@@ -235,6 +235,10 @@ pub struct Plan {
     /// its console on (`uart2`), from pins.json's `console`: the others
     /// link the boards, and their bytes are not lines. None: every port.
     pub console: Option<String>,
+    /// When the boards run different programs: each programmed part's
+    /// binary, by part id (`boardA` takes `board_a`). Empty: every
+    /// programmed part takes the one program.
+    pub programs: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -450,6 +454,7 @@ pub fn plan(
         displays: Vec::new(),
         boards,
         console,
+        programs: BTreeMap::new(),
     })
 }
 
@@ -1111,6 +1116,12 @@ pub fn events(
     Ok(out)
 }
 
+/// Where a run keeps the program of one board's binary `bin`, without its
+/// debug info.
+pub fn prepared_name(bin: &str) -> String {
+    format!("program-{bin}-nodebug.elf")
+}
+
 /// The stretches of the watched nets the helper could not read change by
 /// change, by pin and in µs, up to `end_ns`.
 pub fn lost(answer: &Answer, plan: &Plan) -> Vec<Lost> {
@@ -1588,13 +1599,37 @@ impl Sim86 {
     /// own clock: the board runs at about real time, slower when a net is
     /// busy, and the recording is read back before the run is stopped.
     pub fn realtime_ms(timeout_ms: u64) -> u64 {
-        120_000 + timeout_ms * 10
+        Self::realtime_ms_on(timeout_ms, 1)
+    }
+
+    /// The same for `boards` programmed boards: a board of several runs
+    /// slower than one, so each programmed board adds one board's time.
+    pub fn realtime_ms_on(timeout_ms: u64, boards: usize) -> u64 {
+        120_000 + timeout_ms * 10 * boards.max(1) as u64
     }
 
     /// How long ter waits for the helper: the run, and before it the
     /// upload and the wait for a free simulator.
     pub fn budget(timeout_ms: u64) -> Duration {
-        Duration::from_millis(Self::realtime_ms(timeout_ms)) + Duration::from_secs(360)
+        Self::budget_on(timeout_ms, 1)
+    }
+
+    /// The same for `boards` programmed boards.
+    pub fn budget_on(timeout_ms: u64, boards: usize) -> Duration {
+        Duration::from_millis(Self::realtime_ms_on(timeout_ms, boards)) + Duration::from_secs(360)
+    }
+
+    /// The program each programmed part takes, as prepared: the board's own
+    /// when the boards run different programs, else `program`.
+    fn firmware(&self, program: &Path) -> serde_json::Map<String, Value> {
+        self.plan
+            .programmed()
+            .iter()
+            .map(|p| {
+                let own = self.plan.programs.get(*p).map(|bin| self.run_dir.join(prepared_name(bin)));
+                (p.to_string(), json!(absolute(own.as_deref().unwrap_or(program))))
+            })
+            .collect()
     }
 
     /// What the helper is asked to run.
@@ -1602,18 +1637,13 @@ impl Sim86 {
         let nets: Vec<&str> = self.plan.watch.iter().map(|w| w.net.as_str()).collect();
         let mut request = json!({
             "board": absolute(&self.board),
-            "firmware": self
-                .plan
-                .programmed()
-                .iter()
-                .map(|p| (p.to_string(), json!(absolute(program))))
-                .collect::<serde_json::Map<String, Value>>(),
+            "firmware": self.firmware(program),
             "watch": nets,
             "scenario": scenario(stimuli, &self.plan.buttons),
             "set": start_sets(stimuli, &self.plan.buttons),
             "display_parts": self.plan.displays,
             "timeout_ms": self.timeout_ms,
-            "realtime_ms": Self::realtime_ms(self.timeout_ms),
+            "realtime_ms": Self::realtime_ms_on(self.timeout_ms, self.plan.programmed().len()),
         });
         // Only a run that types sends "type", so every other request is
         // the one it was before.
@@ -1693,6 +1723,38 @@ impl Venue for Sim86 {
     }
 
     fn prepare(&mut self, elf: &Path) -> Result<(), VenueError> {
+        // Boards with programs of their own: each binary was built and kept
+        // beside `elf`, and goes to its board without its debug info.
+        if !self.plan.programs.is_empty() {
+            if !matches!(self.image, Image::Elf) {
+                return Err(VenueError::unavailable(
+                    "A program per board runs on boards that take an ELF only",
+                    String::new(),
+                ));
+            }
+            let dir = elf.parent().unwrap_or(Path::new("."));
+            for bin in self.plan.programs.values() {
+                let built = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+                let built = if built.is_file() { built } else { dir.join(bin) };
+                if !built.is_file() {
+                    return Err(VenueError::unavailable(
+                        format!(
+                            "The program {bin} was not built: check.yaml gives it to a board, so src/bin/{bin}.rs has to build"
+                        ),
+                        String::new(),
+                    ));
+                }
+                let small = self.run_dir.join(prepared_name(bin));
+                if without_debug(&built, &small).is_err() {
+                    std::fs::copy(&built, &small).map_err(|e| {
+                        VenueError::unavailable(
+                            format!("Could not copy the program {}: {e}", built.display()),
+                            String::new(),
+                        )
+                    })?;
+                }
+            }
+        }
         self.program = Some(match &self.image {
             // The debug info is most of a program and sim86 never reads
             // it: a copy without it uploads sooner. The program itself
@@ -2906,6 +2968,43 @@ mod tests {
             symbols,
             sections,
         }
+    }
+
+    #[test]
+    fn each_board_gets_its_own_program_when_the_plan_gives_one() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ter-flash/tests/fixtures/hello_serial.elf");
+        let built = tempfile::tempdir().unwrap();
+        for bin in ["board_a", "board_b"] {
+            std::fs::copy(&fixture, built.path().join(bin)).unwrap();
+        }
+        let run = tempfile::tempdir().unwrap();
+        let mut venue = venue_in(run.path());
+        venue.plan.boards = vec![("A".into(), "boardA".into()), ("B".into(), "boardB".into())];
+        venue.plan.programs =
+            BTreeMap::from([("boardA".into(), "board_a".into()), ("boardB".into(), "board_b".into())]);
+        venue.prepare(&built.path().join("board_a")).unwrap();
+        let request = venue.request(&[], venue.program.as_deref().unwrap());
+        for (part, bin) in [("boardA", "board_a"), ("boardB", "board_b")] {
+            let small = run.path().join(prepared_name(bin));
+            assert!(small.is_file(), "{bin} prepared");
+            assert_eq!(request["firmware"][part], json!(absolute(&small)));
+        }
+        // Two boards are given twice one board's time on sim86's clock.
+        assert_eq!(request["realtime_ms"], json!(Sim86::realtime_ms_on(3000, 2)));
+        assert_eq!(Sim86::realtime_ms_on(3000, 2), 180_000);
+        assert_eq!(Sim86::realtime_ms_on(3000, 1), Sim86::realtime_ms(3000));
+
+        // A binary the plan names that was not built stops the run.
+        std::fs::remove_file(built.path().join("board_b")).unwrap();
+        let err = venue.prepare(&built.path().join("board_a")).unwrap_err();
+        assert!(format!("{err:?}").contains("board_b"), "{err:?}");
+
+        // One program on both boards, as before: the same file for each.
+        venue.plan.programs.clear();
+        venue.prepare(&built.path().join("board_a")).unwrap();
+        let request = venue.request(&[], venue.program.as_deref().unwrap());
+        assert_eq!(request["firmware"]["boardA"], request["firmware"]["boardB"]);
     }
 
     #[test]

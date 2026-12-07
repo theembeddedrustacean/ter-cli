@@ -190,6 +190,14 @@ pub struct CheckFile {
     /// The setup steps whose time is a range (`at_ms: [lo, hi]`): the
     /// step's index and the range. A run picks a time in it.
     pub at_ranges: Vec<(usize, u64, u64)>,
+    /// The program each board runs, when they run different ones
+    /// (`programs: {A: board_a, B: board_b}`): board label and the name of
+    /// the binary cargo builds for it. Empty: one program on every board.
+    pub programs: Vec<(String, String)>,
+    /// How long a run of the file takes in the simulator, in whole minutes
+    /// of wall time (`run_minutes`), when that is longer than a run is
+    /// otherwise given.
+    pub run_minutes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -591,6 +599,7 @@ impl CheckFile {
         let mut file = self.clone();
         file.boards = Vec::new();
         file.at_ranges = Vec::new();
+        file.programs = Vec::new();
         for check in &mut file.checks {
             if let Some(pin) = check.pin_mut() {
                 *pin = format!("{board}.{pin}");
@@ -755,6 +764,9 @@ struct RawFile {
     #[serde(default)]
     boards: Vec<String>,
     #[serde(default)]
+    programs: std::collections::BTreeMap<String, String>,
+    run_minutes: Option<u64>,
+    #[serde(default)]
     requirements: serde_norway::Mapping,
     #[serde(default)]
     labels: std::collections::BTreeMap<String, String>,
@@ -861,6 +873,33 @@ impl RawFile {
             if boards[..n].contains(b) {
                 return Err(format!("boards: {b} repeats"));
             }
+        }
+        if !self.programs.is_empty() {
+            let named: Vec<&String> = self.programs.keys().collect();
+            let mut want: Vec<&String> = boards.iter().collect();
+            want.sort();
+            if named != want {
+                return Err(format!(
+                    "programs: name a program for each board ({}) and no other",
+                    boards.join(", ")
+                ));
+            }
+            if let Some(bad) = self.programs.values().find(|name| {
+                !name.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            }) {
+                return Err(format!("programs: {bad:?} is not a binary name"));
+            }
+        }
+        // boards order, so A's program is first.
+        let programs: Vec<(String, String)> = boards
+            .iter()
+            .filter_map(|b| self.programs.get(b).map(|p| (b.clone(), p.clone())))
+            .collect();
+        if self.run_minutes.is_some_and(|m| !(1..=9).contains(&m)) {
+            return Err("run_minutes: a whole number of minutes, 1 to 9".into());
         }
         let mut at_ranges = Vec::new();
         let mut setup = Vec::new();
@@ -974,6 +1013,8 @@ impl RawFile {
             live_inputs: None,
             boards,
             at_ranges,
+            programs,
+            run_minutes: self.run_minutes,
         };
         let live_inputs = match self.live.and_then(|live| live.inputs) {
             Some(inputs) => {
@@ -1525,6 +1566,40 @@ assert:
         assert!(pin.needs_sim());
         assert!(pin.board_grades(&pin.checks[0]));
         assert!(!pin.board_grades(&pin.checks[1]));
+    }
+
+    #[test]
+    fn two_boards_may_each_have_a_program_and_say_how_long_a_run_takes() {
+        let file = |extra: &str| {
+            CheckFile::parse(&format!(
+                "timeout_ms: 2000\nboards: [A, B]\n{extra}assert:\n  - id: on\n    pin: user_led\n    is: high\n    between_ms: [100, 200]\n"
+            ))
+        };
+        let f = file("programs: {B: board_b, A: board_a}\nrun_minutes: 3\n").unwrap();
+        assert_eq!(
+            f.programs,
+            vec![("A".into(), "board_a".into()), ("B".into(), "board_b".into())]
+        );
+        assert_eq!(f.run_minutes, Some(3));
+        assert!(f.for_board("A").programs.is_empty());
+
+        let plain = file("").unwrap();
+        assert!(plain.programs.is_empty());
+        assert_eq!(plain.run_minutes, None);
+
+        for bad in [
+            "programs: {A: board_a}\n",
+            "programs: {A: board_a, B: board_b, C: board_c}\n",
+            "programs: {A: board_a, B: Board-B}\n",
+            "run_minutes: 0\n",
+            "run_minutes: 10\n",
+        ] {
+            assert!(file(bad).is_err(), "{bad}");
+        }
+        assert!(
+            CheckFile::parse("timeout_ms: 2000\nprograms: {A: a}\nassert:\n  - id: on\n    pin: user_led\n    is: high\n    between_ms: [100, 200]\n").is_err(),
+            "programs without boards"
+        );
     }
 
     #[test]

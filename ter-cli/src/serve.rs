@@ -727,14 +727,18 @@ fn live_mode(
 /// exercise runs on when none is named). A bench run also has its queue
 /// and the trip to the owner's machine.
 fn limit(dir: &Path, mode: &str, venue: Option<&str>) -> Duration {
-    let timeout_ms = std::fs::read_to_string(dir.join(CHECK_YAML))
+    let file = std::fs::read_to_string(dir.join(CHECK_YAML))
         .ok()
-        .and_then(|t| CheckFile::parse(&t).ok())
-        .map_or(0, |f| f.timeout_ms);
+        .and_then(|t| CheckFile::parse(&t).ok());
+    let timeout_ms = file.as_ref().map_or(0, |f| f.timeout_ms);
+    let boards = file.as_ref().map_or(1, |f| f.boards.len());
     let run = if mode != "hardware" {
         match venue {
-            Some("sim86") => Sim86::budget(timeout_ms),
+            Some("sim86") => Sim86::budget_on(timeout_ms, boards),
             Some(_) => run::wokwi_budget(timeout_ms),
+            None if boards > 1 && crate::sim::default_venue(dir) == "sim86" => {
+                Sim86::budget_on(timeout_ms, boards)
+            }
             None => run::sim_budget(dir, timeout_ms),
         }
     } else if venue == Some("bench") {

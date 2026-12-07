@@ -517,6 +517,7 @@ impl Built {
                 ok: self.build.ok,
                 log: self.build.log.clone(),
                 elf: self.build.elf.clone(),
+                others: self.build.others.clone(),
                 duration: self.build.duration,
             },
             log_path: self.log_path.clone(),
@@ -601,7 +602,7 @@ impl Built {
                         })
                     }),
                 };
-                let budget = Sim86::budget(file.timeout_ms);
+                let budget = Sim86::budget_on(file.timeout_ms, file.boards.len());
                 let outcome = record_and_judge(&mut venue, file, text, elf, budget, recording)?;
                 ran_in = Some((t.elapsed(), "on sim86"));
                 outcome

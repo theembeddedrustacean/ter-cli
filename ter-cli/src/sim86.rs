@@ -102,6 +102,16 @@ pub fn wiring(board: &str, pins: &str, file: &CheckFile) -> Result<Plan, WiringE
         file.watched_pins()
     };
     let mut plan = sim86::plan(board, pins, &watch, &file.driven_pins(), &file.set_pins())?;
+    // Boards with programs of their own: each board's part takes its binary.
+    for (label, bin) in &file.programs {
+        let part = plan
+            .boards
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| WiringError::BadPins(format!("boards has no board {label}")))?;
+        plan.programs.insert(part, bin.clone());
+    }
     let ports = file.typed_ports();
     if !ports.is_empty() {
         let names: Vec<String> =

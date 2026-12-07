@@ -1059,7 +1059,7 @@ pub async fn start(
     });
 
     let started_at = unix_ms();
-    let limit_s = limit_of(limit_s, action, file.timeout_ms);
+    let limit_s = limit_of(limit_s, action, file.timeout_ms, file.run_minutes);
     let ends_at = started_at + limit_s * 1_000;
     let (events, _) = broadcast::channel(4096);
     let (stop, stop_rx) = mpsc::unbounded_channel();
@@ -1120,14 +1120,22 @@ pub async fn start(
 
 /// How long a run lasts before it is extended, in s: a check run at least
 /// its window and half a minute more, so the limit never cuts the check
-/// short.
-fn limit_of(limit_s: u64, action: Option<RunAction>, timeout_ms: u64) -> u64 {
+/// short. When the check file says a run takes `run_minutes` (two boards
+/// in the simulator), every run at least that and a minute more.
+fn limit_of(limit_s: u64, action: Option<RunAction>, timeout_ms: u64, run_minutes: Option<u64>) -> u64 {
     let limit_s = match action {
         Some(RunAction::Check) => limit_s.max(timeout_ms.div_ceil(1_000) + CHECK_MARGIN_S),
         _ => limit_s,
     };
+    let limit_s = match run_minutes {
+        Some(minutes) => limit_s.max(minutes * 60 + RUN_MARGIN_S),
+        None => limit_s,
+    };
     limit_s.min(LIVE_CAP_S)
 }
+
+/// What a run with `run_minutes` has beyond them.
+const RUN_MARGIN_S: u64 = 60;
 
 /// What a check run's limit has beyond its window.
 const CHECK_MARGIN_S: u64 = 30;
@@ -2354,6 +2362,7 @@ mod tests {
             displays: Vec::new(),
             boards: Vec::new(),
             console: None,
+            programs: BTreeMap::new(),
         }
     }
 

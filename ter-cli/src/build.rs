@@ -19,6 +19,9 @@ pub struct Build {
     pub log: String,
     /// The program cargo built, when it built one.
     pub elf: Option<PathBuf>,
+    /// The package's other programs, when it has one per board: kept
+    /// beside `elf`.
+    pub others: Vec<PathBuf>,
     pub duration: Duration,
 }
 
@@ -129,6 +132,7 @@ pub fn cargo_build(
             ok: false,
             log: String::new(),
             elf: None,
+            others: Vec::new(),
             duration: started.elapsed(),
         });
     };
@@ -140,6 +144,7 @@ pub fn cargo_build(
             ok: false,
             log,
             elf: None,
+            others: Vec::new(),
             duration: started.elapsed(),
         });
     }
@@ -147,6 +152,11 @@ pub fn cargo_build(
     // Whatever cargo got to write is this exercise's now.
     mark_built(shared, &here)?;
     if let Some(elf) = build.elf.take() {
+        // A package with several programs (one per board) keeps them all
+        // side by side; the first is the build's program.
+        for other in &build.others {
+            keep_program(other, keep)?;
+        }
         build.elf = Some(keep_program(&elf, keep)?);
     }
     build.duration = started.elapsed();
@@ -318,7 +328,8 @@ fn run_cargo(
     let stderr = child.stderr.take().expect("piped");
     let log = std::thread::spawn(move || read_log(stderr, echo));
     let stdout = child.stdout.take().expect("piped");
-    let elf = find_executable(BufReader::new(stdout));
+    let mut found = find_executables(BufReader::new(stdout));
+    let elf = (!found.is_empty()).then(|| found.remove(0));
     let log = log.join().expect("log reader does not panic");
     let status = child.wait();
     if let Some(abort) = abort {
@@ -330,6 +341,7 @@ fn run_cargo(
         ok: status.success(),
         log,
         elf: elf.filter(|_| status.success()),
+        others: if status.success() { found } else { Vec::new() },
         duration: started.elapsed(),
     })
 }
@@ -349,21 +361,26 @@ fn read_log(stream: impl Read, echo: bool) -> String {
     log
 }
 
-/// The first binary among cargo's JSON messages. A scaffold builds one
-/// program; `cargo run` would refuse a package with several anyway.
-fn find_executable(stdout: impl BufRead) -> Option<PathBuf> {
-    let mut found = None;
+/// The binaries among cargo's JSON messages, by file name. A scaffold
+/// builds one program; an exercise with a program per board builds one
+/// for each (`src/bin/board_a.rs`, `board_b.rs`), in whatever order cargo
+/// finishes them.
+fn find_executables(stdout: impl BufRead) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for line in stdout.lines().map_while(Result::ok) {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if found.is_none()
-            && msg["reason"] == "compiler-artifact"
+        if msg["reason"] == "compiler-artifact"
             && let Some(exe) = msg["executable"].as_str()
         {
-            found = Some(PathBuf::from(exe));
+            let exe = PathBuf::from(exe);
+            if !found.contains(&exe) {
+                found.push(exe);
+            }
         }
     }
+    found.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     found
 }
 
@@ -381,10 +398,24 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(
-            find_executable(messages.as_bytes()),
-            Some(PathBuf::from("/t/debug/exercise"))
+            find_executables(messages.as_bytes()),
+            vec![PathBuf::from("/t/debug/exercise")]
         );
-        assert_eq!(find_executable(&b""[..]), None);
+        assert_eq!(find_executables(&b""[..]), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_program_per_board_is_every_binary_in_name_order() {
+        let messages = [
+            r#"{"reason":"compiler-artifact","target":{"kind":["lib"]},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"/t/debug/board_b"}"#,
+            r#"{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"/t/debug/board_a"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            find_executables(messages.as_bytes()),
+            vec![PathBuf::from("/t/debug/board_a"), PathBuf::from("/t/debug/board_b")]
+        );
     }
 
     #[test]
