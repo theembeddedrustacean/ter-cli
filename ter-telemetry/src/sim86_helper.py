@@ -89,7 +89,7 @@ import threading
 import time
 import warnings
 
-HELPER = 21
+HELPER = 22
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -146,6 +146,12 @@ LOOKS_SHARE = 0.5
 # behind the looks skips on to there.
 CATCH_UP_NS = 1_000_000_000
 CATCH_UP_READS = 16
+# A net whose rate is not known yet is read on a short slice first, so its
+# first edges reach the page within a read or two instead of after a whole
+# CATCH_UP_NS slice (sixteen reads, seconds on a busy bus); the slice grows
+# FIRST_SLICE_GROWS times over each time it comes back quiet.
+FIRST_SLICE_NS = 5_000_000
+FIRST_SLICE_GROWS = 4
 # A run over on its own waits this long at most for those nets.
 DRAIN_S = 5.0
 BEHIND_NS = 3_000_000_000
@@ -1501,6 +1507,8 @@ class Tail:
         self.rate = None
         # Its last slice was too busy to say edge by edge.
         self.dense = False
+        # How far a slice reaches while the rate is not known.
+        self.probe = FIRST_SLICE_NS
         self.last_ns = -1
         self.level = None
         self.begun = False
@@ -1590,6 +1598,8 @@ class Tail:
             span = CATCH_UP_NS
             if self.rate and not self.dense:
                 span = min(span, max(MIN_SLICE_NS, int(EDGES_PER_SLICE / self.rate)))
+            elif not self.rate and not self.dense:
+                span = min(span, self.probe)
             b = min(self.want, a + span)
         reader = Reader(self.run, self.pin, b, CATCH_UP_READS, self.gate, "slice")
         try:
@@ -1612,6 +1622,8 @@ class Tail:
                 return
             changes = len(got.get("edges") or []) + sum(c or 0 for _, _, c in got.get("lost") or [])
             self.rate = changes / (b - a) if changes else None
+            if not changes:
+                self.probe = min(CATCH_UP_NS, self.probe * FIRST_SLICE_GROWS)
             # A slice denser than the recording reads edge by edge is not
             # said either, as it would flood ter: lost to the live view,
             # its level read again after it, and the next slice wide.
