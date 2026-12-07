@@ -277,11 +277,42 @@ pub async fn fetch(
     println!("  course  {}", ter.course);
     println!("  target  {}", ter.target);
     println!("  mode    {} (allowed: {})", ter.mode, ter.modes.join(", "));
-    println!(
-        "`cargo run` in that folder builds it and runs `{}`.",
-        scaffold.runner
-    );
+    println!("{}", build_line(&dir, &scaffold.runner));
     Ok(())
+}
+
+/// How to build the fetched folder. One program: `cargo run` builds it
+/// and runs the runner. A program per board (check.yaml `programs`):
+/// plain `cargo run` would ask which one, so `cargo build` builds them
+/// all and `ter run` puts each on its board.
+fn build_line(dir: &Path, runner: &str) -> String {
+    let programs = std::fs::read_to_string(dir.join(crate::run::CHECK_YAML))
+        .ok()
+        .and_then(|text| ter_check::CheckFile::parse(&text).ok())
+        .map(|file| file.programs)
+        .unwrap_or_default();
+    programs_line(&programs)
+        .unwrap_or_else(|| format!("`cargo run` in that folder builds it and runs `{runner}`."))
+}
+
+/// The build line for a program per board, `None` for one program.
+fn programs_line(programs: &[(String, String)]) -> Option<String> {
+    if programs.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = programs
+        .iter()
+        .map(|(board, bin)| format!("`{bin}` for board {board}"))
+        .collect();
+    let all = if programs.len() == 2 {
+        "both programs"
+    } else {
+        "every program"
+    };
+    Some(format!(
+        "`cargo build` in that folder builds {all} ({}); `ter run` runs each on its board.",
+        each.join(", ")
+    ))
 }
 
 /// Fetch `id` from the site into its course folder, as `ter ex fetch <id>`
@@ -541,7 +572,20 @@ pub fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::human_bytes;
+    use super::{human_bytes, programs_line};
+
+    #[test]
+    fn a_program_per_board_says_how_to_build_and_run_them() {
+        assert_eq!(programs_line(&[]), None);
+        let two = [
+            ("A".to_string(), "board_a".to_string()),
+            ("B".to_string(), "board_b".to_string()),
+        ];
+        assert_eq!(
+            programs_line(&two).unwrap(),
+            "`cargo build` in that folder builds both programs (`board_a` for board A, `board_b` for board B); `ter run` runs each on its board."
+        );
+    }
 
     #[test]
     fn bytes_read_like_a_file_manager() {
