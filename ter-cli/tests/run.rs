@@ -2383,6 +2383,182 @@ async fn serve_stops_the_build_of_a_run_the_page_dropped_or_replaced() {
     assert!(all_gone(&ids).await, "{ids:?}");
 }
 
+/// A build script that notes `start` in `$SLOW_BUILD_DIR/starts`, waits
+/// for as long as `$SLOW_BUILD_DIR/hold` exists, and notes `end`. It runs
+/// once per build of the package, not again on a build with nothing new.
+const HELD_BUILD_RS: &str = r#"
+use std::io::Write;
+fn note(dir: &std::path::Path, what: &str) {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("starts")).unwrap();
+    writeln!(f, "{what}").unwrap();
+}
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let Ok(dir) = std::env::var("SLOW_BUILD_DIR") else { return };
+    let dir = std::path::Path::new(&dir);
+    note(dir, "start");
+    while dir.join("hold").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    note(dir, "end");
+}
+"#;
+
+impl Served {
+    /// GET `/code` for `exercise_id` as the lesson page does when it opens.
+    async fn code(&self, exercise_id: &str) -> (u16, Value) {
+        let r = reqwest::Client::new()
+            .get(format!("{}/code?exercise_id={exercise_id}", self.url))
+            .header("origin", &self.page)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap())
+    }
+}
+
+/// Wait up to 3 minutes for `file` to hold `text`.
+async fn file_says(file: &Path, text: &str) -> bool {
+    for _ in 0..1800 {
+        if std::fs::read_to_string(file).is_ok_and(|t| t.contains(text)) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The page asking `/code` as it opens starts building the exercise; a
+/// second ask starts no second build, and a Run during it waits for it
+/// and builds nothing again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn serve_builds_the_opened_exercise_ahead_and_a_run_waits_for_it() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["simulation"]).simulated(
+        HEARTBEAT_CHECK,
+        "heartbeat.vcd",
+        42,
+    );
+    std::fs::write(m.exercise().join("build.rs"), HELD_BUILD_RS).unwrap();
+    let marks = tempfile::tempdir().unwrap();
+    let starts = marks.path().join("starts");
+    std::fs::write(marks.path().join("hold"), "").unwrap();
+    let served = serve_with_env(
+        &m,
+        &server.uri(),
+        &[("SLOW_BUILD_DIR", marks.path().to_str().unwrap())],
+    );
+
+    let (status, v) = served.code(EXERCISE).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(file_says(&starts, "start").await, "no build started");
+    let (status, v) = served.code(EXERCISE).await;
+    assert_eq!(status, 200, "{v}");
+
+    let request = reqwest::Client::new()
+        .post(format!("{}/run", served.url))
+        .header("origin", &served.page)
+        .json(&json!({"exercise_id": EXERCISE}));
+    let run = tokio::spawn(async move {
+        let r = request.send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!run.is_finished(), "the run waits for the build going");
+    assert_eq!(
+        std::fs::read_to_string(&starts).unwrap(),
+        "start\n",
+        "one build at a time"
+    );
+
+    std::fs::remove_file(marks.path().join("hold")).unwrap();
+    let (status, v) = run.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["check_status"], "passed", "{v}");
+    assert_eq!(
+        std::fs::read_to_string(&starts).unwrap(),
+        "start\nend\n",
+        "the run built nothing again"
+    );
+    assert_eq!(posted(&server, "run").await.len(), 1);
+}
+
+/// Building ahead takes the folder as it is: the learner's own code is
+/// built, not fetched over, and nothing is posted.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn serve_builds_ahead_without_touching_the_learners_code() {
+    let server = site("0.1.0", run_answer()).await;
+    let mine = "// mine\nfn main() {\n    println!(\"blink\");\n}\n";
+    let m = Machine::with_exercise(mine, &["simulation"]);
+    let served = m.serve(&server.uri());
+
+    let (status, v) = served.code(EXERCISE).await;
+    assert_eq!(status, 200, "{v}");
+    let built = m.courses.path().join(COURSE).join(".target/ter-last-built");
+    assert!(file_says(&built, EXERCISE).await, "not built ahead");
+
+    assert_eq!(
+        std::fs::read_to_string(m.exercise().join("src/main.rs")).unwrap(),
+        mine
+    );
+    let asked: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        !asked
+            .iter()
+            .any(|p| p.ends_with(".exercise") || p.ends_with(".run")),
+        "{asked:?}"
+    );
+}
+
+/// An exercise not on this machine is fetched, then built, when its page
+/// opens.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn serve_fetches_and_builds_ahead_an_exercise_not_fetched_yet() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = Machine::with_exercise(GOOD, &["simulation"]);
+    let cargo_toml = std::fs::read_to_string(m.exercise().join("Cargo.toml")).unwrap();
+    std::fs::remove_dir_all(m.exercise()).unwrap();
+    let file =
+        |path: &str, content: &str| json!({"path": path, "content": content, "encoding": "utf8"});
+    Mock::given(method("GET"))
+        .and(path(format!("{API}.exercise")))
+        .respond_with(ok(json!({
+            "exercise_id": EXERCISE, "title": "Heartbeat", "target": "xiao-esp32c3-nostd",
+            "modes": ["simulation"],
+            "files": [
+                file("Cargo.toml", &cargo_toml),
+                file(".cargo/config.toml", "[target.riscv32imc-unknown-none-elf]\nrunner = \"espflash flash --monitor\"\n"),
+                file("src/main.rs", GOOD),
+                file("diagram.json", UFERRIS),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let served = m.serve(&server.uri());
+
+    let (status, v) = served.code(EXERCISE).await;
+    assert_eq!(status, 200, "{v}");
+    let built = m.courses.path().join(COURSE).join(".target/ter-last-built");
+    assert!(
+        file_says(&built, EXERCISE).await,
+        "not fetched and built ahead"
+    );
+    assert_eq!(
+        std::fs::read_to_string(m.exercise().join("src/main.rs")).unwrap(),
+        GOOD
+    );
+    assert!(m.exercise().join("ter.toml").is_file());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn serve_answers_a_failed_build_with_the_posted_run() {

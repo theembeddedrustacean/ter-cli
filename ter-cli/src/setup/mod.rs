@@ -219,6 +219,17 @@ pub async fn rustup(json: bool) -> Result<(), CliError> {
     }
 }
 
+/// Whether the project in `dir` builds with nothing to install first:
+/// cargo is there, and the toolchain, target and components its files
+/// name. Installs nothing and asks nothing.
+pub fn rust_ready(dir: &Path) -> bool {
+    let project = plan::read_project(dir).ok();
+    plan::find_program("cargo").is_some()
+        && plan::plan(&plan::System, Tool::Targets, project.as_ref())
+            .iter()
+            .all(|i| matches!(i.state, State::Present(_)))
+}
+
 /// What building the project in `dir` takes: cargo, and the toolchain,
 /// target and components its files name. Installed with no question once
 /// rustup is there.

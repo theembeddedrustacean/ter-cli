@@ -202,14 +202,14 @@ fn lock_course(
 }
 
 /// How the course's build output names an exercise folder.
-fn folder_id(dir: &Path) -> String {
+pub fn folder_id(dir: &Path) -> String {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     dir.to_string_lossy().into_owned()
 }
 
 /// Whether the folder `here` was built last in `shared`. No record, as
 /// before ter kept one, is someone else.
-fn built_last(shared: &Path, here: &str) -> bool {
+pub fn built_last(shared: &Path, here: &str) -> bool {
     std::fs::read_to_string(shared.join(LAST_BUILT)).is_ok_and(|last| last.trim_end() == here)
 }
 

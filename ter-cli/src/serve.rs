@@ -38,6 +38,17 @@
 //! would build in the same course cache. A live run holds that turn only
 //! until its board runs.
 //!
+//! The page asks `/code` as it opens an exercise, and that starts a head
+//! start on its first Run: the exercise is fetched if it is not on this
+//! machine, then built, unless its course built it last. One at a time: a
+//! page opening another exercise stops the one going (its build at once)
+//! and starts after it. It never writes over a folder that is there, never
+//! installs anything (a build that needs a toolchain or a target installed
+//! first is left to the run, which says so), and says nothing when it
+//! fails: the run then builds and reports as it would have. A run of that
+//! exercise waits for what is left of it and then builds what changed;
+//! a run of another stops it first. While a run is going, none starts.
+//!
 //! A run the page no longer wants is not built: when its `/run` is
 //! dropped (the page's Stop aborts the request; the server drops a
 //! request whose connection closes) or a newer `/run` comes in, cargo and
@@ -54,7 +65,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use ter_check::CheckFile;
@@ -62,7 +73,7 @@ use ter_remote::serve::{
     EdgesQuery, LiveCommand, LiveControl, LiveEvents, ModelEvents, RunAction, RunFuture,
     RunRequest, ServeError, Service, editable, no_live, origin_of,
 };
-use ter_sdk::project::TerToml;
+use ter_sdk::project::{Layout, TerToml};
 use ter_telemetry::sim86::Sim86;
 
 use crate::build::Abort;
@@ -102,6 +113,9 @@ struct Inner {
     live: std::sync::Mutex<Option<Arc<Live>>>,
     /// Stops the newest run's build, should another come in.
     newest: std::sync::Mutex<Option<Abort>>,
+    /// The head start on the exercise the page opened last, and the runs
+    /// going.
+    ahead: std::sync::Mutex<Ahead>,
     /// `--verbose`: say every step of a run, cargo's output and the
     /// program's as they come.
     verbose: bool,
@@ -239,10 +253,13 @@ impl Service for Serve {
     }
 
     fn code(&self, exercise_id: String, user: Option<String>) -> RunFuture {
+        let inner = self.0.clone();
         Box::pin(async move {
-            code(exercise_id, user)
+            let answer = code(exercise_id.clone(), user)
                 .await
-                .map_err(|e| ServeError::new(&e.code, e.message))
+                .map_err(|e| ServeError::new(&e.code, e.message))?;
+            start_prebuild(&inner, &exercise_id);
+            Ok(answer)
         })
     }
 
@@ -337,6 +354,8 @@ async fn handle(
     }
     let session = Session::open()?;
     same_account(&session, request.user.as_deref()).await?;
+    // What is left of the head start on this exercise, or none on another.
+    let going = prebuild_over(&inner, &request.exercise_id, &abort).await?;
 
     let dir = match exercises::fetched_dir(&request.exercise_id)? {
         Some(dir) => {
@@ -472,6 +491,7 @@ async fn handle(
                 }
             }
         };
+        drop(going);
         drop(turn);
         done
     });
@@ -536,6 +556,193 @@ async fn handle(
         );
     }
     Ok(answer)
+}
+
+/// The head start and the runs, under one lock: a run settles that no
+/// head start goes beside it, and a head start that no run goes, in one
+/// step.
+#[derive(Default)]
+struct Ahead {
+    /// The newest head start, going or over.
+    prebuild: Option<Prebuild>,
+    /// Runs past their wait for the head start. No head start builds while
+    /// there is one.
+    runs: u32,
+}
+
+/// The head start on the first Run of the exercise a page opened: fetched
+/// if it is not on this machine, then built.
+struct Prebuild {
+    exercise_id: String,
+    /// Stops its build at once; a fetch going is finished.
+    abort: Abort,
+    /// `true` once it is over, whichever way; gone with it if it panicked.
+    over: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Prebuild {
+    fn going(&self) -> bool {
+        !*self.over.borrow() && self.over.has_changed().is_ok()
+    }
+}
+
+/// A run past its wait for the head start, until it is over.
+struct RunGoing(Arc<Inner>);
+
+impl Drop for RunGoing {
+    fn drop(&mut self) {
+        let mut ahead = self.0.ahead.lock().unwrap_or_else(|e| e.into_inner());
+        ahead.runs = ahead.runs.saturating_sub(1);
+    }
+}
+
+/// Start the head start on `exercise_id`, whose page just opened, unless
+/// one on it is going. One on another exercise is stopped, and this one
+/// starts once it is over.
+fn start_prebuild(inner: &Arc<Inner>, exercise_id: &str) {
+    let mut ahead = inner.ahead.lock().unwrap_or_else(|e| e.into_inner());
+    if ahead
+        .prebuild
+        .as_ref()
+        .is_some_and(|p| p.exercise_id == exercise_id && p.going())
+    {
+        return;
+    }
+    let before = ahead.prebuild.take();
+    if let Some(before) = &before {
+        before.abort.abort();
+    }
+    let abort = Abort::default();
+    let (over_tx, over) = tokio::sync::watch::channel(false);
+    ahead.prebuild = Some(Prebuild {
+        exercise_id: exercise_id.to_string(),
+        abort: abort.clone(),
+        over,
+    });
+    drop(ahead);
+    let inner = inner.clone();
+    let id = exercise_id.to_string();
+    tokio::spawn(async move {
+        if let Some(mut before) = before {
+            let _ = before.over.wait_for(|over| *over).await;
+        }
+        match prebuild(&inner, &id, &abort).await {
+            Ok(Some(line)) => eprintln!("{line}"),
+            Ok(None) => {}
+            Err(e) if inner.verbose => {
+                eprintln!("No head start on {id}: {}", e.message);
+            }
+            Err(_) => {}
+        }
+        let _ = over_tx.send(true);
+    });
+}
+
+/// The head start on `id`: fetch it when it is not on this machine, then
+/// build it, unless its course built it last. The line to say when it
+/// built; `None` when there was nothing to do, it was stopped, or a run
+/// does it.
+async fn prebuild(inner: &Inner, id: &str, abort: &Abort) -> Result<Option<String>, CliError> {
+    if abort.aborted() {
+        return Ok(None);
+    }
+    let mut fetched_in = None;
+    let dir = match exercises::fetched_dir(id)? {
+        Some(dir) => dir,
+        None => {
+            // Fetched holding the turn, so no run fetches it beside this
+            // one; with a run going, the run fetches it.
+            let Ok(_turn) = inner.turn.clone().try_lock_owned() else {
+                return Ok(None);
+            };
+            match exercises::fetched_dir(id)? {
+                Some(dir) => dir,
+                None => {
+                    let t = Instant::now();
+                    let session = Session::open()?;
+                    let dir = exercises::fetch_into_courses(&session, id).await?;
+                    fetched_in = Some(t.elapsed());
+                    dir
+                }
+            }
+        }
+    };
+    let fetched = fetched_in.map_or(String::new(), |t| {
+        format!(", fetched in {:.1} s", t.as_secs_f64())
+    });
+    let ter = TerToml::load(&dir)?;
+    let layout = Layout::new(Config::load()?.courses_root);
+    let shared = layout.course_target_dir(&ter.course);
+    if abort.aborted()
+        || crate::build::built_last(&shared, &crate::build::folder_id(&dir))
+        || inner.ahead.lock().unwrap_or_else(|e| e.into_inner()).runs > 0
+    {
+        return Ok(None);
+    }
+    let env = layout.cargo_env(&ter, &dir);
+    let (abort, verbose) = (abort.clone(), inner.verbose);
+    let build = tokio::task::spawn_blocking(move || {
+        if !crate::setup::rust_ready(&dir) {
+            return Ok::<_, CliError>(None);
+        }
+        let keep = tempfile::tempdir().map_err(|e| CliError::new("io_error", e.to_string()))?;
+        let build =
+            crate::build::cargo_build(&dir, env, &shared, keep.path(), verbose, Some(&abort))?;
+        Ok((!abort.aborted()).then_some(build))
+    })
+    .await
+    .map_err(|e| CliError::new("server_error", e.to_string()))??;
+    match build {
+        None => Ok(None),
+        Some(build) if build.ok => Ok(Some(format!(
+            "Built {id} ahead of its Run in {:.1} s{fetched}",
+            build.duration.as_secs_f64()
+        ))),
+        Some(build) => Err(CliError::new(
+            "build_failed",
+            format!(
+                "{}{fetched}\n{}",
+                run::build_line(&build),
+                run::cargo_errors(&build.log).trim_end()
+            ),
+        )),
+    }
+}
+
+/// Before a run of `exercise_id`, once it holds the turn: wait for the head
+/// start on it, or stop the one on another exercise and wait for that to
+/// be over, so the run never fetches or builds beside one. Then the run
+/// counts as going, which keeps any later head start from building, until
+/// what this returns is dropped.
+async fn prebuild_over(
+    inner: &Arc<Inner>,
+    exercise_id: &str,
+    abort: &Abort,
+) -> Result<RunGoing, CliError> {
+    loop {
+        let mut over = {
+            let mut ahead = inner.ahead.lock().unwrap_or_else(|e| e.into_inner());
+            match ahead.prebuild.as_ref().filter(|p| p.going()) {
+                None => {
+                    ahead.runs += 1;
+                    return Ok(RunGoing(inner.clone()));
+                }
+                Some(p) => {
+                    if p.exercise_id != exercise_id {
+                        p.abort.abort();
+                    }
+                    p.over.clone()
+                }
+            }
+        };
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), over.wait_for(|o| *o)).await {
+                Ok(_) => break,
+                Err(_) if abort.aborted() => return Err(run::replaced()),
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// Say how the build went: one line, and cargo's errors when it failed.
@@ -886,6 +1093,7 @@ pub async fn serve(
         simulators: std::sync::Mutex::new(None),
         live: std::sync::Mutex::new(None),
         newest: std::sync::Mutex::new(None),
+        ahead: std::sync::Mutex::new(Ahead::default()),
         verbose,
     });
     let service = Arc::new(Serve(inner.clone()));
@@ -899,6 +1107,9 @@ pub async fn serve(
             let newest = inner.newest.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(abort) = newest {
                 abort.abort();
+            }
+            if let Some(prebuild) = &inner.ahead.lock().unwrap_or_else(|e| e.into_inner()).prebuild {
+                prebuild.abort.abort();
             }
             std::process::exit(130)
         }
