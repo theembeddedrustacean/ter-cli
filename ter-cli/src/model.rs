@@ -915,6 +915,9 @@ struct Line {
     bucket: f64,
     count: usize,
     rises: usize,
+    /// The first and the last rise in the bucket: its rate is the cycles
+    /// between them, not its rises counted in 100 ms (steps of 10 Hz).
+    rise_span: Option<(f64, f64)>,
     high_ms: f64,
     /// When the level last changed, in this bucket.
     since: f64,
@@ -1242,7 +1245,8 @@ impl Model {
     /// One bucket of lane net `net`, board time `from` to `to`, heard at
     /// wall time `now`, in order: `edges` changes, `rises` of them rising,
     /// high for `duty` of it, starting at level `start` and ending at
-    /// `level`; `changes`, each with its time, while it holds few. A fast
+    /// `level`; `changes`, each with its time, while it holds few; `hz`,
+    /// its rate as sim86 measured it from its periods, when it did. A fast
     /// one (FAST_EDGES changes or more, or SLOW_EDGES or more right after
     /// a fast one, or one with no changes said) is sent at once as its
     /// summary; a slow one's changes are sent as the shown clock passes
@@ -1262,6 +1266,7 @@ impl Model {
         start: u8,
         level: u8,
         changes: Option<&[(f64, u8)]>,
+        hz: Option<f64>,
     ) {
         let Some(name) = self.manifest.lines.get(net).cloned() else {
             return;
@@ -1276,7 +1281,10 @@ impl Model {
         let fast =
             changes.is_none() || edges >= FAST_EDGES || (line.lane_fast && edges >= SLOW_EDGES);
         if fast {
-            let hz = rises as f64 * 1000.0 / (to - from);
+            let hz = match hz {
+                Some(hz) if hz.is_finite() && hz > 0.0 && rises > 1 => (hz * 10.0).round() / 10.0,
+                _ => rises as f64 * 1000.0 / (to - from),
+            };
             let duty = round3(duty.clamp(0.0, 1.0));
             let (duty, hz) = match line.band {
                 Some((d0, h0))
@@ -1776,6 +1784,7 @@ impl Model {
         line.count += 1;
         if level == 1 {
             line.rises += 1;
+            line.rise_span = Some((line.rise_span.map_or(t, |s| s.0), t));
         }
         if !line.fast && line.count > FAST_EDGES {
             line.fast = true;
@@ -1841,7 +1850,7 @@ impl Model {
                     line.high_ms += end - line.since.max(line.bucket);
                 }
                 let duty = (line.high_ms / BUCKET_MS).clamp(0.0, 1.0);
-                let hz = line.rises as f64 * 1000.0 / BUCKET_MS;
+                let hz = rate(line.rises, line.rise_span, BUCKET_MS);
                 let level = line.level.unwrap_or(0);
                 line.sent = Some(level);
                 line.summary = Some(json!({"from_ms": round3(line.bucket), "to_ms": round3(end),
@@ -1868,6 +1877,7 @@ impl Model {
             }
             line.count = 0;
             line.rises = 0;
+            line.rise_span = None;
             line.high_ms = 0.0;
             // A quiet stretch is skipped whole.
             line.bucket = if line.fast {
@@ -1982,6 +1992,18 @@ impl Model {
             }
         }
         vec![self.snapshot_event()]
+    }
+}
+
+/// A bucket's rate: the cycles from its first rise to its last, so a note of
+/// 262 Hz reads 262 and not 260 or 270; its rises over its length while it
+/// has fewer than 2.
+fn rate(rises: usize, span: Option<(f64, f64)>, length: f64) -> f64 {
+    match span {
+        Some((a, b)) if rises > 1 && b > a => {
+            ((rises - 1) as f64 * 10_000.0 / (b - a)).round() / 10.0
+        }
+        _ => rises as f64 * 1000.0 / length,
     }
 }
 

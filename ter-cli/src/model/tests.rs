@@ -270,6 +270,7 @@ fn replay(tape: &Tape) -> Replayed {
                 start,
                 level,
                 changes,
+                hz,
             }) => {
                 let changes: Option<Vec<(f64, u8)>> =
                     changes.map(|c| c.into_iter().map(|(t, l)| (t as f64 / 1e6, l)).collect());
@@ -284,6 +285,7 @@ fn replay(tape: &Tape) -> Replayed {
                     start,
                     level,
                     changes.as_deref(),
+                    hz,
                 )
             }
             Some(LiveLine::Time { t_ns, behind }) => {
@@ -1262,6 +1264,7 @@ fn lane_bucket(model: &mut Model, now: f64, a: f64) {
         start,
         level,
         listed,
+        None,
     );
 }
 
@@ -1390,6 +1393,7 @@ fn alike_buckets_of_a_lane_line_keep_one_duty() {
             0,
             0,
             None,
+            None,
         );
     }
     model.flush();
@@ -1408,6 +1412,68 @@ fn alike_buckets_of_a_lane_line_keep_one_duty() {
             (0.3, 1000.0)
         ]
     );
+}
+
+/// A fast line's summary says the rate it runs at, not its rises counted
+/// in 100 ms: a scale's notes of 262 and 294 Hz read as such, not 260, 270
+/// or 290 (4-1, the analyzer and the buzzer follow each note).
+#[test]
+fn a_summary_says_the_rate_of_its_cycles() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut t = 0.0;
+    for (hz, until) in [(262.0, 300.0), (294.0, 600.0)] {
+        let period = 1000.0 / hz;
+        while t < until {
+            model.heard_edge(0.0, "mcu.D13", t, 1, None, false);
+            model.heard_edge(0.0, "mcu.D13", t + period / 2.0, 0, None, false);
+            t += period;
+        }
+    }
+    model.heard_time(0.0, 700.0);
+    let mut wall = 0.0;
+    while model.clock.shown < 650.0 {
+        wall += 0.033;
+        model.heard_time(wall, 700.0);
+        model.tick(wall);
+    }
+    let sent: Vec<(f64, f64)> = ops_of(&mut rx)
+        .iter()
+        .filter(|o| o[0] == "summary")
+        .map(|o| (o[2].as_f64().unwrap(), o[5].as_f64().unwrap()))
+        .collect();
+    // From the bucket it went fast in on, each at its note's rate.
+    assert!(sent.len() >= 5, "{sent:?}");
+    for (from, hz) in sent {
+        let note = if from < 300.0 { 262.0 } else { 294.0 };
+        assert!((hz - note).abs() < 0.5, "{hz} Hz at {from} ms");
+    }
+
+    // A lane line's bucket: the rate sim86 measured, else its rises.
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = model.subscribe();
+    model.heard_bucket(
+        0.0,
+        "mcu.D13",
+        0.0,
+        100.0,
+        52,
+        26,
+        0.5,
+        0,
+        0,
+        None,
+        Some(261.626),
+    );
+    model.heard_bucket(0.0, "mcu.D13", 100.0, 200.0, 60, 30, 0.5, 0, 0, None, None);
+    model.flush();
+    let sent: Vec<f64> = ops_of(&mut rx)
+        .iter()
+        .filter(|o| o[0] == "summary")
+        .map(|o| o[5].as_f64().unwrap())
+        .collect();
+    assert_eq!(sent, [261.6, 300.0]);
 }
 
 /// A lane line whose buckets stop coming does not hold the shown clock

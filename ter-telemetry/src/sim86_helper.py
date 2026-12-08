@@ -33,7 +33,8 @@ with what a part of the request's "data_parts" shows ("part", "t_ms",
 them, before any of their pins and again after a reset), "bucket" (one
 lane net's 100 ms of simulated time, said in order once the board is
 past it: "from_ns", "to_ns", "edges", "rises", "duty", the "start" and
-end "level", and its "changes" [t_ns, level] while it has fewer than 21;
+end "level", its "hz" from its periods when sim86 measured one, and its
+"changes" [t_ns, level] while it has fewer than 21;
 a lane net's pins then carry "record": ter keeps them, and shows the net
 from its buckets), "gap" (a shown net's stretch, "from_ns" to "to_ns",
 not read and never said: too far behind, too busy to say edge by edge,
@@ -1601,6 +1602,10 @@ def whole_bucket(spec, got):
     start = level if rises == falls else (0 if rises > falls else 1)
     bucket = {"ev": "bucket", "net": spec["wire"], "from_ns": spec["fromNs"], "to_ns": spec["toNs"],
               "edges": edges, "rises": rises, "duty": duty, "start": start, "level": level}
+    # Its rate from its periods: rises counted in 100 ms are steps of 10 Hz.
+    hz = got.get("frequencyHz")
+    if isinstance(hz, (int, float)) and not isinstance(hz, bool) and 0 < hz < 1e9:
+        bucket["hz"] = round(float(hz), 3)
     listed = got.get("listed")
     if edges < BUCKET_LIST and isinstance(listed, list):
         changes, now = [], start

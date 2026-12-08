@@ -1223,7 +1223,7 @@ pub enum LiveLine {
     /// said in order once the board is past it: how many changes it
     /// holds, how many of them rise, the share of it the net is high,
     /// the level it starts and ends at, and while it holds few changes,
-    /// each of them.
+    /// each of them; its rate from its periods, when sim86 measured one.
     Bucket {
         net: String,
         from_ns: u64,
@@ -1234,6 +1234,7 @@ pub enum LiveLine {
         start: u8,
         level: u8,
         changes: Option<Vec<(u64, u8)>>,
+        hz: Option<f64>,
     },
     /// What a part the request names in `data_parts` shows (a display's
     /// pixels, a servo's angle), whole, at `t_ms` of simulated time: said
@@ -1378,6 +1379,7 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
                         })
                         .collect()
                 }),
+                hz: v.get("hz").and_then(Value::as_f64),
             })
         }
         Some("serial") => Some(LiveLine::Serial {
@@ -2996,7 +2998,8 @@ mod tests {
                 duty: 0.25,
                 start: 0,
                 level: 0,
-                changes: Some(vec![(150_000_000, 1), (175_000_000, 0)])
+                changes: Some(vec![(150_000_000, 1), (175_000_000, 0)]),
+                hz: None,
             })
         );
         // A busy bucket says no changes one by one.

@@ -1425,7 +1425,7 @@ impl Drive {
                         Some(LiveLine::Lane { nets }) => {
                             self.live.model().heard_lane(&nets);
                         }
-                        Some(LiveLine::Bucket { net, from_ns, to_ns, edges, rises, duty, start, level, changes }) => {
+                        Some(LiveLine::Bucket { net, from_ns, to_ns, edges, rises, duty, start, level, changes, hz }) => {
                             let now = self.live.now();
                             let changes: Option<Vec<(f64, u8)>> = changes
                                 .map(|c| c.into_iter().map(|(t, l)| (t as f64 / 1e6, l)).collect());
@@ -1440,6 +1440,7 @@ impl Drive {
                                 start,
                                 level,
                                 changes.as_deref(),
+                                hz,
                             );
                         }
                         Some(LiveLine::Pin { t_ns, net, level, volts, late, record }) => {
