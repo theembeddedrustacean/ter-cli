@@ -44,6 +44,16 @@
 //! lane line's summary or changes before it draws that time, and never
 //! draws a stretch one way and then again another.
 //!
+//! What the page has of a line is complete only so far: `["upto", line,
+//! t]` (and `upto` in the snapshot) says a line is known only up to board
+//! time `t` though the shown clock is past it (a lane line the clock gave
+//! up waiting for, a net the producer is behind on, a fast line's bucket
+//! not closed yet), and `["upto", line, null]` that it is known up to the
+//! shown time again. `["gap", line, from, to]` (and `gaps`) is a stretch
+//! the producer skipped and will never send: the page draws neither as a
+//! level. The record keeps its own gaps (a lane line's are only there) and
+//! answers a window only as far as the record is known whole.
+//!
 //! The producer is the live run's helper today (see `live.rs`); a
 //! hardware run would be another, calling the same `heard_*` methods with
 //! device times. Lines a venue cannot see are `observed: false`.
@@ -90,6 +100,8 @@ const SLOW_EDGES: usize = 10;
 /// it stops waiting for it: a producer that stops measuring never holds
 /// the clock for good.
 const LANE_GIVE_UP_MS: f64 = 3_000.0;
+/// The most gaps a line keeps for its record.
+const GAPS_KEPT: usize = 10_000;
 /// A fast lane bucket alike enough to the one before is sent with the
 /// same duty and rate, so the page joins them into one band that is never
 /// drawn again in another shade: the page joins two under 0.02 of duty
@@ -924,6 +936,13 @@ struct Line {
     band: Option<(f64, f64)>,
     /// The level its record last took.
     rec_level: Option<u8>,
+    /// How far the page was last told it is known (`["upto"]`): `None`
+    /// up to the shown time.
+    upto: Option<f64>,
+    /// The stretches the producer skipped, for the page while they are
+    /// in its history, and for the record for the whole epoch.
+    gaps: VecDeque<(f64, f64)>,
+    rec_gaps: VecDeque<(f64, f64)>,
 }
 
 impl Line {
@@ -1084,6 +1103,20 @@ impl Model {
     pub fn record_of(&mut self, line: &str) -> Option<(edges::LineRecord, f64)> {
         let kept = self.record.as_mut()?.line(line)?;
         Some((kept, self.clock.shown))
+    }
+
+    /// How far line `line`'s record is known whole (the shown time, or
+    /// less while the producer is behind on the line), and the stretches
+    /// it skipped.
+    pub fn record_whole(&self, line: &str) -> (f64, Vec<(f64, f64)>) {
+        let shown = self.clock.shown;
+        match self.lines.get(line) {
+            Some(l) => (
+                l.heard_to.map_or(shown, |t| t.min(shown)),
+                l.rec_gaps.iter().copied().collect(),
+            ),
+            None => (shown, Vec::new()),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ModelEvent> {
@@ -1326,7 +1359,8 @@ impl Model {
     /// The nets the producer is behind on, each with how far it is heard;
     /// every other line is up with the board. A line behind is summed up
     /// only as far as it is heard, and its changes are let in as they
-    /// come, at their own times.
+    /// come, at their own times. Of a lane line, it is how far its record
+    /// is heard: the page has the line from its buckets.
     pub fn heard_behind(&mut self, behind: &BTreeMap<String, f64>) {
         let to: BTreeMap<String, f64> = behind
             .iter()
@@ -1337,11 +1371,38 @@ impl Model {
         }
     }
 
+    /// The producer skipped net `net` from board time `from` to `to`: no
+    /// change of it there is ever heard. Kept for the record; a line not
+    /// shown from its buckets is sent it too, at once.
+    pub fn heard_gap(&mut self, net: &str, from: f64, to: f64) {
+        let Some(name) = self.manifest.lines.get(net).cloned() else {
+            return;
+        };
+        let Some(line) = self.lines.get_mut(&name) else {
+            return;
+        };
+        if to <= from {
+            return;
+        }
+        line.rec_gaps.push_back((from, to));
+        while line.rec_gaps.len() > GAPS_KEPT {
+            line.rec_gaps.pop_front();
+        }
+        if !line.lane {
+            line.gaps.push_back((from, to));
+            self.ops
+                .push(json!(["gap", name, round3(from), round3(to)]));
+        }
+    }
+
     /// `board`: the label of the board that printed it, when there are
     /// several.
     pub fn heard_serial(&mut self, now: f64, t: f64, text: &str, board: Option<&str>) {
         self.clock.arrived(now, t);
-        self.hear(t, Heard::Serial(text.to_string(), board.map(str::to_string)));
+        self.hear(
+            t,
+            Heard::Serial(text.to_string(), board.map(str::to_string)),
+        );
     }
 
     /// The board took `text`, typed as `/type`'s `id`, at board time `t`.
@@ -1543,6 +1604,7 @@ impl Model {
         self.clock.end();
         self.release_upto(f64::INFINITY);
         self.roll_lines(self.clock.shown);
+        self.push_uptos();
         self.push_clock(true);
         self.run.status = "ended";
         self.run.reason = Some(reason);
@@ -1570,6 +1632,7 @@ impl Model {
             let shown = self.clock.shown;
             self.release_upto(shown);
             self.roll_lines(shown);
+            self.push_uptos();
             self.push_clock(false);
             if self.clock.finished() {
                 self.end_now();
@@ -1583,6 +1646,32 @@ impl Model {
         if always || now != self.sent_clock {
             self.sent_clock = now;
             self.ops.push(json!(["clock", round3(now.0), now.1]));
+        }
+    }
+
+    /// Tell the page of each line known short of the shown time how far
+    /// it is known, and of each known up to it again.
+    fn push_uptos(&mut self) {
+        let shown = self.clock.shown;
+        for (name, line) in self.lines.iter_mut() {
+            let mut upto = f64::INFINITY;
+            if line.lane {
+                // Given up waiting for: past its last bucket.
+                upto = line.lane_to;
+            } else {
+                if let Some(heard) = line.heard_to {
+                    upto = heard;
+                }
+                if line.fast {
+                    // Its open bucket's summary is sent as it closes.
+                    upto = upto.min(line.bucket);
+                }
+            }
+            let upto = (upto < shown).then(|| round3(upto));
+            if upto != line.upto {
+                line.upto = upto;
+                self.ops.push(json!(["upto", name, upto]));
+            }
         }
     }
 
@@ -1733,6 +1822,9 @@ impl Model {
             {
                 line.edges.pop_front();
             }
+            while line.gaps.front().is_some_and(|(_, to)| *to < from) {
+                line.gaps.pop_front();
+            }
         }
     }
 
@@ -1816,9 +1908,15 @@ impl Model {
                     .iter()
                     .map(|(t, v)| json!([round3(*t), v]))
                     .collect();
+                let gaps: Vec<Value> = l
+                    .gaps
+                    .iter()
+                    .map(|(a, b)| json!([round3(*a), round3(*b)]))
+                    .collect();
                 (
                     name.clone(),
-                    json!({"level": l.sent, "volts": l.volts, "edges": edges, "summary": l.summary}),
+                    json!({"level": l.sent, "volts": l.volts, "edges": edges, "summary": l.summary,
+                           "upto": l.upto, "gaps": gaps}),
                 )
             })
             .collect();

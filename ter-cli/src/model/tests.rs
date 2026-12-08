@@ -104,6 +104,11 @@ fn apply(state: &mut Value, diff: &Value) {
                     .push(json!([op[2], op[3]]));
             }
             "volts" => state["lines"][op[1].as_str().unwrap()]["volts"] = op[3].clone(),
+            "upto" => state["lines"][op[1].as_str().unwrap()]["upto"] = op[2].clone(),
+            "gap" => state["lines"][op[1].as_str().unwrap()]["gaps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([op[2], op[3]])),
             "summary" => {
                 let l = &mut state["lines"][op[1].as_str().unwrap()];
                 l["summary"] =
@@ -179,6 +184,8 @@ fn apply(state: &mut Value, diff: &Value) {
         while edges.len() > EDGES_KEPT {
             edges.remove(0);
         }
+        let gaps = l["gaps"].as_array_mut().unwrap();
+        gaps.retain(|g| g[1].as_f64().unwrap() >= from);
     }
 }
 
@@ -1450,4 +1457,127 @@ fn a_lane_nets_changes_are_kept_but_not_sent() {
         panic!("the fast second is kept change by change")
     };
     assert!(count > 500, "{count} kept");
+}
+
+/// A lane line the clock gave up waiting for is sent how far it is known.
+#[test]
+fn a_lane_line_given_up_is_sent_how_far_it_is_known() {
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    while wall < 6.0 {
+        wall += 0.033;
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    }
+    let ops = ops_of(&mut rx);
+    let uptos: Vec<&Value> = ops.iter().filter(|o| o[0] == "upto").collect();
+    assert_eq!(uptos.len(), 1, "{uptos:?}");
+    assert_eq!(uptos[0][1], "user_led");
+    assert_eq!(uptos[0][2], 0.0);
+    assert_eq!(model.state()["lines"]["user_led"]["upto"], 0.0);
+}
+
+/// A net the producer is behind on is known only as far as it is heard,
+/// and up to the shown time again once it is caught up.
+#[test]
+fn a_net_behind_is_sent_how_far_it_is_heard() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    let step = |model: &mut Model, wall: f64| {
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+    };
+    while wall < 2.0 {
+        wall += 0.1;
+        step(&mut model, wall);
+    }
+    let behind = BTreeMap::from([("mcu.D13".to_string(), 1000.0)]);
+    while wall < 4.0 {
+        wall += 0.1;
+        model.heard_behind(&behind);
+        step(&mut model, wall);
+    }
+    model.heard_behind(&BTreeMap::new());
+    wall += 0.1;
+    step(&mut model, wall);
+    let ops = ops_of(&mut rx);
+    let uptos: Vec<Value> = ops
+        .iter()
+        .filter(|o| o[0] == "upto")
+        .map(|o| o[2].clone())
+        .collect();
+    assert_eq!(uptos, [json!(1000.0), Value::Null]);
+}
+
+/// A fast line's open bucket is not known until its summary is sent.
+#[test]
+fn a_fast_line_is_known_up_to_its_last_summary() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    let mut wall = 0.0;
+    let mut t = 0.0;
+    while wall < 3.0 {
+        wall += 0.05;
+        while t < wall * 1000.0 {
+            model.heard_edge(wall, "mcu.D13", t, 1, None, false);
+            model.heard_edge(wall, "mcu.D13", t + 0.25, 0, None, false);
+            t += 1.0;
+        }
+        model.heard_time(wall, wall * 1000.0);
+        model.tick(wall);
+        let state = model.state();
+        let line = &state["lines"]["user_led"];
+        let shown = state["clock"]["shown_ms"].as_f64().unwrap();
+        let known = line["upto"].as_f64().unwrap_or(shown);
+        let summed = line["summary"]["to_ms"].as_f64();
+        if let Some(summed) = summed {
+            assert!(
+                (known - summed).abs() < 1e-6,
+                "known {known} summed {summed}"
+            );
+        }
+    }
+    assert!(ops_of(&mut rx).iter().any(|o| o[0] == "upto"));
+}
+
+/// A stretch the producer skipped is sent on a line shown from its
+/// changes, and kept for the record of every line.
+#[test]
+fn a_skipped_stretch_is_a_gap() {
+    let mut model = led_model();
+    let mut rx = model.subscribe();
+    model.heard_gap("mcu.D13", 100.0, 400.0);
+    model.heard_gap("mcu.D99", 100.0, 400.0);
+    model.tick(0.1);
+    let ops = ops_of(&mut rx);
+    let gaps: Vec<&Value> = ops.iter().filter(|o| o[0] == "gap").collect();
+    assert_eq!(gaps, [&json!(["gap", "user_led", 100.0, 400.0])]);
+    assert_eq!(
+        model.state()["lines"]["user_led"]["gaps"],
+        json!([[100.0, 400.0]])
+    );
+    assert_eq!(model.record_whole("user_led").1, [(100.0, 400.0)]);
+
+    let mut lane = led_model();
+    lane.heard_lane(&["mcu.D13".to_string()]);
+    let mut rx = lane.subscribe();
+    lane.heard_gap("mcu.D13", 100.0, 400.0);
+    lane.heard_behind(&BTreeMap::from([("mcu.D13".to_string(), 50.0)]));
+    let mut wall = 0.0;
+    let mut next = 0.0;
+    while wall < 2.0 {
+        wall += 0.033;
+        lane.heard_time(wall, wall * 1000.0);
+        while next + 100.0 <= wall * 1000.0 {
+            lane_bucket(&mut lane, wall, next);
+            next += 100.0;
+        }
+        lane.tick(wall);
+    }
+    assert!(lane.clock.shown() > 50.0);
+    assert!(!ops_of(&mut rx).iter().any(|o| o[0] == "gap"));
+    assert_eq!(lane.record_whole("user_led"), (50.0, vec![(100.0, 400.0)]));
 }

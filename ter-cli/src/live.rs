@@ -638,7 +638,9 @@ impl Live {
 
     /// A window of a line's record, on `/live/<id>/edges`: the level at
     /// `from_ms` and each change after it up to `to_ms`, never past the
-    /// time the model shows. More than [`model::edges::WINDOW_MAX`]
+    /// time the model shows nor past what the record holds whole, and the
+    /// window's `gaps` (`[from, to]` each), stretches the producer skipped
+    /// and the record holds nothing of. More than [`model::edges::WINDOW_MAX`]
     /// changes are `too_many`, with their count; a window reaching past
     /// what the record kept is `not_kept`; one of another epoch, `stale`.
     pub fn edges(&self, ask: &EdgesQuery) -> Result<Value, CliError> {
@@ -648,10 +650,11 @@ impl Live {
                 format!("Live run {} is over and its record is gone.", self.id),
             ));
         }
-        let (epoch, found, lane) = {
+        let (epoch, found, lane, (whole, gaps)) = {
             let mut model = self.model();
             let lane = model.lane_line(&ask.line) && model.run.status != "ended";
-            (model.epoch, model.record_of(&ask.line), lane)
+            let whole = model.record_whole(&ask.line);
+            (model.epoch, model.record_of(&ask.line), lane, whole)
         };
         let Some((kept, shown)) = found else {
             return Err(CliError::new(
@@ -659,7 +662,7 @@ impl Live {
                 format!("Live run {} shows no line {:?}.", self.id, ask.line),
             ));
         };
-        let to = ask.to_ms.min(shown).max(0.0);
+        let to = ask.to_ms.min(whole).max(0.0);
         let from = ask.from_ms.max(0.0).min(to);
         let mut answer = json!({"line": ask.line, "epoch": epoch, "shown_ms": model::round3(shown),
                                 "from_ms": model::round3(from), "to_ms": model::round3(to)});
@@ -696,6 +699,11 @@ impl Live {
             }
             model::edges::Window::Edges { level, edges } => {
                 answer["status"] = json!("ok");
+                answer["gaps"] = gaps
+                    .iter()
+                    .filter(|(a, b)| *b > from && *a < to)
+                    .map(|(a, b)| json!([model::round3(a.max(from)), model::round3(b.min(to))]))
+                    .collect();
                 answer["level"] = json!(level);
                 answer["count"] = json!(edges.len());
                 answer["edges"] = edges
@@ -1409,6 +1417,11 @@ impl Drive {
                         let _ = writeln!(tape, "{}", json!({"w": self.live.now(), "line": line}));
                     }
                     match sim86::live_line(&line) {
+                        Some(LiveLine::Gap { net, from_ns, to_ns }) => {
+                            self.live
+                                .model()
+                                .heard_gap(&net, from_ns as f64 / 1e6, to_ns as f64 / 1e6);
+                        }
                         Some(LiveLine::Lane { nets }) => {
                             self.live.model().heard_lane(&nets);
                         }

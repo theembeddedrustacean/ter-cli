@@ -46,7 +46,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 23;
+pub const HELPER_VERSION: u64 = 24;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -1257,6 +1257,14 @@ pub enum LiveLine {
         t_ns: u64,
         behind: BTreeMap<String, u64>,
     },
+    /// A stretch of a shown net, `from_ns` to `to_ns` of simulated time,
+    /// the helper skipped reading (too far behind, too busy, a read that
+    /// failed): no change of it there is ever said.
+    Gap {
+        net: String,
+        from_ns: u64,
+        to_ns: u64,
+    },
     /// The check's window, once its time is up: the shape a `run`
     /// answers with.
     Recording(Box<Answer>),
@@ -1345,6 +1353,11 @@ pub fn live_line(line: &str) -> Option<LiveLine> {
                 .iter()
                 .filter_map(|n| n.as_str().map(str::to_string))
                 .collect(),
+        }),
+        Some("gap") => Some(LiveLine::Gap {
+            net: text("net")?,
+            from_ns: v.get("from_ns")?.as_u64()?,
+            to_ns: v.get("to_ns")?.as_u64()?,
         }),
         Some("bucket") => {
             let bit = |k: &str| v.get(k).and_then(Value::as_u64).map(|l| u8::from(l != 0));
@@ -3054,6 +3067,14 @@ mod tests {
             })
         );
         assert_eq!(live_line(r#"{"ev": "time", "t_ns": "soon"}"#), None);
+        assert_eq!(
+            live_line(r#"{"ev": "gap", "net": "mcu.D13", "from_ns": 5, "to_ns": 9}"#),
+            Some(LiveLine::Gap {
+                net: "mcu.D13".to_string(),
+                from_ns: 5,
+                to_ns: 9
+            })
+        );
         assert_eq!(
             live_line(r#"{"ev": "serial", "t_ms": 12.0, "source": "mcu:uart0", "line": "hi"}"#),
             Some(LiveLine::Serial {

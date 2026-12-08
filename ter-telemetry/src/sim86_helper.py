@@ -24,7 +24,9 @@ buttons, from the catalog's description of the programmed part, and the
 on an analog net each "pin" also carries its "volts", said when they
 change and at most once per 50 ms of simulated time),
 "time" with the board's simulated time ("t_ns") after each look at
-the board that finds it further on (ten times a second or so), "data"
+the board that finds it further on (ten times a second or so), and in
+"behind" each shown net still being read on in slices with how far it
+is said (a lane net's too: how far its record is), "data"
 with what a part of the request's "data_parts" shows ("part", "t_ms",
 "state", the whole of it) each time sim86 says it changed,
 "lane" (the shown nets measured in buckets, said once sim86 measures
@@ -33,7 +35,9 @@ lane net's 100 ms of simulated time, said in order once the board is
 past it: "from_ns", "to_ns", "edges", "rises", "duty", the "start" and
 end "level", and its "changes" [t_ns, level] while it has fewer than 21;
 a lane net's pins then carry "record": ter keeps them, and shows the net
-from its buckets),
+from its buckets), "gap" (a shown net's stretch, "from_ns" to "to_ns",
+not read and never said: too far behind, too busy to say edge by edge,
+or a read that failed),
 "recording" once the check's time is up (its window in full, in the shape
 `run` answers with; a run that ends sooner has none) and "ended". It runs with no simulated-time limit and stops the run when it
 reads the line `stop` on standard input, or when standard input closes, so
@@ -96,7 +100,7 @@ import threading
 import time
 import warnings
 
-HELPER = 23
+HELPER = 24
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -1692,6 +1696,16 @@ class Tail:
         with self.lock:
             self.gone = True
 
+    def skipped(self, a, b, last=False):
+        """Nothing from `a` to `b` is read or said: ter is told so."""
+        if b > a and not self.quiet and (last or not self.gone):
+            say({"ev": "gap", "net": self.pin, "from_ns": a, "to_ns": b})
+
+    def left(self):
+        """The run is over: what the slices did not reach is a gap."""
+        with self.lock:
+            self.skipped(self.to_ns, self.want, last=True)
+
     def level_at(self, t):
         """The level the net had at `t`, as far as the looks said; None
         when they did not."""
@@ -1757,6 +1771,7 @@ class Tail:
             if self.want - self.to_ns > BEHIND_NS:
                 # Too far behind to catch up: on from close to the looks,
                 # the level there read with the next slice.
+                self.skipped(self.to_ns, self.want - CATCH_UP_NS)
                 self.to_ns = self.last_ns = self.want - CATCH_UP_NS
                 self.level = None
             a = self.to_ns
@@ -1783,6 +1798,7 @@ class Tail:
             if got is None:
                 if self.to_ns == a:
                     self.level = None
+                self.skipped(self.to_ns, b)
                 self.to_ns = max(self.to_ns, b)
                 return
             changes = len(got.get("edges") or []) + sum(c or 0 for _, _, c in got.get("lost") or [])
@@ -1795,6 +1811,7 @@ class Tail:
             self.dense = changes >= DENSE_MIN and changes * 1_000_000 > DENSE_PER_MS * (b - a)
             if self.dense:
                 self.level = None
+                self.skipped(self.to_ns, b)
                 self.last_ns = max(self.last_ns, b)
                 self.to_ns = max(self.to_ns, b)
                 return
@@ -2242,7 +2259,7 @@ def live(request):
                     # this time are late.
                     looked = wall
                     said.time(now_ns, {pin: t.to_ns for pin, t in tails.items()
-                                       if pin not in watch and not t.quiet and not t.record
+                                       if pin not in watch and not t.quiet
                                        and t.to_ns < now_ns})
                 lines.heard(run)
                 if run.ended is None:
@@ -2261,6 +2278,8 @@ def live(request):
             # its end first.
             catcher.drain(DRAIN_S)
         catcher.close()
+        for tail in tails.values():
+            tail.left()
         recorder.close()
         ended = run.ended
         if told.stop.is_set():
