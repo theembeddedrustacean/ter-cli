@@ -35,6 +35,9 @@ pub fn evaluate(file: &CheckFile, rec: &Recording) -> Vec<CheckVerdict> {
     verdicts(file, rec).into_iter().map(|(v, _)| v).collect()
 }
 
+/// One board's recording and its verdicts.
+type BoardVerdicts = (String, Recording, Vec<(CheckVerdict, bool)>);
+
 /// One verdict per check, each with whether it is still to be judged:
 /// not judged in a recording cut short, before the check's time was over.
 /// The times a run picked in the setup's `at_ms` ranges are read back from
@@ -45,7 +48,7 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
     if file.boards.is_empty() {
         return one_board(&file, rec);
     }
-    let per: Vec<(String, Recording, Vec<(CheckVerdict, bool)>)> = file
+    let per: Vec<BoardVerdicts> = file
         .boards
         .iter()
         .map(|b| {
@@ -67,8 +70,7 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
                     .iter()
                     .map(|(_, r, _)| first_group(r, pattern, *window).0.map(|(g, _)| g))
                     .collect();
-                if values.iter().all(Option::is_some) && values.windows(2).any(|w| w[0] != w[1])
-                {
+                if values.iter().all(Option::is_some) && values.windows(2).any(|w| w[0] != w[1]) {
                     for (n, (_, v, _)) in each.iter_mut().enumerate() {
                         let others: Vec<String> = per
                             .iter()
@@ -89,7 +91,10 @@ pub(crate) fn verdicts(file: &CheckFile, rec: &Recording) -> Vec<(CheckVerdict, 
             }
             let status = if each.iter().any(|e| e.1.status == CheckStatus::Fail) {
                 CheckStatus::Fail
-            } else if each.iter().any(|e| e.1.status == CheckStatus::NotObservable) {
+            } else if each
+                .iter()
+                .any(|e| e.1.status == CheckStatus::NotObservable)
+            {
                 CheckStatus::NotObservable
             } else {
                 CheckStatus::Pass

@@ -642,7 +642,9 @@ impl CheckFile {
                     && match (&s.kind, &self.setup[i]) {
                         (StimulusKind::Press { name }, Setup::Press { .. })
                         | (StimulusKind::Release { name }, Setup::Release { .. })
-                        | (StimulusKind::Set { name, .. }, Setup::Set { .. }) => Some(name.as_str()) == pin,
+                        | (StimulusKind::Set { name, .. }, Setup::Set { .. }) => {
+                            Some(name.as_str()) == pin
+                        }
                         (StimulusKind::Type { name, .. }, Setup::Type { .. }) => {
                             Some(name.as_str()) == self.setup[i].port()
                         }
@@ -827,9 +829,7 @@ fn set_at(step: &mut Setup, t: u64) {
 /// The pin a press, release or set acts on.
 fn setup_pin(step: &Setup) -> Option<&str> {
     match step {
-        Setup::Press { pin, .. } | Setup::Release { pin, .. } | Setup::Set { pin, .. } => {
-            Some(pin)
-        }
+        Setup::Press { pin, .. } | Setup::Release { pin, .. } | Setup::Set { pin, .. } => Some(pin),
         Setup::Type { .. } => None,
     }
 }
@@ -1014,9 +1014,9 @@ impl RawFile {
             let mut step = raw.validate(i)?;
             if let Some(b) = board {
                 match &mut step {
-                    Setup::Press { pin, .. } | Setup::Release { pin, .. } | Setup::Set { pin, .. } => {
-                        *pin = format!("{b}.{pin}")
-                    }
+                    Setup::Press { pin, .. }
+                    | Setup::Release { pin, .. }
+                    | Setup::Set { pin, .. } => *pin = format!("{b}.{pin}"),
                     Setup::Type { port, .. } => {
                         *port = Some(format!("{b}.{}", port.as_deref().unwrap_or(CONSOLE_RX)))
                     }
@@ -1279,11 +1279,9 @@ impl RawSetup {
                 return Err(format!("setup[{i}]: hold_ms is for press only"));
             }
             return match self.value {
-                Some(value) if value.is_none_or(f64::is_finite) => Ok(Setup::Set {
-                    pin,
-                    value,
-                    at_ms,
-                }),
+                Some(value) if value.is_none_or(f64::is_finite) => {
+                    Ok(Setup::Set { pin, value, at_ms })
+                }
                 Some(_) => Err(format!("setup[{i}]: value must be a number")),
                 None => Err(format!("setup[{i}]: set needs a value")),
             };
@@ -1302,10 +1300,7 @@ impl RawSetup {
                     hold_ms: self.hold_ms,
                 })
             }
-            (None, Some(pin)) if self.hold_ms.is_none() => Ok(Setup::Release {
-                pin,
-                at_ms,
-            }),
+            (None, Some(pin)) if self.hold_ms.is_none() => Ok(Setup::Release { pin, at_ms }),
             (None, Some(_)) => Err(format!("setup[{i}]: hold_ms is for press only")),
             _ => Err(one_of()),
         }
@@ -1711,7 +1706,10 @@ assert:
         let f = file("programs: {B: board_b, A: board_a}\nrun_minutes: 3\n").unwrap();
         assert_eq!(
             f.programs,
-            vec![("A".into(), "board_a".into()), ("B".into(), "board_b".into())]
+            vec![
+                ("A".into(), "board_a".into()),
+                ("B".into(), "board_b".into())
+            ]
         );
         assert_eq!(f.run_minutes, Some(3));
         assert!(f.for_board("A").programs.is_empty());

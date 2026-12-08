@@ -414,7 +414,10 @@ mod tests {
         .join("\n");
         assert_eq!(
             find_executables(messages.as_bytes()),
-            vec![PathBuf::from("/t/debug/board_a"), PathBuf::from("/t/debug/board_b")]
+            vec![
+                PathBuf::from("/t/debug/board_a"),
+                PathBuf::from("/t/debug/board_b")
+            ]
         );
     }
 

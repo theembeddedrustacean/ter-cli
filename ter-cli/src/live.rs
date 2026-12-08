@@ -1144,7 +1144,12 @@ pub async fn start(
 /// its window and half a minute more, so the limit never cuts the check
 /// short. When the check file says a run takes `run_minutes` (two boards
 /// in the simulator), every run at least that and a minute more.
-fn limit_of(limit_s: u64, action: Option<RunAction>, timeout_ms: u64, run_minutes: Option<u64>) -> u64 {
+fn limit_of(
+    limit_s: u64,
+    action: Option<RunAction>,
+    timeout_ms: u64,
+    run_minutes: Option<u64>,
+) -> u64 {
     let limit_s = match action {
         Some(RunAction::Check) => limit_s.max(timeout_ms.div_ceil(1_000) + CHECK_MARGIN_S),
         _ => limit_s,

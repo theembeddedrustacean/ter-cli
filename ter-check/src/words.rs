@@ -459,11 +459,9 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
         }
         What::TurnsOnMs { bounds, window, .. } => {
             let when = match (bounds.min, bounds.max) {
-                (Some(lo), Some(hi)) => format!(
-                    "between {} and {} s",
-                    num(lo / 1000.0),
-                    num(hi / 1000.0)
-                ),
+                (Some(lo), Some(hi)) => {
+                    format!("between {} and {} s", num(lo / 1000.0), num(hi / 1000.0))
+                }
                 (Some(lo), None) => format!("after {} s", num(lo / 1000.0)),
                 (None, Some(hi)) => format!("by {} s", num(hi / 1000.0)),
                 (None, None) => "at some point".into(),
@@ -475,7 +473,10 @@ fn say(file: &CheckFile, check: &Check, rec: Option<&Recording>) -> (String, Opt
             let observed = rec.map(|r| match turns_on(&pin(r), *window) {
                 TurnOn::Never => format!("{label} never turned on"),
                 TurnOn::At(t, None) => {
-                    format!("{label} turned on at {} s and stayed on", moment(t, *window))
+                    format!(
+                        "{label} turned on at {} s and stayed on",
+                        moment(t, *window)
+                    )
                 }
                 TurnOn::At(t, Some(off)) => format!(
                     "{label} turned on at {} s and off again at {} s",
