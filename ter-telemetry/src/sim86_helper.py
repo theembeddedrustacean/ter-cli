@@ -29,7 +29,7 @@ the board that finds it further on (ten times a second or so), and in
 is said, "data"
 with what a part of the request's "data_parts" shows ("part", "t_ms",
 "state", the whole of it) each time sim86 says it changed,
-"lane" (the shown nets measured in buckets, said once sim86 measures
+"lane" (the shown and watched nets measured in buckets, said once sim86 measures
 them, before any of their pins and again after a reset), "bucket" (one
 lane net's 100 ms of simulated time, said in order once the board is
 past it: "from_ns", "to_ns", "edges", "rises", "duty", the "start" and
@@ -101,7 +101,7 @@ import threading
 import time
 import warnings
 
-HELPER = 26
+HELPER = 27
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -2087,7 +2087,7 @@ def live(request):
 
     end_ns = int(request["timeout_ms"]) * 1_000_000
     watch = list(request.get("watch") or [])
-    # Streamed beside the watched nets, never read into the recording: a
+    # Observed beside the watched nets, never read into the recording: a
     # net shown only cannot fail or hold back the check's window.
     shown = [net for net in request.get("show") or [] if net not in watch]
     # ter can say stop while the run is still being made.
@@ -2098,7 +2098,7 @@ def live(request):
     # A board file may carry limits of its own, meant for sim86's command.
     # ter holds a live run's limit: no simulated-time limit at all.
     board.limits = {}
-    names = signals(request, client) if shown else {}
+    names = signals(request, client) if watch or shown else {}
     controls = part_controls(board, client, starts)
     try:
         mcu = next(iter(request.get("firmware") or {}))
@@ -2184,10 +2184,12 @@ def live(request):
             recorder.start()
             return said, tails, volts, catcher, recorder, gate
 
-        # The shown nets that are not analog are measured in buckets.
-        lane = Lane([pin for pin in shown if pin not in analog])
+        # Every net the page shows, watched or not, that is not analog is
+        # measured in buckets: a run that is checked streams its nets as one
+        # that is not, and the recording is read beside them (Recorder).
+        lane = Lane([pin for pin in observed if pin not in analog])
         said, tails, volts, catcher, recorder, gate = fresh()
-        few = not watch and set(lane.nets) == set(shown)
+        few = set(lane.nets) == set(observed)
         looks = Looks(run, gate, lane if lane.nets else None, few)
         now_ns = 0
         looked = time.monotonic()
@@ -2221,7 +2223,7 @@ def live(request):
                     break
                 observed = watch + shown
                 say({"ev": "reset", "id": reset, "run": run.id})
-                lane.nets = [pin for pin in lane.nets if pin in shown]
+                lane.nets = [pin for pin in lane.nets if pin in observed]
                 lane.restart()
                 if lane.on and lane.nets:
                     say({"ev": "lane", "nets": lane.nets})
@@ -2230,7 +2232,7 @@ def live(request):
                 run.resume()
                 said, tails, volts, catcher, recorder, gate = fresh()
                 # The old run's looks still out are left to it.
-                few = not watch and set(lane.nets) == set(shown)
+                few = set(lane.nets) == set(observed)
                 looks = Looks(run, gate, lane if lane.nets else None, few)
                 now_ns = 0
                 looked = time.monotonic()
@@ -2267,9 +2269,11 @@ def live(request):
                         if any(tail.behind() for tail in tails.values()):
                             catcher.kick.set()
                     # How far the board is: the watched nets' looks, so a
-                    # shown net that never comes back holds nothing up.
-                    if watch:
-                        now_ns = min(tails[pin].to_ns for pin in watch)
+                    # shown net that never comes back holds nothing up; a
+                    # lane net is as far as the board.
+                    edged = [pin for pin in watch if not tails[pin].lane]
+                    if edged:
+                        now_ns = min(tails[pin].to_ns for pin in edged)
                     elif observed:
                         # Where the last look back said; none back yet keeps it.
                         if board_ns is not None:

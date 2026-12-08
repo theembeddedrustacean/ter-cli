@@ -840,9 +840,20 @@ impl Clock {
     /// The run is over: what was heard plays out to its end, at most
     /// board time `upto`.
     pub fn finish(&mut self, upto: f64) {
-        let end = self.complete.max(self.latest).max(upto);
+        let end = self.lane_end(self.complete.max(self.latest).max(upto));
         self.complete = end;
         self.ending = Some(end);
+    }
+
+    /// The end of a run is no later than its lane lines are heard (one
+    /// given up waiting for aside): the board's last stretch past its
+    /// last whole bucket has no buckets, so neither its LED nor its
+    /// analyzer could show it.
+    fn lane_end(&self, end: f64) -> f64 {
+        match self.known {
+            Some(known) => end.min(known.max(end - LANE_GIVE_UP_MS)).max(self.shown),
+            None => end,
+        }
     }
 
     /// Whether the run is over and all of it shown.
@@ -852,7 +863,7 @@ impl Clock {
 
     /// The run is over: everything heard is shown, at once.
     pub fn end(&mut self) {
-        self.shown = self.shown.max(self.complete).max(self.latest);
+        self.shown = self.lane_end(self.complete.max(self.latest));
         self.ending = Some(self.shown);
         self.held = Some(self.shown);
     }

@@ -1365,6 +1365,34 @@ fn a_lane_line_is_sent_by_the_time_the_shown_clock_passes_it() {
     drop(model);
 }
 
+/// A run that ends mid-bucket (a checks run once judged, or its time
+/// limit) ends where its lane lines are heard: its last stretch has no
+/// bucket, so the page shows no time with an LED and no trace.
+#[test]
+fn a_run_with_lane_lines_ends_at_its_last_whole_bucket() {
+    let (mut model, ticks) = lane_run(3.0, 150.0);
+    let mut rx = model.subscribe();
+    let (wall, known, _) = ticks.last().cloned().unwrap();
+    // The board ran on 70 ms past the buckets heard.
+    model.heard_time(wall + 0.01, known + 70.0);
+    model.ended("checked", "");
+    let mut last = 0.0_f64;
+    for i in 1..200 {
+        model.tick(wall + 0.01 + f64::from(i) * 0.033);
+        for op in ops_of(&mut rx) {
+            if op[0] == "clock" {
+                last = op[1].as_f64().unwrap();
+                assert!(
+                    last <= known + 1e-6,
+                    "clock {last} past the buckets heard ({known})"
+                );
+            }
+        }
+    }
+    assert_eq!(model.state()["run"]["status"], "ended");
+    assert!(last > known - 100.0, "ended at {last}, heard to {known}");
+}
+
 /// Buckets alike are sent with the same duty and frequency, so the page
 /// draws them as one band; a real change of duty is a new band.
 #[test]
