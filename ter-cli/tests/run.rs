@@ -5943,6 +5943,76 @@ async fn a_live_runs_measured_pin_is_sent_in_step_with_the_shown_clock() {
     served.live_post(&id, "stop", json!({})).await;
 }
 
+/// A board with many shown nets, far behind on a slow look, asks sim86
+/// for no more buckets in one look than it measures (64): every net gets
+/// one, the rest go to the nets furthest behind, and all of them keep up.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_run_with_many_nets_asks_for_no_more_buckets_than_sim86_measures() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = live_machine(GOOD, "").with_sim86_package();
+    let leds: Vec<String> = ["D1", "D2", "D4", "D5", "D6", "D7"]
+        .iter()
+        .enumerate()
+        .map(|(i, pin)| format!(r#"["mcu.{pin}", "led{i}.+"], ["led{i}.-", "mcu.GND"]"#))
+        .collect();
+    let parts: Vec<String> = (0..6)
+        .map(|i| format!(r#"{{"id": "led{i}", "type": "Led", "config": {{"color": "red"}}}}"#))
+        .collect();
+    std::fs::write(
+        m.exercise().join("sim86/board.json"),
+        format!(
+            r#"{{"name": "ter-uferris-c3-basic", "parts": [{{"id": "mcu", "type": "XiaoESP32C3", "firmware": "fw.bin"}}, {}], "wires": [{}], "limits": {{"duration": "30s"}}}}"#,
+            parts.join(", "),
+            leds.join(", ")
+        ),
+    )
+    .unwrap();
+    // Each look takes 1.5 s, while the board runs 4 s.
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    std::fs::write(m.sim86_bin().join("slow-look"), "1500").unwrap();
+    std::fs::write(m.sim86_bin().join("measure"), "1").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_action(60, "play")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut model = LiveStream::open_model(&served, &id).await;
+    let mut clock = 0.0_f64;
+    while clock < 6000.0 {
+        let (name, data) = tokio::time::timeout(Duration::from_secs(60), model.next())
+            .await
+            .unwrap_or_else(|_| panic!("the clock stopped at {clock}"))
+            .unwrap();
+        assert!(
+            !["ended", "error"].contains(&name.as_str()),
+            "{name}: {data}"
+        );
+        if name != "diff" {
+            continue;
+        }
+        for op in data["ops"].as_array().unwrap() {
+            if op[0] == "clock" {
+                clock = clock.max(op[1].as_f64().unwrap());
+            }
+        }
+    }
+    let looks: Vec<Vec<(String, u64)>> = m
+        .sim86_saw("measures")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(looks.iter().all(|l| l.len() <= 64), "{looks:?}");
+    // Far enough behind that each net wanted more than its share.
+    assert!(looks.iter().any(|l| l.len() == 64), "{looks:?}");
+    // Every net is asked for in every look.
+    for look in &looks {
+        let nets: std::collections::BTreeSet<&str> = look.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(nets.len(), 6, "{look:?}");
+    }
+    served.live_post(&id, "stop", json!({})).await;
+}
+
 impl Served {
     /// What `/live/<id>/edges` answers the lesson page with for `query`.
     async fn live_edges(&self, id: &str, query: &str) -> (u16, Value) {

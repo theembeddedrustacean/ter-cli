@@ -619,6 +619,9 @@ class Run:
         out = {"simulationTimeNs": now, "wires": wires}
         if measure is not None and _setting("measure") is not None:
             _note("measures", json.dumps([[m["wire"], m["fromNs"]] for m in measure]))
+            if len(measure) > 64:
+                # As sim86 does.
+                raise Sim86Error("At most 64 measurements")
             out["measured"] = [_measured(m, now) for m in measure]
         return out
 

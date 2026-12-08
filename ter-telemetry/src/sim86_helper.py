@@ -101,7 +101,7 @@ import threading
 import time
 import warnings
 
-HELPER = 28
+HELPER = 29
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -156,6 +156,8 @@ TAIL_NS = 300_000_000
 BUCKET_NS = 100_000_000
 BUCKETS_A_LOOK = 15
 BUCKET_LIST = 10_000
+# sim86 measures at most this many buckets in one look, whatever the nets.
+MEASURES_A_LOOK = 64
 # A look at lane nets only asks for this few pixels a trace: their buckets
 # carry them, and a trace of 1024 is some 350 kB a look at 1 kHz.
 LANE_PIXELS = 16
@@ -1558,17 +1560,32 @@ class Lane:
     def specs(self, now):
         """The buckets a look asks for: each net's from where it is said
         to a little past where the board should be by the time the look
-        is answered."""
+        is answered, at most MEASURES_A_LOOK in all. Every net has one
+        first, the furthest behind first; the rest go to the nets furthest
+        behind, so no net falls behind the others for the sake of one."""
         with self.lock:
             est = self.board_ns + int(max(0.0, now - self.board_at) * 1.5e9) + 2 * BUCKET_NS
+            want = {}
+            for net in self.nets:
+                a = self.to_ns[net]
+                want[net] = max(1, min(BUCKETS_A_LOOK, -(-(est - a) // BUCKET_NS)))
+            asked = {net: 0 for net in self.nets}
+            left = MEASURES_A_LOOK
+            while left > 0:
+                # The net whose asked buckets end the earliest, of those
+                # that want more.
+                behind = [net for net in self.nets if asked[net] < want[net]]
+                if not behind:
+                    break
+                net = min(behind, key=lambda n: (asked[n] > 0, self.to_ns[n] + asked[n] * BUCKET_NS))
+                asked[net] += 1
+                left -= 1
             out = []
             for net in self.nets:
                 a = self.to_ns[net]
-                for _ in range(BUCKETS_A_LOOK):
+                for _ in range(asked[net]):
                     out.append({"wire": net, "fromNs": a, "toNs": a + BUCKET_NS, "list": BUCKET_LIST})
                     a += BUCKET_NS
-                    if a >= est:
-                        break
             return out
 
     def took(self, snapshot):
