@@ -101,7 +101,7 @@ import threading
 import time
 import warnings
 
-HELPER = 27
+HELPER = 28
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -134,6 +134,12 @@ CHUNK_NS = 5_000_000_000
 # what it read so far, so ter can end the run once its checks are decided.
 READ_AHEAD_NS = 2_000_000_000
 PART_EVERY_S = 2.0
+# A live run that is checked holds its board while the recording's reads
+# are this far behind it (a slow link reads a busy net slower than the
+# board makes it), so sim86 still holds what they have to read, and lets
+# it run on once they are back within HOLD_UNTIL_NS.
+HOLD_NS = 6_000_000_000
+HOLD_UNTIL_NS = 4_000_000_000
 # A live run: how long to wait between two looks at the nets, how far each
 # look reaches back over the one before, and how long past the check's end
 # the board runs before its window is read (as `run` does).
@@ -1913,6 +1919,14 @@ class Recorder(threading.Thread):
         # What stopped it, raised where the looks are.
         self.error = None
 
+    def needs(self):
+        """Where the reads still have to go on from, while the check's
+        window is not all read; None once it is, or with no net watched."""
+        if self.done or not self.readers:
+            return None
+        read_to = min(reader.read_to for reader in self.readers.values())
+        return read_to if read_to < self.end_ns else None
+
     def offer(self, ready):
         """The board is recorded up to `ready`."""
         with self.cond:
@@ -2082,6 +2096,19 @@ def signals(request, client):
         return {}
 
 
+def hold(run, recorder, now_ns, held):
+    """Hold the board while the recording's reads are too far behind it,
+    and let it run on once they are close again; whether it is held."""
+    needs = recorder.needs()
+    if not held and needs is not None and now_ns - needs > HOLD_NS:
+        run.pause()
+        return True
+    if held and (needs is None or now_ns - needs < HOLD_UNTIL_NS):
+        run.resume()
+        return False
+    return held
+
+
 def live(request):
     from sim86 import Run
 
@@ -2192,6 +2219,7 @@ def live(request):
         few = set(lane.nets) == set(observed)
         looks = Looks(run, gate, lane if lane.nets else None, few)
         now_ns = 0
+        held = False
         looked = time.monotonic()
         while True:
             # A look every POLL_S, whatever the last one took.
@@ -2235,6 +2263,7 @@ def live(request):
                 few = set(lane.nets) == set(observed)
                 looks = Looks(run, gate, lane if lane.nets else None, few)
                 now_ns = 0
+                held = False
                 looked = time.monotonic()
                 continue
             try:
@@ -2290,6 +2319,7 @@ def live(request):
                 lines.heard(run)
                 if run.ended is None:
                     recorder.offer(now_ns - TAIL_NS)
+                    held = hold(run, recorder, now_ns, held)
                 if recorder.error is not None:
                     raise recorder.error
             except Exception:

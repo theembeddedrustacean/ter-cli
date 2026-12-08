@@ -5603,6 +5603,35 @@ async fn a_long_live_run_is_read_as_it_goes_and_stopped_on_sim86() {
     assert!(m.sim86_saw("stopped").contains("fake-run-1"));
 }
 
+/// A checked run whose recording is read slower than the board runs (a
+/// slow link) holds the board while the reads are far behind, so sim86
+/// still holds what they have to read: the check is judged in full.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checked_live_run_read_slower_than_it_runs_holds_the_board_for_its_reads() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = long_sim86_machine();
+    // Each read back of the recording takes 12 s of the board's time.
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    std::fs::write(m.sim86_bin().join("slow-read"), "3000").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_ask(60)).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    let (checks, _) = events.until("checks").await;
+    assert_eq!(checks["check_status"], "passed", "{checks}");
+    assert_eq!(checks["events_end_us"], 13_500_000);
+    // Every check judged: none of the recording was lost.
+    for check in checks["checks"].as_array().unwrap() {
+        assert_eq!(check["status"], "pass", "{checks}");
+    }
+    assert!(!m.sim86_saw("pauses").is_empty());
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+}
+
 /// The heartbeat check, with a window that allows only a few changes
 /// where the LED is made to change every 4 us, and a rate check after it.
 const SIM86_FLOOD_CHECK: &str = "\
