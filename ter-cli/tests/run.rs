@@ -5846,6 +5846,13 @@ async fn a_live_runs_measured_pin_is_sent_in_step_with_the_shown_clock() {
         .await;
     assert_eq!((status, &w["status"]), (200, &json!("ok")), "{w}");
     assert_eq!(w["edges"].as_array().unwrap().len(), 10, "{w}");
+    // The heartbeat's quiet buckets, which sim86 lists nothing for, are
+    // kept too: no hole in the record.
+    let (status, w) = served
+        .live_edges(&id, "line=user_led&from_ms=0&to_ms=900&epoch=1")
+        .await;
+    assert_eq!((status, &w["status"]), (200, &json!("ok")), "{w}");
+    assert!(w["gaps"].as_array().is_none_or(|g| g.is_empty()), "{w}");
     // A view following the run draws the buckets instead.
     let (_, w) = served
         .live_edges(&id, "line=user_led&from_ms=1000&to_ms=1000000&epoch=1")

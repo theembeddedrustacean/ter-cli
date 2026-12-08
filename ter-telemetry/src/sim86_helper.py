@@ -101,7 +101,7 @@ import threading
 import time
 import warnings
 
-HELPER = 25
+HELPER = 26
 
 # A trace comes back exact, every edge with its time, only while it has
 # few enough edges; past that it is a summary. A slice is cut to hold
@@ -1617,6 +1617,9 @@ def whole_bucket(spec, got):
     if isinstance(hz, (int, float)) and not isinstance(hz, bool) and 0 < hz < 1e9:
         bucket["hz"] = round(float(hz), 3)
     listed = got.get("listed")
+    # A bucket with no edges has no list from sim86, and no changes.
+    if listed is None and edges == 0 and got.get("moreFromNs") is None:
+        listed = []
     # Its changes only when sim86 listed every one: a bucket with more
     # than BUCKET_LIST says none, and ter knows the record has a hole.
     if isinstance(listed, list) and got.get("moreFromNs") is None and len(listed) >= edges:

@@ -375,8 +375,10 @@ def _measured(spec, now):
     else:
         edges, level, duty = [], 0, 0.0
     got.update(measuredToNs=b, edges=len(edges), rising=sum(1 for _, v in edges if v),
-               falling=sum(1 for _, v in edges if not v), duty=duty, level="high" if level else "low",
-               listed=[{"timeNs": t, "level": "high" if v else "low"} for t, v in edges[:int(spec.get("list", 0))]])
+               falling=sum(1 for _, v in edges if not v), duty=duty, level="high" if level else "low")
+    # As sim86 does: a bucket without edges has no list.
+    if edges:
+        got.update(listed=[{"timeNs": t, "level": "high" if v else "low"} for t, v in edges[:int(spec.get("list", 0))]])
     return got
 
 
