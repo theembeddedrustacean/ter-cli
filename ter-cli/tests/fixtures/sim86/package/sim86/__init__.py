@@ -34,6 +34,8 @@ change what it does:
                   hold at the time it is paused at
     slow-pause    how many seconds a pause takes to answer, as a busy
                   board's does
+    no-hold       a pause answers but the board runs on, so reads that
+                  fall more than 10 s behind it find their stretch gone
     no-schedule   a plan (`schedule`) is refused
     no-push       on_line takes a callback and never calls it
     late-line     a run stopped prints one more line ("late") this many
@@ -498,6 +500,8 @@ class Run:
         if slow:
             time.sleep(float(slow))
         now = self._now()
+        if _setting("no-hold") is not None:
+            return Halt(True, now)
         with _lock:
             self._base_ns, self._paused = now, True
         _note("pauses", str(now))

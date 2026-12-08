@@ -5632,6 +5632,58 @@ async fn a_checked_live_run_read_slower_than_it_runs_holds_the_board_for_its_rea
     events.until("ended").await;
 }
 
+/// A checked simulation run whose recording lost a stretch it needed
+/// leaves those checks not judged. With none failed it is still not a
+/// pass: it is posted as not run, so it completes nothing and counts
+/// against no one, and its error names the checks to run again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checked_run_with_checks_not_judged_is_not_posted_as_passed() {
+    let server = site("0.1.0", run_answer()).await;
+    let m = long_sim86_machine();
+    // The reads fall behind and the board is not held for them.
+    std::fs::write(m.sim86_bin().join("speed"), "4").unwrap();
+    std::fs::write(m.sim86_bin().join("slow-read"), "3000").unwrap();
+    std::fs::write(m.sim86_bin().join("no-hold"), "").unwrap();
+    let served = m.serve(&server.uri());
+
+    let (status, _, v) = served.run(live_action(60, "check")).await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["live"].as_str().unwrap().to_string();
+    let mut events = LiveStream::open(&served, &id).await;
+    let (checks, _) = events.until("checks").await;
+    let statuses: Vec<&str> = checks["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["status"].as_str().unwrap())
+        .collect();
+    assert!(!statuses.contains(&"fail"), "{checks}");
+    assert!(statuses.contains(&"not_observable"), "{checks}");
+    assert_eq!(checks["check_status"], "not_run", "{checks}");
+    assert_eq!(checks["error"]["code"], "not_judged", "{checks}");
+    let message = checks["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Run checks again"), "{message}");
+    // Each check not judged is named as the page names it.
+    for check in checks["verdicts"].as_array().unwrap() {
+        let title = check["title"].as_str().unwrap();
+        let named = message.contains(title);
+        assert_eq!(
+            named,
+            check["status"] == "not_observable",
+            "{title}: {message}"
+        );
+    }
+    let p = &posted(&server, "run").await[0]["payload"];
+    assert_eq!(p["check_status"], "not_run", "{p}");
+    assert!(
+        p["checks_seen"].as_u64() < p["checks_total"].as_u64(),
+        "{p}"
+    );
+    served.live_post(&id, "stop", json!({})).await;
+    events.until("ended").await;
+}
+
 /// The heartbeat check, with a window that allows only a few changes
 /// where the LED is made to change every 4 us, and a rate check after it.
 const SIM86_FLOOD_CHECK: &str = "\

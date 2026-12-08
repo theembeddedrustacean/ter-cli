@@ -159,6 +159,9 @@ fn outcome(r: &RunRecord) -> String {
             Some(code @ ("venue_unavailable" | "flash_failed" | "bench_offline")) => format!(
                 "It built, but it could not be run on {place} ({code}); that is the setup, not the program."
             ),
+            _ if !r.checks.is_empty() => format!(
+                "It built and ran on {place}, but not every check was judged, so it was not counted.{seen}"
+            ),
             _ if r.checks_total == Some(0) => {
                 "It built. The exercise has no automatic check, so it was not run.".into()
             }
@@ -366,6 +369,28 @@ mod tests {
         r.transcript_tail = Some("venue_unavailable\nport gone".into());
         assert!(outcome(&r).contains("(venue_unavailable); that is the setup"));
         r.transcript_tail = None;
+        // A simulation that did not judge every check.
+        let check = |status: &str| ter_sdk::run::CheckResult {
+            id: "c".into(),
+            req: None,
+            status: status.into(),
+            expected: String::new(),
+            observed: String::new(),
+            hint: None,
+            boards: Vec::new(),
+        };
+        r.checks = vec![
+            check("pass"),
+            check("not_observable"),
+            check("not_observable"),
+        ];
+        r.venue = Some("sim86".into());
+        r.mode = "simulation".into();
+        assert_eq!(
+            outcome(&r),
+            "It built and ran on simulation (sim86), but not every check was judged, so it was not counted. 1 of 3 checks could be seen there."
+        );
+        r.checks = Vec::new();
         r.checks_total = Some(0);
         assert!(outcome(&r).contains("no automatic check"));
     }

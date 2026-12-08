@@ -759,7 +759,8 @@ impl Built {
             None
         };
 
-        let mut failure = failure(&outcome, &log_path, &recording);
+        let mut failure = failure(&outcome, &log_path, &recording)
+            .or_else(|| not_judged(&record, &outcome, post));
         if let (false, Some(err), Outcome::Infra { .. }) = (post, failure.as_mut(), &outcome) {
             err.message = err.message.replace(
                 "The run was posted as not run; it does not count against you.",
@@ -951,6 +952,43 @@ fn failure(outcome: &Outcome, log_path: &Path, recording: &Path) -> Option<CliEr
     }
 }
 
+/// The error of a simulation run that did not judge every check and
+/// failed none: it is posted as not run, so it completes nothing, and the
+/// learner is told which checks to run again.
+fn not_judged(record: &RunRecord, outcome: &Outcome, posted: bool) -> Option<CliError> {
+    let Outcome::Checked { verdicts, .. } = outcome else {
+        return None;
+    };
+    if record.mode != "simulation" || record.check_status != "not_run" {
+        return None;
+    }
+    let unjudged: Vec<&str> = verdicts
+        .iter()
+        .filter(|v| v.status == CheckStatus::NotObservable)
+        .map(name)
+        .collect();
+    if unjudged.is_empty() {
+        return None;
+    }
+    let (verb, total) = (
+        if unjudged.len() == 1 { "was" } else { "were" },
+        verdicts.len(),
+    );
+    let what = if posted {
+        "This run was posted as not run: it does not complete the lesson, and it does not count against you."
+    } else {
+        "Nothing was posted."
+    };
+    Some(CliError::new(
+        "not_judged",
+        format!(
+            "{} of {total} checks {verb} not judged: {}. Nothing failed, but a run passes only when every check is judged. {what} Run checks again.",
+            unjudged.len(),
+            unjudged.join(", ")
+        ),
+    ))
+}
+
 /// The run record as posted, plus the site's answer, as `ter serve` will
 /// return it to the lesson page. A judged run's answer also gets its
 /// `events` (see [`events`]); those are not posted.
@@ -984,8 +1022,6 @@ fn answer_json(
     out
 }
 
-/// `point_at_sim`: end the partial line with what completes the exercise
-/// (not when the board-pass line will say it).
 /// The verdicts in an answer as `ter run` prints them, without colour,
 /// for `ter serve --verbose`: one entry per check, each one or more
 /// lines.
@@ -1020,7 +1056,8 @@ pub fn printed(done: &Done, n: usize) -> Vec<String> {
     }
 }
 
-fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bool) {
+/// The verdicts, one check after another, as `ter run` prints them.
+fn print_verdicts(verdicts: &[CheckVerdict]) {
     let width = verdicts
         .iter()
         .map(|v| name(v).chars().count())
@@ -1034,9 +1071,6 @@ fn print_verdicts(verdicts: &[CheckVerdict], sim_allowed: bool, point_at_sim: bo
     let colour = stdout_colour();
     for v in verdicts {
         println!("{}", verdict_line(v, req_width, width, colour));
-    }
-    if let Some(line) = partial_line(verdicts, sim_allowed, point_at_sim) {
-        println!("{line}");
     }
 }
 
@@ -1226,8 +1260,16 @@ fn print_text(done: &Done) {
                     println!("  | {line}");
                 }
             }
-            // The board-pass line points at --sim instead.
-            print_verdicts(verdicts, sim_allowed, board_pass.is_none())
+            print_verdicts(verdicts);
+            // A board's run that could not see every check says so, and
+            // what completes the exercise unless the board-pass line will.
+            // A simulation that did not judge every check says so in its
+            // error instead.
+            if record.mode != "simulation"
+                && let Some(line) = partial_line(verdicts, sim_allowed, board_pass.is_none())
+            {
+                println!("{line}");
+            }
         }
         Outcome::Infra { .. } | Outcome::BuildFailed { .. } => {}
     }
@@ -1311,6 +1353,54 @@ mod tests {
             "a question keeps its mark"
         );
         assert!(said("").starts_with("The venue failed. The run"));
+    }
+
+    #[test]
+    fn a_simulation_that_did_not_judge_every_check_says_which_to_run_again() {
+        use CheckStatus::{NotObservable, Pass};
+        let v = |id: &str, title: &str, status| CheckVerdict {
+            id: id.into(),
+            title: title.into(),
+            req: None,
+            requirement: None,
+            status,
+            expected: String::new(),
+            observed: String::new(),
+            expected_raw: String::new(),
+            observed_raw: String::new(),
+            hint: None,
+            boards: Vec::new(),
+        };
+        let outcome = Outcome::Checked {
+            verdicts: vec![
+                v("boot", "Boot", Pass),
+                v("rate", "Heartbeat rate", NotObservable),
+                v("width", "Flash width", NotObservable),
+            ],
+            transcript: String::new(),
+        };
+        let record = |mode: &str, check: &str| RunRecord {
+            mode: mode.into(),
+            check_status: check.into(),
+            ..RunRecord::default()
+        };
+        let err = not_judged(&record("simulation", "not_run"), &outcome, true).unwrap();
+        assert_eq!(err.code, "not_judged");
+        assert_eq!(
+            err.message,
+            "2 of 3 checks were not judged: Heartbeat rate, Flash width. Nothing failed, \
+             but a run passes only when every check is judged. This run was posted as not \
+             run: it does not complete the lesson, and it does not count against you. \
+             Run checks again."
+        );
+        assert!(
+            not_judged(&record("simulation", "not_run"), &outcome, false)
+                .unwrap()
+                .message
+                .contains("Nothing was posted. Run checks again.")
+        );
+        // A board's partial pass has its own lines.
+        assert!(not_judged(&record("hardware", "passed"), &outcome, true).is_none());
     }
 
     #[test]

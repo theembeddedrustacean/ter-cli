@@ -123,15 +123,19 @@ pub fn assemble(ctx: RunContext<'_>, outcome: &Outcome) -> RunRecord {
             record.checks_total = Some(count(verdicts.len()));
             record.checks = verdicts.iter().map(check_result).collect();
             record.transcript_tail = Some(tail(transcript, TAIL_LIMIT).to_string());
+            // A simulation sees every check it plans: one it did not judge
+            // lost its stretch of the run, so the run is not a pass.
+            let unjudged = ctx.mode == "simulation" && seen.len() < verdicts.len();
             record.check_status =
                 if let Some(v) = seen.iter().find(|v| v.status == CheckStatus::Fail) {
                     record.first_failure = Some(first_failure(v));
                     "failed"
-                } else if seen.is_empty() {
+                } else if seen.is_empty() || unjudged {
                     "not_run"
                 } else {
-                    // Some unseen with every seen one passed is a partial pass:
-                    // the counts tell the site not to count it.
+                    // A board's run that cannot see some checks, with every
+                    // seen one passed, is a partial pass: the counts tell
+                    // the site not to count it.
                     "passed"
                 }
                 .into();
@@ -302,9 +306,13 @@ mod tests {
     }
 
     fn checked(verdicts: Vec<CheckVerdict>) -> RunRecord {
+        checked_in("simulation", verdicts)
+    }
+
+    fn checked_in(mode: &str, verdicts: Vec<CheckVerdict>) -> RunRecord {
         let ter = ter();
         assemble(
-            ctx(&ter),
+            RunContext { mode, ..ctx(&ter) },
             &Outcome::Checked {
                 verdicts,
                 transcript: "Hello world!\n".into(),
@@ -342,10 +350,24 @@ mod tests {
     }
 
     #[test]
-    fn some_unseen_all_seen_passed_is_a_partial_pass() {
-        let r = checked(vec![v("a", Pass), v("b", NotObservable)]);
+    fn some_unseen_all_seen_passed_on_a_board_is_a_partial_pass() {
+        let r = checked_in("hardware", vec![v("a", Pass), v("b", NotObservable)]);
         assert_eq!(r.check_status, "passed");
         assert_eq!((r.checks_seen, r.checks_total), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn some_not_judged_in_simulation_is_not_a_pass() {
+        // A simulation sees every check: one it did not judge lost its
+        // stretch of the run, and the run is posted as not run.
+        let r = checked(vec![v("a", Pass), v("b", NotObservable), v("c", Pass)]);
+        assert_eq!(r.check_status, "not_run");
+        assert_eq!(r.first_failure, None);
+        assert_eq!((r.checks_seen, r.checks_total), (Some(2), Some(3)));
+        assert_eq!(r.checks[1].status, "not_observable");
+        // A failure still decides it.
+        let r = checked(vec![v("a", Fail), v("b", NotObservable)]);
+        assert_eq!(r.check_status, "failed");
     }
 
     #[test]
@@ -356,10 +378,13 @@ mod tests {
             ..v(id, status)
         };
         // The board's partial pass: what it could not judge is sent as such.
-        let r = checked(vec![
-            with("banner", "R1", Pass),
-            with("high", "R2", NotObservable),
-        ]);
+        let r = checked_in(
+            "hardware",
+            vec![
+                with("banner", "R1", Pass),
+                with("high", "R2", NotObservable),
+            ],
+        );
         assert_eq!(r.check_status, "passed");
         assert_eq!((r.checks_seen, r.checks_total), (Some(1), Some(2)));
         let result = |id: &str, req: &str, status: &str| CheckResult {
