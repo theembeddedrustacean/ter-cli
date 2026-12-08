@@ -552,8 +552,10 @@ pub fn manifest(src: &Sources) -> Manifest {
             for led in src.onboard.iter().filter(|o| o["kind"] == "led") {
                 let name = led["name"].as_str().unwrap_or_default();
                 let pin = led["pin"].as_str().map(|p| format!("{label}.{p}"));
-                parts.push(json!({"id": format!("{part}.{name}"), "type": "onboard-led",
-                                  "label": name, "pin": pin, "board": label}));
+                parts.push(
+                    json!({"id": format!("{part}.{name}"), "type": "onboard-led",
+                                  "label": name, "pin": pin, "board": label}),
+                );
             }
         }
     } else {
@@ -1114,6 +1116,9 @@ impl Model {
     pub fn record_whole(&self, line: &str) -> (f64, Vec<(f64, f64)>) {
         let shown = self.clock.shown;
         match self.lines.get(line) {
+            // A lane line's record is its buckets', kept as the shown
+            // clock passes them.
+            Some(l) if l.lane => (l.lane_to.min(shown), l.rec_gaps.iter().copied().collect()),
             Some(l) => (
                 l.heard_to.map_or(shown, |t| t.min(shown)),
                 l.rec_gaps.iter().copied().collect(),
@@ -1212,19 +1217,17 @@ impl Model {
         self.hear(t, Heard::Edge { line, level });
     }
 
-    /// A change of lane net `net` at board time `t`, for the line's record
-    /// only: the page has it from the line's buckets. On a line that is not
-    /// a lane line, it is a change as [`Self::heard_edge`] takes it, late.
+    /// A change of net `net` at board time `t` said for the record only:
+    /// a lane line has its record from its buckets, the one source of all
+    /// it shows, and leaves it out. On a line that is not a lane line, it
+    /// is a change as [`Self::heard_edge`] takes it, late.
     pub fn heard_record(&mut self, now: f64, net: &str, t: f64, level: u8) {
         let Some(line) = self.manifest.lines.get(net).cloned() else {
             return;
         };
         if !self.lane.contains(&line) {
             self.heard_edge(now, net, t, level, None, true);
-            return;
         }
-        self.clock.seen(t);
-        self.hear(t, Heard::Record { line, level });
     }
 
     /// The producer measures nets `nets` in buckets from now on, for the
@@ -1251,7 +1254,10 @@ impl Model {
     /// a fast one, or one with no changes said) is sent at once as its
     /// summary; a slow one's changes are sent as the shown clock passes
     /// them, after the level it starts at, at its start, whenever the line
-    /// was fast or that level is news. The shown clock waits for buckets:
+    /// was fast or that level is news. Its changes are the line's record
+    /// too, kept as the shown clock passes them: what the analyzer reads
+    /// back is what the board and the bands showed. One with no changes
+    /// said is a hole in the record. The shown clock waits for buckets:
     /// how late they arrive sets the playout delay.
     #[allow(clippy::too_many_arguments)]
     pub fn heard_bucket(
@@ -1278,6 +1284,31 @@ impl Model {
             return;
         }
         let edges = edges as usize;
+        match changes {
+            Some(changes) => {
+                let mut was = start;
+                let mut kept = vec![(from, start)];
+                for &(t, new) in changes {
+                    if t >= from && t < to && new != was {
+                        kept.push((t, new));
+                        was = new;
+                    }
+                }
+                for (t, level) in kept {
+                    self.hear(
+                        t,
+                        Heard::Record {
+                            line: name.clone(),
+                            level,
+                        },
+                    );
+                }
+            }
+            None => self.record_gap(&name, from, to),
+        }
+        let Some(line) = self.lines.get_mut(&name) else {
+            return;
+        };
         let fast =
             changes.is_none() || edges >= FAST_EDGES || (line.lane_fast && edges >= SLOW_EDGES);
         if fast {
@@ -1367,8 +1398,8 @@ impl Model {
     /// The nets the producer is behind on, each with how far it is heard;
     /// every other line is up with the board. A line behind is summed up
     /// only as far as it is heard, and its changes are let in as they
-    /// come, at their own times. Of a lane line, it is how far its record
-    /// is heard: the page has the line from its buckets.
+    /// come, at their own times. A lane line is never behind: its
+    /// buckets are all it shows and keeps.
     pub fn heard_behind(&mut self, behind: &BTreeMap<String, f64>) {
         let to: BTreeMap<String, f64> = behind
             .iter()
@@ -1392,14 +1423,30 @@ impl Model {
         if to <= from {
             return;
         }
-        line.rec_gaps.push_back((from, to));
-        while line.rec_gaps.len() > GAPS_KEPT {
-            line.rec_gaps.pop_front();
-        }
-        if !line.lane {
+        let lane = line.lane;
+        self.record_gap(&name, from, to);
+        if !lane {
+            let Some(line) = self.lines.get_mut(&name) else {
+                return;
+            };
             line.gaps.push_back((from, to));
             self.ops
                 .push(json!(["gap", name, round3(from), round3(to)]));
+        }
+    }
+
+    /// Line `name`'s record holds nothing from `from` to `to`: joined to
+    /// the hole before it when they meet.
+    fn record_gap(&mut self, name: &str, from: f64, to: f64) {
+        let Some(line) = self.lines.get_mut(name) else {
+            return;
+        };
+        match line.rec_gaps.back_mut() {
+            Some(last) if (last.1 - from).abs() < 1e-6 => last.1 = last.1.max(to),
+            _ => line.rec_gaps.push_back((from, to)),
+        }
+        while line.rec_gaps.len() > GAPS_KEPT {
+            line.rec_gaps.pop_front();
         }
     }
 

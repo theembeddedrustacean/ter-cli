@@ -296,7 +296,9 @@ fn replay(tape: &Tape) -> Replayed {
                     .collect();
                 out.model.heard_behind(&behind);
             }
-            Some(LiveLine::Serial { t_ms, line, .. }) => out.model.heard_serial(now, t_ms, &line, None),
+            Some(LiveLine::Serial { t_ms, line, .. }) => {
+                out.model.heard_serial(now, t_ms, &line, None)
+            }
             Some(LiveLine::Data { part, t_ms, state }) => {
                 out.model.heard_part(now, &part, t_ms, state)
             }
@@ -1252,7 +1254,6 @@ fn lane_bucket(model: &mut Model, now: f64, a: f64) {
     }
     high += (b - at) * f64::from(level);
     let rises = changes.iter().filter(|c| c.1 == 1).count() as u64;
-    let listed = (changes.len() < 21).then_some(changes.as_slice());
     model.heard_bucket(
         now,
         "mcu.D13",
@@ -1263,7 +1264,7 @@ fn lane_bucket(model: &mut Model, now: f64, a: f64) {
         high / 100.0,
         start,
         level,
-        listed,
+        Some(changes.as_slice()),
         None,
     );
 }
@@ -1492,9 +1493,12 @@ fn the_clock_gives_up_waiting_for_a_lane_line() {
     assert!((2500.0..3200.0).contains(&shown), "shown {shown}");
 }
 
-/// A lane net's changes go to the line's record, not to the ops.
+/// A lane line's record is its buckets' changes, kept change by change
+/// as the shown clock passes them and never sent as edges: the one source
+/// the board, the bands and the analyzer all read. Pins said for the
+/// record alone are left out.
 #[test]
-fn a_lane_nets_changes_are_kept_but_not_sent() {
+fn a_lane_lines_record_is_its_buckets() {
     let tmp = tempfile::tempdir().unwrap();
     let mut model = led_model();
     model.keep_edges(tmp.path().to_path_buf());
@@ -1519,10 +1523,50 @@ fn a_lane_nets_changes_are_kept_but_not_sent() {
     let edge_ops = ops.iter().filter(|o| o[0] == "edge").count();
     assert!(edge_ops < 30, "{edge_ops} edge ops");
     let (kept, shown) = model.record_of("user_led").unwrap();
-    let edges::Window::TooMany { count } = kept.window(0.0, shown, 100).unwrap() else {
+    let (whole, gaps) = model.record_whole("user_led");
+    assert!(
+        whole > 1500.0 && whole <= shown,
+        "whole {whole} shown {shown}"
+    );
+    assert!(gaps.is_empty());
+    let edges::Window::Edges { level, edges } = kept.window(0.0, 1000.0, 100).unwrap() else {
+        panic!("the slow second is a few changes")
+    };
+    let mut want = lane_changes(0.0, 1000.0);
+    want.retain(|c| c.0 > 0.0);
+    assert_eq!(level, Some(1));
+    assert_eq!(edges, want);
+    let edges::Window::TooMany { count } = kept.window(0.0, whole, 100).unwrap() else {
         panic!("the fast second is kept change by change")
     };
-    assert!(count > 500, "{count} kept");
+    let want = lane_changes(0.0, whole).len() as u64;
+    assert!(count + 2 >= want && count <= want, "{count} kept of {want}");
+}
+
+/// A bucket with no changes said (more than sim86 lists) is a hole in its
+/// line's record, joined to the one before it.
+#[test]
+fn a_bucket_with_no_changes_is_a_hole_in_the_record() {
+    let mut model = led_model();
+    model.heard_lane(&["mcu.D13".to_string()]);
+    for a in [0.0, 100.0] {
+        model.heard_bucket(
+            0.1,
+            "mcu.D13",
+            a,
+            a + 100.0,
+            30_000,
+            15_000,
+            0.5,
+            0,
+            0,
+            None,
+            None,
+        );
+    }
+    model.heard_time(3.0, 300.0);
+    model.tick(3.0);
+    assert_eq!(model.record_whole("user_led").1, [(0.0, 200.0)]);
 }
 
 /// A lane line the clock gave up waiting for is sent how far it is known.
@@ -1631,6 +1675,7 @@ fn a_skipped_stretch_is_a_gap() {
     lane.heard_lane(&["mcu.D13".to_string()]);
     let mut rx = lane.subscribe();
     lane.heard_gap("mcu.D13", 100.0, 400.0);
+    // Never behind: its buckets are its record.
     lane.heard_behind(&BTreeMap::from([("mcu.D13".to_string(), 50.0)]));
     let mut wall = 0.0;
     let mut next = 0.0;
@@ -1645,5 +1690,7 @@ fn a_skipped_stretch_is_a_gap() {
     }
     assert!(lane.clock.shown() > 50.0);
     assert!(!ops_of(&mut rx).iter().any(|o| o[0] == "gap"));
-    assert_eq!(lane.record_whole("user_led"), (50.0, vec![(100.0, 400.0)]));
+    let (whole, gaps) = lane.record_whole("user_led");
+    assert!(whole > 50.0 && whole <= lane.clock.shown(), "whole {whole}");
+    assert_eq!(gaps, [(100.0, 400.0)]);
 }

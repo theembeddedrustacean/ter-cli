@@ -46,7 +46,7 @@ pub const PINS_FILE: &str = "sim86/pins.json";
 pub const HELPER: &str = include_str!("sim86_helper.py");
 pub const HELPER_FILE: &str = "ter_sim86.py";
 /// The `helper` number in the script's answers.
-pub const HELPER_VERSION: u64 = 24;
+pub const HELPER_VERSION: u64 = 25;
 /// What `pip install` is asked for: [`OLDEST`] up to before [`BELOW`].
 pub const PACKAGE: &str = "sim86>=0.2.0,<0.3";
 /// The oldest package version the helper works with. An older install is
@@ -1222,8 +1222,9 @@ pub enum LiveLine {
     /// One bucket of a lane net, `from_ns` to `to_ns` of simulated time,
     /// said in order once the board is past it: how many changes it
     /// holds, how many of them rise, the share of it the net is high,
-    /// the level it starts and ends at, and while it holds few changes,
-    /// each of them; its rate from its periods, when sim86 measured one.
+    /// the level it starts and ends at, and while sim86 listed every
+    /// change (up to 10,000), each of them; its rate from its periods,
+    /// when sim86 measured one.
     Bucket {
         net: String,
         from_ns: u64,
@@ -1729,8 +1730,15 @@ impl Sim86 {
             .programmed()
             .iter()
             .map(|p| {
-                let own = self.plan.programs.get(*p).map(|bin| self.run_dir.join(prepared_name(bin)));
-                (p.to_string(), json!(absolute(own.as_deref().unwrap_or(program))))
+                let own = self
+                    .plan
+                    .programs
+                    .get(*p)
+                    .map(|bin| self.run_dir.join(prepared_name(bin)));
+                (
+                    p.to_string(),
+                    json!(absolute(own.as_deref().unwrap_or(program))),
+                )
             })
             .collect()
     }
@@ -1849,7 +1857,11 @@ impl Venue for Sim86 {
             let dir = elf.parent().unwrap_or(Path::new("."));
             for bin in self.plan.programs.values() {
                 let built = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-                let built = if built.is_file() { built } else { dir.join(bin) };
+                let built = if built.is_file() {
+                    built
+                } else {
+                    dir.join(bin)
+                };
                 if !built.is_file() {
                     return Err(VenueError::unavailable(
                         format!(
@@ -3002,7 +3014,7 @@ mod tests {
                 hz: None,
             })
         );
-        // A busy bucket says no changes one by one.
+        // A bucket too busy for sim86 to list says no changes one by one.
         assert!(matches!(
             live_line(
                 r#"{"ev": "bucket", "net": "mcu.D13", "from_ns": 0, "to_ns": 100000000,
@@ -3221,8 +3233,10 @@ mod tests {
         let run = tempfile::tempdir().unwrap();
         let mut venue = venue_in(run.path());
         venue.plan.boards = vec![("A".into(), "boardA".into()), ("B".into(), "boardB".into())];
-        venue.plan.programs =
-            BTreeMap::from([("boardA".into(), "board_a".into()), ("boardB".into(), "board_b".into())]);
+        venue.plan.programs = BTreeMap::from([
+            ("boardA".into(), "board_a".into()),
+            ("boardB".into(), "board_b".into()),
+        ]);
         venue.prepare(&built.path().join("board_a")).unwrap();
         let request = venue.request(&[], venue.program.as_deref().unwrap());
         for (part, bin) in [("boardA", "board_a"), ("boardB", "board_b")] {
@@ -3231,7 +3245,10 @@ mod tests {
             assert_eq!(request["firmware"][part], json!(absolute(&small)));
         }
         // Two boards are given twice one board's time on sim86's clock.
-        assert_eq!(request["realtime_ms"], json!(Sim86::realtime_ms_on(3000, 2)));
+        assert_eq!(
+            request["realtime_ms"],
+            json!(Sim86::realtime_ms_on(3000, 2))
+        );
         assert_eq!(Sim86::realtime_ms_on(3000, 2), 180_000);
         assert_eq!(Sim86::realtime_ms_on(3000, 1), Sim86::realtime_ms(3000));
 
