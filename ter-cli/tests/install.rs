@@ -842,6 +842,32 @@ fn rustup_init_that_is_not_the_published_one_is_never_run() {
 }
 
 #[test]
+fn update_says_it_checks_wokwi_cli_before_it_knows_whether_it_is_newer() {
+    let m = Machine::new();
+    let script = "#!/bin/sh\necho wokwi-cli 0.19.1\n";
+    let cli = m.root.path().join(".wokwi/bin/wokwi-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let site = serve(move |_| (200, script.into()));
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = m.ter_with(
+        dir.path(),
+        &["--update", "wokwi-cli"],
+        &[("TER_WOKWI_RELEASES", &site)],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("Checking wokwi-cli against its latest release.")
+            && said.contains("wokwi-cli 0.19.1: already current")
+            && !said.contains("downloading"),
+        "{said}"
+    );
+}
+
+#[test]
 fn update_brings_what_cargo_installed_up_to_date_and_installs_nothing_new() {
     let m = Machine::new();
     m.cargo_installed("espflash", "espflash", "9.0.0");

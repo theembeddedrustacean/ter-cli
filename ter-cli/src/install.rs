@@ -818,7 +818,7 @@ pub async fn update(tools: &[String], json: bool) -> Result<(), CliError> {
         };
         let old = version(&path);
         if !json {
-            println!("Updating {WOKWI_CLI}: downloading the latest release.");
+            println!("Checking {WOKWI_CLI} against its latest release.");
         }
         let new = download().await.map(|p| version(&p));
         done.push(Updated::new(WOKWI_CLI, old, new));

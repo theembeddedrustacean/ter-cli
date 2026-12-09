@@ -2324,6 +2324,13 @@ pub fn verbose_lines(event: &LiveEvent) -> Vec<String> {
     lines
 }
 
+/// The first line of a live run: what it is and why it stops when it does.
+fn live_line(what: &str, secs: u64, sim86_run: &str) -> String {
+    format!(
+        "{what}. Live on sim86 for {secs} s at most (sim86 run {sim86_run}): sim86 charges for every minute, so ter stops it then; --limit sets it, up to {LIVE_CAP_S} s. Ctrl-C stops it sooner."
+    )
+}
+
 /// `ter run --sim sim86 --live`: print what the board does until Ctrl-C
 /// or the limit; with `--check` until it is judged, then the verdicts.
 pub async fn run(
@@ -2351,10 +2358,7 @@ pub async fn run(
                     }
                     RunAction::Check => "Checked run: it stops once judged and is posted",
                 };
-                eprintln!(
-                    "{what}. Live on sim86 for {secs} s at most (sim86 run {}). Ctrl-C stops it.",
-                    live.sim86_run()
-                );
+                eprintln!("{}", live_line(what, secs, &live.sim86_run()));
             }
             loop {
                 tokio::select! {
@@ -2403,6 +2407,14 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_line_says_why_the_run_stops_when_it_does() {
+        assert_eq!(
+            live_line("Play run", 60, "r1"),
+            "Play run. Live on sim86 for 60 s at most (sim86 run r1): sim86 charges for every minute, so ter stops it then; --limit sets it, up to 600 s. Ctrl-C stops it sooner."
+        );
+    }
 
     fn plan_of(watch: &[(&str, &str)]) -> Plan {
         Plan {
