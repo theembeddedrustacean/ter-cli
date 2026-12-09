@@ -473,6 +473,9 @@ fn sim86_key(helper: &sim86lib::Helper) -> (&'static str, Option<sim86lib::Balan
     }
 }
 
+/// Where a sim86 account is made: the Sign Up of sim86.com.
+const SIM86_SIGN_UP: &str = "https://app.sim86.com/login?login=false";
+
 /// Sign this machine in to the learner's sim86 account: ter starts
 /// `sim86 login` on this terminal, then asks sim86 whether the key it
 /// stored is accepted. sim86 keeps the key; ter stores no copy.
@@ -481,7 +484,13 @@ pub fn sim86_sign_in(json: bool) -> Result<(), CliError> {
     let home = crate::sim86::home()?;
     let login = crate::sim86::command_in(&home);
     crate::setup::say(
-        "sim86 runs on your own sim86 account: ter is starting `sim86 login` to sign this machine in.",
+        &format!(
+            "sim86 runs on your own sim86 account; a free one is enough. No account yet? Make one at {SIM86_SIGN_UP}, then approve this machine below."
+        ),
+        json,
+    );
+    crate::setup::say(
+        "ter is starting `sim86 login` to sign this machine in.",
         json,
     );
     let mut command = Command::new(&login);

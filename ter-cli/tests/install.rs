@@ -1495,3 +1495,18 @@ fn install_sh_with_no_release_ends_with_the_rust_route() {
         assert!(!home.path().join(".ter").exists());
     }
 }
+
+#[test]
+fn sim86_sign_in_first_says_a_free_account_is_needed_and_where_to_make_one() {
+    let m = Machine::new();
+    m.program("python3", PYTHON);
+    let out = m.at_terminal(&["install", "sim86"], &[], "");
+    let shown = text(&out.stdout) + &text(&out.stderr);
+    let account = shown
+        .find("a free one is enough. No account yet? Make one at https://app.sim86.com/login?login=false")
+        .unwrap_or_else(|| panic!("{shown}"));
+    let login = shown
+        .find("ter is starting `sim86 login`")
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(account < login, "{shown}");
+}
