@@ -121,6 +121,29 @@ async fn no_token_fails_before_any_request() {
 }
 
 #[tokio::test]
+async fn reach_asks_ping_with_no_token_and_a_refusal_counts_as_reached() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}.ping")))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"message": {"error": {
+                "code": "token_invalid",
+                "message": "No valid device token on this request."
+            }}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = Client::new(&server.uri(), None, "0.1.0").unwrap();
+    assert_eq!(client.reach().await, Ok(()));
+    let sent = server.received_requests().await.unwrap();
+    assert!(sent[0].headers.get("authorization").is_none());
+
+    let gone = Client::new("http://127.0.0.1:9", None, "0.1.0").unwrap();
+    assert_eq!(gone.reach().await.unwrap_err().code(), "network_error");
+}
+
+#[tokio::test]
 async fn unreachable_site_is_a_network_error() {
     // Port 9 (discard) on localhost is not listening.
     let client = Client::new("http://127.0.0.1:9", Some("t".into()), "0.1.0").unwrap();

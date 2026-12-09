@@ -113,8 +113,9 @@ impl Report {
 pub enum Site {
     /// `--offline`: not asked.
     Offline,
-    /// No token on this machine, so nothing to ask with.
-    NoToken,
+    /// No token on this machine, so only a plain GET of `ping`: `None`
+    /// when the site answered it, else the error's code and message.
+    NoToken { reach: Option<(String, String)> },
     Answer {
         user: String,
         min_supported: String,
@@ -412,8 +413,13 @@ fn site(facts: &Facts) -> [Check; 4] {
             };
             [version, reach, token, premium]
         }
-        Site::NoToken => {
-            let [version, reach, premium] = unasked("not asked: there is no token to ask with");
+        Site::NoToken { reach } => {
+            let [version, _, premium] = unasked("not asked: there is no token to ask with");
+            let reach = match reach {
+                None => Check::ok("site.reach", facts.site_url.as_str())
+                    .why("checked without a token (a plain GET of ping)"),
+                Some((code, message)) => reach_failed(facts, code, message),
+            };
             [version, reach, no_token(), premium]
         }
         Site::Answer {
@@ -455,18 +461,7 @@ fn site(facts: &Facts) -> [Check; 4] {
             let token_refused = code == "token_invalid";
             let reach = match code.as_str() {
                 "token_invalid" => Check::ok("site.reach", facts.site_url.as_str()),
-                "rate_limited" => Check::warn("site.reach", facts.site_url.as_str())
-                    .why(message.as_str())
-                    .fix("Wait a minute, then run ter doctor again."),
-                "network_error" => Check::fail("site.reach", facts.site_url.as_str())
-                    .why(message.as_str())
-                    .fix(format!(
-                        "Check your connection, and that {} opens in a browser.",
-                        facts.site_url
-                    )),
-                _ => Check::fail("site.reach", facts.site_url.as_str())
-                    .why(message.as_str())
-                    .fix("The site answered with an error: try again later."),
+                _ => reach_failed(facts, code, message),
             };
             let token = if token_refused {
                 // Reported only: the token stays where it is.
@@ -489,6 +484,24 @@ fn site(facts: &Facts) -> [Check; 4] {
         }
     };
     [version, reach, token, premium]
+}
+
+/// `site.reach` when the site gave no answer to `ping`.
+fn reach_failed(facts: &Facts, code: &str, message: &str) -> Check {
+    match code {
+        "rate_limited" => Check::warn("site.reach", facts.site_url.as_str())
+            .why(message)
+            .fix("Wait a minute, then run ter doctor again."),
+        "network_error" => Check::fail("site.reach", facts.site_url.as_str())
+            .why(message)
+            .fix(format!(
+                "Check your connection, and that {} opens in a browser.",
+                facts.site_url
+            )),
+        _ => Check::fail("site.reach", facts.site_url.as_str())
+            .why(message)
+            .fix("The site answered with an error: try again later."),
+    }
 }
 
 /// `rust.rustup`, `rust.cargo`, `rust.toolchain`.
@@ -1350,7 +1363,7 @@ mod tests {
     #[test]
     fn outside_a_folder_only_ter_the_account_and_rust_can_fail() {
         let mut facts = bare();
-        facts.site = Site::NoToken;
+        facts.site = Site::NoToken { reach: None };
         facts.token_source = "none";
         facts.rustup = None;
         facts.cargo = None;
@@ -1372,7 +1385,20 @@ mod tests {
                 .contains("https://rustup.rs")
         );
         assert_eq!(get(&report, "rust.toolchain").status, Status::Skip);
-        assert_eq!(get(&report, "site.reach").status, Status::Skip);
+        let reach = get(&report, "site.reach");
+        assert_eq!(reach.status, Status::Ok);
+        assert_eq!(
+            reach.why.as_deref(),
+            Some("checked without a token (a plain GET of ping)")
+        );
+
+        // Without a token the site is still reached, or said not to be.
+        facts.site = Site::NoToken {
+            reach: Some(("network_error".into(), "could not connect".into())),
+        };
+        let reach = get(&judge(&facts), "site.reach").clone();
+        assert_eq!(reach.status, Status::Fail);
+        assert_eq!(reach.why.as_deref(), Some("could not connect"));
     }
 
     #[test]

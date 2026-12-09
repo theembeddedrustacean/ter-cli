@@ -322,6 +322,16 @@ impl Client {
         self.send(DRAFT_SAVE, req).await
     }
 
+    /// `ping` without a token: only whether the site answers. Its
+    /// `token_invalid` answer means it was reached.
+    pub async fn reach(&self) -> Result<(), Error> {
+        let req = self.http.get(self.endpoint("ping"));
+        match self.send::<serde_json::Value>("ping", req).await {
+            Err(e) if e.code() != "token_invalid" => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Ask for a pairing code. Needs no token.
     pub async fn pair_start(&self) -> Result<PairStart, Error> {
         let req = self

@@ -43,7 +43,16 @@ pub async fn gather(args: &Args) -> Result<Facts, CliError> {
     let site = if args.offline {
         Site::Offline
     } else if session.token_source == "none" {
-        Site::NoToken
+        // No token to ask with: a plain GET of `ping` still says whether
+        // the site can be reached.
+        Site::NoToken {
+            reach: session
+                .client
+                .reach()
+                .await
+                .err()
+                .map(|e| (e.code().to_string(), e.to_string())),
+        }
     } else {
         // The one site call. A token the site refuses is reported and
         // left where it is.
