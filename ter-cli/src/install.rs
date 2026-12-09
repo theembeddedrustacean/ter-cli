@@ -992,8 +992,8 @@ fn save(store: &TokenStore, token: &str) -> Result<&'static str, CliError> {
         ));
     }
     let saved = store.save(token)?;
-    if let Some(why) = &saved.keychain_error {
-        eprintln!("No keychain here ({why}); the token is in a file only you can read.");
+    if let Some(note) = saved.file_note("Wokwi token") {
+        eprintln!("{note}");
     }
     Ok(saved.location.source())
 }

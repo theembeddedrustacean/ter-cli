@@ -55,13 +55,8 @@ pub async fn login(session: &Session, json: bool, open_browser: bool) -> Result<
     };
 
     let saved = session.store.save(&token)?;
-    if let Some(reason) = &saved.keychain_error
-        && let Location::File(path) = &saved.location
-    {
-        eprintln!(
-            "warning: no system keychain is available ({reason}), so the token is in {}, readable only by you.",
-            path.display()
-        );
+    if let Some(note) = saved.file_note("token") {
+        eprintln!("{note}");
     }
     if session.token_source == "TER_TOKEN" {
         eprintln!("note: TER_TOKEN is set, and takes the place of this token until it is unset.");

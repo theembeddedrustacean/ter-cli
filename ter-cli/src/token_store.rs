@@ -50,6 +50,21 @@ pub struct Saved {
     pub keychain_error: Option<String>,
 }
 
+impl Saved {
+    /// The one line that says where `what` went when the keychain could
+    /// not take it. The keychain's own error stays out: on a machine with
+    /// no session bus it reads like a failure, and nothing failed.
+    pub fn file_note(&self, what: &str) -> Option<String> {
+        match (&self.location, &self.keychain_error) {
+            (Location::File(path), Some(_)) => Some(format!(
+                "No system keychain here, so the {what} is saved to a file only you can read: {}",
+                path.display()
+            )),
+            _ => None,
+        }
+    }
+}
+
 pub struct TokenStore {
     keychain: Option<Box<dyn Keychain>>,
     file: PathBuf,
@@ -298,6 +313,16 @@ mod tests {
             assert_eq!(mode(&file_in(&dir)), 0o600);
             assert_eq!(mode(file_in(&dir).parent().unwrap()), 0o700);
         }
+
+        let note = saved.file_note("token").unwrap();
+        assert_eq!(
+            note,
+            format!(
+                "No system keychain here, so the token is saved to a file only you can read: {}",
+                file_in(&dir).display()
+            )
+        );
+        assert!(!note.contains("no secret service"), "{note}");
 
         let (token, from) = store.load().unwrap().unwrap();
         assert_eq!(token, "secret");

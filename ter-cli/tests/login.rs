@@ -123,7 +123,8 @@ async fn login_pairs_stores_the_token_and_whoami_uses_it() {
     );
     assert!(text.contains("Logged in as learner@example.com"), "{text}");
     assert!(
-        err(&o).contains("readable only by you"),
+        err(&o).contains("the token is saved to a file only you can read: ")
+            && !err(&o).contains("TER_KEYCHAIN"),
         "the file fallback must say so: {}",
         err(&o)
     );
