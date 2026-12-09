@@ -415,6 +415,7 @@ async fn handle(
         venue,
         bench,
         no_check: false,
+        fallback: request.live.is_none(),
         abort: Some(abort.clone()),
         verbose,
     };

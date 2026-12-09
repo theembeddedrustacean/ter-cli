@@ -110,6 +110,9 @@ enum Command {
     /// `ter run` and `ter run --live --check` are checked runs: they post,
     /// and a passing one completes the lesson. `ter run --live` alone is a
     /// play run: you drive the board, nothing is checked or posted.
+    ///
+    /// With no venue named, a run whose checker is not set up here tries
+    /// the other simulator in simulation, then builds only and says what is missing.
     Run {
         /// The exercise folder; the one you are in by default.
         dir: Option<PathBuf>,
@@ -574,6 +577,7 @@ async fn run(command: Command, json: bool, yes: bool) -> Result<(), CliError> {
                 venue,
                 bench: Default::default(),
                 no_check,
+                fallback: !live,
                 abort: None,
                 verbose,
             };

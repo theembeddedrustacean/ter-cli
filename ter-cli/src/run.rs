@@ -38,6 +38,9 @@ pub struct RunArgs {
     /// wait for it.
     pub bench: remote::Want,
     pub no_check: bool,
+    /// Whether a run with no `venue` named may build only when no checker
+    /// is set up on this machine (see [`Missing`]). A live run may not.
+    pub fallback: bool,
     /// Stops the build from elsewhere (`ter serve`, for a run the page
     /// dropped or replaced): the run then ends as `replaced`, before
     /// anything ran.
@@ -63,12 +66,14 @@ pub struct Done {
     ran_in: Option<(Duration, &'static str)>,
     local: bool,
     sim_allowed: bool,
+    fallback: Option<Missing>,
 }
 
 /// What the run does after the build, settled before it.
 enum Plan {
-    /// `--no-check`.
-    BuildOnly,
+    /// `--no-check`, or no checker set up for the run (what it misses):
+    /// posted the same way either way.
+    BuildOnly(Option<Missing>),
     /// No check.yaml: build only, whatever the mode.
     NoCheck,
     Wokwi(Box<Checked<sim::Ready>>),
@@ -87,6 +92,223 @@ struct Checked<R> {
 
 /// The simulators `ter run --sim` can name.
 pub const SIM_VENUES: [&str; 2] = ["wokwi", "sim86"];
+
+/// What a checker misses on this machine, so that a run with no venue
+/// named builds only: a tool, an account, a board. Only what is not set
+/// up is this; a checker that is set up and fails is an error, and so is
+/// any checker the learner named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    WokwiCli,
+    WokwiToken,
+    Sim86,
+    Sim86Key,
+    /// espflash, which makes the flash image sim86 runs for an ESP chip.
+    Espflash,
+    Board,
+    Uf2Drive,
+}
+
+impl Missing {
+    pub fn code(self) -> &'static str {
+        match self {
+            Missing::WokwiCli => "wokwi_cli",
+            Missing::WokwiToken => "wokwi_token",
+            Missing::Sim86 => "sim86",
+            Missing::Sim86Key => "sim86_key",
+            Missing::Espflash => "espflash",
+            Missing::Board => "board",
+            Missing::Uf2Drive => "uf2_drive",
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Missing::WokwiCli => "wokwi-cli is not installed",
+            Missing::WokwiToken => "no Wokwi token",
+            Missing::Sim86 => "sim86 is not installed",
+            Missing::Sim86Key => "not signed in to sim86",
+            Missing::Espflash => "espflash is not installed",
+            Missing::Board => "no board found on USB",
+            Missing::Uf2Drive => "no UF2 drive mounted",
+        }
+    }
+
+    /// The command that sets it up, when one does.
+    pub fn setup(self) -> Option<&'static str> {
+        match self {
+            Missing::WokwiCli | Missing::WokwiToken => Some("ter install wokwi-cli"),
+            Missing::Sim86 | Missing::Sim86Key => Some("ter install sim86"),
+            Missing::Espflash => Some("ter install espflash"),
+            Missing::Board | Missing::Uf2Drive => None,
+        }
+    }
+
+    /// The one line a run that builds only says.
+    pub fn line(self) -> String {
+        let how = match self {
+            Missing::WokwiCli | Missing::WokwiToken => {
+                "`ter install wokwi-cli` sets up Wokwi.".to_string()
+            }
+            Missing::Sim86 | Missing::Sim86Key => "`ter install sim86` sets up sim86.".to_string(),
+            Missing::Espflash => "`ter install espflash` sets up sim86 for this chip.".to_string(),
+            Missing::Board => {
+                "Plug the board in with a data cable (`ter venues` lists what ter sees)."
+                    .to_string()
+            }
+            Missing::Uf2Drive => "Put the board in its bootloader, then run again.".to_string(),
+        };
+        format!(
+            "No checker set up ({}), so this run only builds. {how}",
+            self.reason()
+        )
+    }
+
+    /// The `fallback` field of `ter run --json`.
+    pub fn json(self) -> Value {
+        json!({
+            "missing": self.code(),
+            "reason": self.reason(),
+            "setup": self.setup(),
+            "message": self.line(),
+        })
+    }
+}
+
+/// The checkers a run tries, in order: the mode's venue, then, when it
+/// may fall back and is a simulation, the other simulator. A run on
+/// hardware tries only its venue: a shared bench is someone else's board
+/// and is used only when named.
+fn order(mode: &str, venue: &'static str, fall_back: bool) -> Vec<&'static str> {
+    let mut order = vec![venue];
+    if fall_back && mode == "simulation" {
+        order.extend(SIM_VENUES.iter().copied().filter(|v| *v != venue));
+    }
+    order
+}
+
+/// What a run checks with.
+#[derive(Debug, PartialEq)]
+enum Picked<T> {
+    Checker(&'static str, T),
+    /// None of the checkers is set up; what the first one misses.
+    BuildOnly(Missing),
+}
+
+/// The first checker in `order` that is `ready`. When the run may fall
+/// back, one that is `missing` something (and says `venue_unavailable`)
+/// is passed over, and with none left the run builds only. The first
+/// checker's other errors stop the run; another's pass it over.
+fn pick<T>(
+    order: &[&'static str],
+    fall_back: bool,
+    mut ready: impl FnMut(&'static str) -> Result<T, CliError>,
+    mut missing: impl FnMut(&'static str) -> Option<Missing>,
+) -> Result<Picked<T>, CliError> {
+    let mut first = None;
+    for (i, &venue) in order.iter().enumerate() {
+        let err = match ready(venue) {
+            Ok(ready) => return Ok(Picked::Checker(venue, ready)),
+            Err(e) => e,
+        };
+        let not_set_up = fall_back && err.code == "venue_unavailable";
+        match not_set_up.then(|| missing(venue)).flatten() {
+            Some(m) => {
+                first.get_or_insert(m);
+            }
+            None if i == 0 => return Err(err),
+            None => {}
+        }
+    }
+    first
+        .map(Picked::BuildOnly)
+        .ok_or_else(|| CliError::new("internal", "A run had no checker to try."))
+}
+
+/// What `venue` misses on this machine, if anything ter can see.
+fn missing_for(venue: &str, dir: &Path) -> Option<Missing> {
+    match venue {
+        "local" => {
+            let tool = hw::tool(dir).ok()?;
+            hw::no_board(&tool).then_some(match tool {
+                Tool::Uf2 { .. } => Missing::Uf2Drive,
+                _ => Missing::Board,
+            })
+        }
+        "sim86" => {
+            let Some(helper) = sim86::installed() else {
+                return Some(Missing::Sim86);
+            };
+            let espflash = matches!(hw::tool(dir), Ok(Tool::Espflash { chip: Some(_) }))
+                && ter_flash::find_program("espflash").is_none();
+            sim86_missing(espflash, sim86::balance(&helper).err().map(|f| f.kind))
+        }
+        "wokwi" => wokwi_missing(
+            sim::find_cli().is_some(),
+            sim::token().ok().flatten().is_some(),
+        ),
+        _ => None,
+    }
+}
+
+/// What Wokwi misses: wokwi-cli, the learner's token.
+fn wokwi_missing(cli: bool, token: bool) -> Option<Missing> {
+    if !cli {
+        Some(Missing::WokwiCli)
+    } else if !token {
+        Some(Missing::WokwiToken)
+    } else {
+        None
+    }
+}
+
+/// What an installed sim86 misses: the sign-in (what the account answer
+/// says), espflash for the chip's image. A key sim86 refuses, an account
+/// with no credits, a package too old: those are not missing, they stop
+/// the run.
+fn sim86_missing(
+    espflash_missing: bool,
+    account: Option<ter_telemetry::sim86::FailureKind>,
+) -> Option<Missing> {
+    use ter_telemetry::sim86::FailureKind;
+    match account {
+        Some(FailureKind::NoKey) => Some(Missing::Sim86Key),
+        Some(FailureKind::Missing) => Some(Missing::Sim86),
+        _ if espflash_missing => Some(Missing::Espflash),
+        _ => None,
+    }
+}
+
+/// A checker ready to run once the program is built.
+enum Ready {
+    Wokwi(sim::Ready),
+    Sim86(sim86::Ready),
+    Local(hw::Ready),
+}
+
+/// `venue` ready for `file`, or why not. Installs nothing and asks
+/// nothing, but a UF2 board's bootloader with `ask`.
+fn checker(
+    venue: &str,
+    dir: &Path,
+    ter: &TerToml,
+    file: &CheckFile,
+    ask: bool,
+) -> Result<Ready, CliError> {
+    match venue {
+        "local" => hw::ready(dir, ask).map(Ready::Local),
+        "sim86" => sim86::ready(dir, sim86::plan(dir, ter, file)?).map(Ready::Sim86),
+        _ => {
+            if !file.boards.is_empty() {
+                return Err(CliError::new(
+                    "not_observable",
+                    "Only sim86 runs several boards at once.",
+                ));
+            }
+            sim::ready(sim::plan(dir, ter, file)?).map(Ready::Wokwi)
+        }
+    }
+}
 
 /// The default venue of each mode for the exercise in `dir`, and the ones
 /// this ter can run.
@@ -207,13 +429,15 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
             ),
         ));
     }
-    let venue = venue_for(&mode, args.venue.as_deref().or(ter.venue.as_deref()), &dir)?;
+    let mut venue = venue_for(&mode, args.venue.as_deref().or(ter.venue.as_deref()), &dir)?;
+    // A checker the learner named is the one used, set up or not.
+    let fall_back = args.fallback && args.venue.is_none();
     // What ter points at as the run that completes the exercise.
     let sim_allowed = sim::offered(&dir, &ter.modes);
 
     let check_path = dir.join(CHECK_YAML);
     let plan = if args.no_check {
-        Plan::BuildOnly
+        Plan::BuildOnly(None)
     } else if !check_path.is_file() {
         Plan::NoCheck
     } else {
@@ -243,20 +467,47 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
         if venue == "bench" {
             let ready = hw::tool(&dir)?;
             Plan::Bench(Box::new(Checked { file, text, ready }))
-        } else if venue == "local" {
-            setup::flasher(&dir, json).await?;
-            let ready = hw::ready(&dir, !json)?;
-            Plan::Local(Box::new(Checked { file, text, ready }))
-        } else if venue == "sim86" {
-            let plan = sim86::plan(&dir, &ter, &file)?;
-            setup::sim86(&dir, json).await?;
-            let ready = sim86::ready(&dir, plan)?;
-            Plan::Sim86(Box::new(Checked { file, text, ready }))
         } else {
-            let plan = sim::plan(&dir, &ter, &file)?;
-            setup::wokwi(json).await?;
-            let ready = sim::ready(plan)?;
-            Plan::Wokwi(Box::new(Checked { file, text, ready }))
+            // The venue's own setup: what ter installs with no question,
+            // the account step it asks for at a terminal. Only for the
+            // first checker; the others are used only as they are.
+            match venue {
+                "local" => {
+                    hw::tool(&dir)?;
+                    if !(fall_back && missing_for(venue, &dir).is_some()) {
+                        setup::flasher(&dir, json).await?;
+                    }
+                }
+                "sim86" => {
+                    sim86::plan(&dir, &ter, &file)?;
+                    setup::sim86(&dir, json).await?;
+                }
+                _ => {
+                    sim::plan(&dir, &ter, &file)?;
+                    match setup::wokwi(json).await {
+                        // An empty answer to the token question.
+                        Err(e) if fall_back && e.code == "no_token" => {}
+                        done => done?,
+                    }
+                }
+            }
+            let picked = pick(
+                &order(&mode, venue, fall_back),
+                fall_back,
+                |v| checker(v, &dir, &ter, &file, !json),
+                |v| missing_for(v, &dir),
+            )?;
+            match picked {
+                Picked::BuildOnly(missing) => Plan::BuildOnly(Some(missing)),
+                Picked::Checker(on, ready) => {
+                    venue = on;
+                    match ready {
+                        Ready::Wokwi(ready) => Plan::Wokwi(Box::new(Checked { file, text, ready })),
+                        Ready::Sim86(ready) => Plan::Sim86(Box::new(Checked { file, text, ready })),
+                        Ready::Local(ready) => Plan::Local(Box::new(Checked { file, text, ready })),
+                    }
+                }
+            }
         }
     };
 
@@ -297,7 +548,8 @@ pub async fn build(args: RunArgs, quiet: bool) -> Result<Built, CliError> {
     let (number, recording) = new_recording(&dir)?;
     if say {
         let how = match &plan {
-            Plan::BuildOnly => "build only".to_string(),
+            Plan::BuildOnly(None) => "build only".to_string(),
+            Plan::BuildOnly(Some(_)) => "build only, no checker set up".to_string(),
             Plan::NoCheck => "build only, no check.yaml".to_string(),
             Plan::Wokwi(_) => "then Wokwi".to_string(),
             Plan::Sim86(_) => "then sim86".to_string(),
@@ -569,7 +821,7 @@ impl Built {
             _ if !build.ok => Outcome::BuildFailed {
                 log: build.log.clone(),
             },
-            (Plan::BuildOnly, _) => Outcome::Built,
+            (Plan::BuildOnly(_), _) => Outcome::Built,
             (Plan::NoCheck, _) => Outcome::NoCheck,
             (Plan::Wokwi(_) | Plan::Sim86(_) | Plan::Local(_) | Plan::Bench(_), None) => {
                 Outcome::Infra {
@@ -722,11 +974,7 @@ impl Built {
             RunContext {
                 ter: &ter,
                 mode: &mode,
-                venue: matches!(
-                    plan,
-                    Plan::Wokwi(_) | Plan::Sim86(_) | Plan::Local(_) | Plan::Bench(_)
-                )
-                .then_some(venue),
+                venue: posted_venue(&plan, venue),
                 elf_sha256,
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 hints_used: previous.as_ref().map_or(0, |p| p.hints.used),
@@ -797,6 +1045,13 @@ impl Built {
         if let Some(shown) = shown {
             shown.put_into(&mut answer_json);
         }
+        let fallback = match plan {
+            Plan::BuildOnly(missing) => missing,
+            _ => None,
+        };
+        if let Some(missing) = fallback {
+            answer_json["fallback"] = missing.json();
+        }
         Ok(Done {
             answer: answer_json,
             failure,
@@ -807,8 +1062,19 @@ impl Built {
             ran_in,
             local: matches!(plan, Plan::Local(_) | Plan::Bench(_)),
             sim_allowed,
+            fallback,
         })
     }
+}
+
+/// The venue a run is posted with: none for a run that only builds,
+/// whether `--no-check` or no checker set up made it one.
+fn posted_venue(plan: &Plan, venue: &'static str) -> Option<&'static str> {
+    matches!(
+        plan,
+        Plan::Wokwi(_) | Plan::Sim86(_) | Plan::Local(_) | Plan::Bench(_)
+    )
+    .then_some(venue)
 }
 
 /// How long Wokwi may take for `timeout_ms` of simulated time: wokwi-cli
@@ -1279,6 +1545,7 @@ fn print_text(done: &Done) {
         ran_in,
         local,
         sim_allowed,
+        fallback,
         ..
     } = done;
     let (local, sim_allowed) = (*local, *sim_allowed);
@@ -1295,7 +1562,10 @@ fn print_text(done: &Done) {
         println!("Build failed.");
     }
     match outcome {
-        Outcome::Built => println!("Not checked: --no-check builds only."),
+        Outcome::Built => match fallback {
+            Some(missing) => println!("{}", missing.line()),
+            None => println!("Not checked: --no-check builds only."),
+        },
         Outcome::NoCheck => println!("{NO_CHECK_NOTE}"),
         Outcome::Checked {
             verdicts,
@@ -1365,6 +1635,215 @@ pub fn exercise_dir(dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ter_telemetry::sim86::FailureKind;
+
+    fn unavailable() -> CliError {
+        CliError::new("venue_unavailable", "not set up")
+    }
+
+    #[test]
+    fn a_run_tries_the_other_simulator_only_when_it_may_fall_back() {
+        assert_eq!(order("simulation", "wokwi", true), ["wokwi", "sim86"]);
+        assert_eq!(order("simulation", "sim86", true), ["sim86", "wokwi"]);
+        assert_eq!(order("simulation", "wokwi", false), ["wokwi"]);
+        // A bench is someone else's board: never tried unasked.
+        assert_eq!(order("hardware", "local", true), ["local"]);
+        assert_eq!(order("hardware", "bench", true), ["bench"]);
+    }
+
+    #[test]
+    fn the_first_checker_that_is_ready_is_used_and_no_other_is_tried() {
+        let mut tried = vec![];
+        let picked = pick(
+            &["wokwi", "sim86"],
+            true,
+            |v| {
+                tried.push(v);
+                Ok(v)
+            },
+            |_| Some(Missing::WokwiToken),
+        );
+        assert_eq!(picked.unwrap(), Picked::Checker("wokwi", "wokwi"));
+        assert_eq!(tried, ["wokwi"]);
+    }
+
+    #[test]
+    fn a_checker_not_set_up_passes_to_the_next_one() {
+        let picked = pick(
+            &["wokwi", "sim86"],
+            true,
+            |v| {
+                if v == "wokwi" {
+                    Err(unavailable())
+                } else {
+                    Ok(v)
+                }
+            },
+            |v| (v == "wokwi").then_some(Missing::WokwiToken),
+        );
+        assert_eq!(picked.unwrap(), Picked::Checker("sim86", "sim86"));
+    }
+
+    #[test]
+    fn with_no_checker_set_up_the_run_builds_only_naming_the_first() {
+        let picked = pick::<()>(
+            &["wokwi", "sim86"],
+            true,
+            |_| Err(unavailable()),
+            |v| {
+                Some(if v == "wokwi" {
+                    Missing::WokwiToken
+                } else {
+                    Missing::Sim86
+                })
+            },
+        );
+        assert_eq!(picked.unwrap(), Picked::BuildOnly(Missing::WokwiToken));
+        let picked = pick::<()>(
+            &["local"],
+            true,
+            |_| Err(unavailable()),
+            |_| Some(Missing::Board),
+        );
+        assert_eq!(picked.unwrap(), Picked::BuildOnly(Missing::Board));
+    }
+
+    #[test]
+    fn a_named_checker_not_set_up_keeps_its_error() {
+        let err = pick::<()>(
+            &["sim86"],
+            false,
+            |_| Err(CliError::new("venue_unavailable", "No sim86 key")),
+            |_| Some(Missing::Sim86Key),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            ("venue_unavailable", "No sim86 key")
+        );
+    }
+
+    #[test]
+    fn a_checker_that_is_set_up_and_fails_stops_the_run() {
+        // Set up, and the venue says no (several boards, a key refused).
+        let err = pick::<()>(&["local"], true, |_| Err(unavailable()), |_| None).unwrap_err();
+        assert_eq!(err.code, "venue_unavailable");
+        // Not a matter of setup at all, though something is missing too.
+        let err = pick::<()>(
+            &["wokwi", "sim86"],
+            true,
+            |_| Err(CliError::new("not_observable", "no circuit")),
+            |_| Some(Missing::WokwiToken),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "not_observable");
+    }
+
+    #[test]
+    fn another_checker_that_cannot_run_the_exercise_is_passed_over() {
+        let picked = pick::<()>(
+            &["wokwi", "sim86"],
+            true,
+            |v| {
+                Err(if v == "wokwi" {
+                    unavailable()
+                } else {
+                    CliError::new("not_observable", "no sim86 board")
+                })
+            },
+            |v| (v == "wokwi").then_some(Missing::WokwiToken),
+        );
+        assert_eq!(picked.unwrap(), Picked::BuildOnly(Missing::WokwiToken));
+    }
+
+    #[test]
+    fn what_wokwi_and_sim86_miss() {
+        assert_eq!(wokwi_missing(false, false), Some(Missing::WokwiCli));
+        assert_eq!(wokwi_missing(true, false), Some(Missing::WokwiToken));
+        assert_eq!(wokwi_missing(true, true), None);
+        assert_eq!(
+            sim86_missing(false, Some(FailureKind::NoKey)),
+            Some(Missing::Sim86Key)
+        );
+        assert_eq!(
+            sim86_missing(false, Some(FailureKind::Missing)),
+            Some(Missing::Sim86)
+        );
+        assert_eq!(sim86_missing(true, None), Some(Missing::Espflash));
+        assert_eq!(sim86_missing(false, None), None);
+        // Set up, and refused: the run's error, not a build.
+        for kind in [
+            FailureKind::Auth,
+            FailureKind::Credits,
+            FailureKind::Old,
+            FailureKind::Busy,
+        ] {
+            assert_eq!(sim86_missing(false, Some(kind)), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_build_only_run_says_what_is_missing_in_one_line() {
+        assert_eq!(
+            Missing::WokwiToken.line(),
+            "No checker set up (no Wokwi token), so this run only builds. `ter install wokwi-cli` sets up Wokwi."
+        );
+        for m in [
+            Missing::WokwiCli,
+            Missing::WokwiToken,
+            Missing::Sim86,
+            Missing::Sim86Key,
+            Missing::Espflash,
+            Missing::Board,
+            Missing::Uf2Drive,
+        ] {
+            let line = m.line();
+            assert!(!line.contains('\n') && !line.contains('\u{2014}'), "{line}");
+            assert_eq!(m.json()["reason"], m.reason());
+            assert_eq!(m.json()["message"], line);
+            assert_eq!(m.json()["setup"].as_str(), m.setup());
+        }
+    }
+
+    #[test]
+    fn a_run_that_falls_back_is_posted_as_a_no_check_run() {
+        let ter = TerToml {
+            exercise: "gpio-x".into(),
+            course: "c".into(),
+            target: "xiao-esp32c3-nostd".into(),
+            modes: vec!["simulation".into()],
+            mode: "simulation".into(),
+            venue: None,
+            fetched_sha256: String::new(),
+            pins: Default::default(),
+            dev: false,
+        };
+        let record = |plan: &Plan| {
+            assemble(
+                RunContext {
+                    ter: &ter,
+                    mode: "simulation",
+                    venue: posted_venue(plan, "wokwi"),
+                    elf_sha256: Some("ab".into()),
+                    duration_ms: 1200,
+                    hints_used: 0,
+                    cli_version: "0.1.14",
+                },
+                &Outcome::Built,
+            )
+        };
+        let no_check = record(&Plan::BuildOnly(None));
+        let fell_back = record(&Plan::BuildOnly(Some(Missing::WokwiToken)));
+        assert_eq!(fell_back, no_check);
+        assert_eq!(fell_back.venue, None);
+        assert_eq!(
+            (
+                fell_back.build_status.as_str(),
+                fell_back.check_status.as_str()
+            ),
+            ("passed", "not_run")
+        );
+    }
 
     #[test]
     fn a_long_wait_ticks_until_it_ends_and_never_after() {

@@ -137,9 +137,29 @@ pub fn named() -> Option<Result<Port, CliError>> {
     })
 }
 
+/// Whether no board for `tool` is there at all, as far as ter can see
+/// without asking: no port (or UF2 drive) named, and none found. A board
+/// that is there and cannot be used is not this.
+pub fn no_board(tool: &Tool) -> bool {
+    match tool {
+        Tool::Uf2 { family } => {
+            std::env::var(UF2_DRIVE_ENV).map_or(true, |p| p.trim().is_empty())
+                && !ter_flash::drive::mounted()
+                    .iter()
+                    .any(|d| d.family().is_none_or(|f| f == *family))
+        }
+        _ => named_port().is_none() && boards(tool, ter_flash::port::list()).is_empty(),
+    }
+}
+
+/// The ports among `ports` with a board this tool can flash.
+fn boards(tool: &Tool, ports: Vec<Port>) -> Vec<Port> {
+    ports.into_iter().filter(|p| tool.wants(p.kind)).collect()
+}
+
 /// The one port among `ports` with a board this tool can flash.
 pub fn one_of(tool: &Tool, ports: Vec<Port>) -> Result<Port, CliError> {
-    let boards: Vec<Port> = ports.into_iter().filter(|p| tool.wants(p.kind)).collect();
+    let boards = boards(tool, ports);
     match boards.len() {
         0 => Err(unavailable(format!(
             "No board found on USB for {}. Plug it in with a data cable (`ter venues` lists what ter sees), or name its port with {PORT_ENV}.",

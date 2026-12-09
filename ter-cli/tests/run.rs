@@ -2126,7 +2126,7 @@ async fn any_other_wokwi_failure_quotes_wokwi_cli() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn no_wokwi_token_stops_before_the_build() {
+async fn no_wokwi_token_builds_only_unless_wokwi_was_named() {
     let server = site("0.1.0", run_answer()).await;
     let mut m = Machine::with_exercise(GOOD, &["simulation"]).simulated(
         HEARTBEAT_CHECK,
@@ -2136,12 +2136,31 @@ async fn no_wokwi_token_stops_before_the_build() {
     // Keep the circuit and wokwi-cli, lose the token.
     m.no_wokwi_token = true;
 
-    let (ok, v) = m.json(&server.uri(), &["run"]);
+    let (ok, v) = m.json(&server.uri(), &["run", "--sim", "wokwi"]);
 
     assert!(!ok);
     assert_eq!(v["error"]["code"], "venue_unavailable", "{v}");
     assert!(posted(&server, "run").await.is_empty());
     assert!(!m.exercise().join(".runs").exists());
+
+    let (ok, v) = m.json(&server.uri(), &["run"]);
+
+    assert!(ok, "{v}");
+    assert_eq!(v["fallback"]["missing"], "wokwi_token", "{v}");
+    assert!(
+        v["fallback"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No checker set up (no Wokwi token), so this run only builds."),
+        "{v}"
+    );
+    let bodies = posted(&server, "run").await;
+    assert_eq!(bodies.len(), 1);
+    let p = &bodies[0]["payload"];
+    assert_eq!(p["mode"], "simulation");
+    assert_eq!(p["build_status"], "passed");
+    assert_eq!(p["check_status"], "not_run");
+    assert!(p.get("venue").is_none(), "nothing ran: {p}");
 }
 
 #[cfg(unix)]

@@ -58,6 +58,12 @@ or newer and your own sim86 account (a free one is enough; make one at
 that can run an exercise. A lesson page that shows the exercise on a sim86
 board asks `ter serve` for that run on sim86.
 
+When the checker a run would use is not set up here (no Wokwi token, no
+sim86 sign-in, no board on USB) and you named none, `ter run` tries the
+other simulator (in simulation), then builds only and says in one line
+what is missing and what sets it up. That run is posted the way a
+`--no-check` run is.
+
 A run on sim86 can be watched as it happens. The lesson page shows the
 board live, in sim86's own view of the run, which `ter serve` opens signed
 in with your sim86 key (the key goes from ter to your browser and to
