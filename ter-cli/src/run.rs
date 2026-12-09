@@ -609,11 +609,9 @@ impl Built {
             }
             (Plan::Wokwi(sim), Some(elf)) => {
                 let Checked { file, text, ready } = sim.as_ref();
+                let budget = wokwi_budget(file.timeout_ms);
                 if !json {
-                    eprintln!(
-                        "Running {} ms in Wokwi (a few seconds more than that)",
-                        file.timeout_ms
-                    );
+                    eprintln!("{}", wokwi_start_line(file.timeout_ms, budget));
                 }
                 let t = Instant::now();
                 let mut wokwi = Wokwi {
@@ -624,8 +622,12 @@ impl Built {
                     timeout_ms: file.timeout_ms,
                     capture: capture(ter, client.cli_version(), elf_sha256),
                 };
-                let budget = wokwi_budget(file.timeout_ms);
-                let outcome = record_and_judge(&mut wokwi, file, text, elf, budget, recording)?;
+                let terminal = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
+                let outcome = with_ticks(
+                    terminal.then_some(TICK),
+                    |so_far| eprintln!("  still running in Wokwi, {} s so far", so_far.as_secs()),
+                    || record_and_judge(&mut wokwi, file, text, elf, budget, recording),
+                )?;
                 ran_in = Some((t.elapsed(), "in Wokwi"));
                 outcome
             }
@@ -814,6 +816,42 @@ impl Built {
 /// the simulated time.
 pub fn wokwi_budget(timeout_ms: u64) -> Duration {
     Duration::from_secs(120) + Duration::from_millis(timeout_ms * 20)
+}
+
+/// What a Wokwi run says as it starts: the simulated time, and why the
+/// wait is longer than that.
+fn wokwi_start_line(timeout_ms: u64, budget: Duration) -> String {
+    format!(
+        "Running {timeout_ms} ms of simulated time in Wokwi. Wokwi steps the simulation over the network, so the wait is longer than that (ter stops it after {} s).",
+        budget.as_secs()
+    )
+}
+
+/// How often a long wait says it is still going.
+const TICK: Duration = Duration::from_secs(10);
+
+/// `work`, with `tick` called every `every` of it (with the time so far)
+/// until it ends; no ticks without `every`.
+fn with_ticks<T>(
+    every: Option<Duration>,
+    tick: impl Fn(Duration) + Send,
+    work: impl FnOnce() -> T,
+) -> T {
+    let Some(every) = every else {
+        return work();
+    };
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let start = Instant::now();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(every) {
+                tick(start.elapsed());
+            }
+        });
+        let out = work();
+        drop(done);
+        out
+    })
 }
 
 /// How long a simulation of the exercise in `dir` may take, on the
@@ -1315,6 +1353,37 @@ pub fn exercise_dir(dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_wait_ticks_until_it_ends_and_never_after() {
+        let ticks = std::sync::Mutex::new(vec![]);
+        let out = with_ticks(
+            Some(Duration::from_millis(40)),
+            |so_far| ticks.lock().unwrap().push(so_far),
+            || {
+                std::thread::sleep(Duration::from_millis(150));
+                7
+            },
+        );
+        assert_eq!(out, 7);
+        let ticks = ticks.into_inner().unwrap();
+        assert!((2..=4).contains(&ticks.len()), "{ticks:?}");
+        assert!(ticks.windows(2).all(|w| w[0] < w[1]), "{ticks:?}");
+        let none = std::sync::Mutex::new(0);
+        with_ticks(None, |_| *none.lock().unwrap() += 1, || ());
+        assert_eq!(*none.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_wokwi_run_says_why_it_takes_longer_than_its_simulated_time() {
+        let line = wokwi_start_line(5500, wokwi_budget(5500));
+        assert!(
+            line.starts_with("Running 5500 ms of simulated time in Wokwi."),
+            "{line}"
+        );
+        assert!(line.contains("over the network"), "{line}");
+        assert!(line.ends_with("(ter stops it after 230 s)."), "{line}");
+    }
 
     #[test]
     fn cargos_errors_are_its_diagnostics_without_the_progress() {
