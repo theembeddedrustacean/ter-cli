@@ -1072,9 +1072,6 @@ pub async fn serve(
         let mut b = format!(
             "ter serve on {url}, {who}\nThe lesson page's Run button builds here. Stop with Ctrl-C.\n"
         );
-        if let Some(note) = port_note(bound) {
-            b.push_str(&note);
-        }
         if elsewhere {
             b.push_str(&format!(
                 "This ter is set to the site {}: only a lesson page on {page} can start runs here, not one on {}.\n",
@@ -1093,6 +1090,9 @@ pub async fn serve(
                 "Bench {} ({}, {}) is shared as {}: others run `ter connect {}`. Runs reach it at {} (listening on {}).\nType k and Enter to drop whoever is driving and stop sharing.\n",
                 s.label, s.board, s.bench, s.code, s.code, s.url, s.listen
             ));
+        }
+        if let Some(note) = port_note(bound) {
+            b.push_str(&note);
         }
         b
     };
