@@ -1028,6 +1028,52 @@ async fn show_does_not_offer_simulation_without_a_circuit() {
     assert!(!out.contains("graded only in simulation"), "{out}");
 }
 
+/// fetch names the run that completes the exercise, by the rule `ter ex
+/// show` uses: one that passes only in simulation is never sent to a
+/// board.
+#[tokio::test]
+async fn fetch_names_the_run_that_completes_it() {
+    let pins = "pins--xiao-esp32c3-nostd";
+    let site = site_with_circuit(pins, Some(PIN_CHECK), &["hardware", "simulation"], true).await;
+    let m = Machine::new();
+    let o = m.ter(&site.uri(), &["ex", "fetch", pins]);
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}\n{}", stderr(&o));
+    assert!(out.contains("  modes   hardware, simulation\n"), "{out}");
+    assert!(
+        out.contains(
+            "Passes only in simulation: `ter run --sim`. A run on a board can't complete it.\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("`cargo build` in that folder builds it.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("mode    hardware"), "{out}");
+    assert!(!out.contains("cargo run"), "{out}");
+
+    let serial = "serial-only--xiao-esp32c3-nostd";
+    let site = site_with_circuit(
+        serial,
+        Some(SERIAL_CHECK),
+        &["hardware", "simulation"],
+        true,
+    )
+    .await;
+    let o = m.ter(&site.uri(), &["ex", "fetch", serial]);
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}\n{}", stderr(&o));
+    assert!(
+        out.contains("Passes on your board (`ter run --hw`) or in simulation (`ter run --sim`).\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("`cargo run` in that folder builds it and runs"),
+        "{out}"
+    );
+}
+
 #[tokio::test]
 async fn show_with_no_check_yaml_says_there_is_nothing_to_pass() {
     let id = "free--xiao-esp32c3-nostd";

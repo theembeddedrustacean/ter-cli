@@ -276,23 +276,38 @@ pub async fn fetch(
     }
     println!("  course  {}", ter.course);
     println!("  target  {}", ter.target);
-    println!("  mode    {} (allowed: {})", ter.mode, ter.modes.join(", "));
-    println!("{}", build_line(&dir, &scaffold.runner));
+    println!("  modes   {}", ter.modes.join(", "));
+    // Which run completes it, by the rule `ter ex show` uses; a folder
+    // whose check cannot be read keeps the plain build line.
+    let shown = from_folder(dir.clone()).and_then(describe).ok();
+    let on_board = shown
+        .as_ref()
+        .is_none_or(|s| !s.has_check || s.passes_in.contains(&"hardware"));
+    if let Some(shown) = shown.filter(|s| s.has_check) {
+        println!("{}", shown.summary);
+    }
+    println!("{}", build_line(&dir, &scaffold.runner, on_board));
     Ok(())
 }
 
 /// How to build the fetched folder. One program: `cargo run` builds it
-/// and runs the runner. A program per board (check.yaml `programs`):
-/// plain `cargo run` would ask which one, so `cargo build` builds them
-/// all and `ter run` puts each on its board.
-fn build_line(dir: &Path, runner: &str) -> String {
+/// and runs the runner, when a run on a board can pass it (`on_board`);
+/// else `cargo build` only builds it. A program per board (check.yaml
+/// `programs`): plain `cargo run` would ask which one, so `cargo build`
+/// builds them all and `ter run` puts each on its board.
+fn build_line(dir: &Path, runner: &str, on_board: bool) -> String {
     let programs = std::fs::read_to_string(dir.join(crate::run::CHECK_YAML))
         .ok()
         .and_then(|text| ter_check::CheckFile::parse(&text).ok())
         .map(|file| file.programs)
         .unwrap_or_default();
-    programs_line(&programs)
-        .unwrap_or_else(|| format!("`cargo run` in that folder builds it and runs `{runner}`."))
+    programs_line(&programs).unwrap_or_else(|| {
+        if on_board {
+            format!("`cargo run` in that folder builds it and runs `{runner}`.")
+        } else {
+            "`cargo build` in that folder builds it.".into()
+        }
+    })
 }
 
 /// The build line for a program per board, `None` for one program.
