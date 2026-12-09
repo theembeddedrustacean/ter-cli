@@ -450,7 +450,18 @@ async fn fetch_from_site(
 ) -> Result<(Exercise, String, Vec<String>, Option<String>), CliError> {
     // The site decides whether this account may have it (`not_enrolled`,
     // `locked`), so ask for the exercise before anything else.
-    let exercise = session.client.exercise(id).await?;
+    let exercise = match session.client.exercise(id).await {
+        Err(e) if e.code() == "locked" => {
+            let mut err = CliError::from(e);
+            if let Ok(enrollments) = session.client.enrollments().await
+                && let Some(line) = first_line(&enrollments, id, &err.message)
+            {
+                err.message = format!("{} {line}", err.message);
+            }
+            return Err(err);
+        }
+        answer => answer?,
+    };
     // The ping is only for the newer-version line; its failure is not ours.
     let (enrollments, _) = tokio::join!(session.client.enrollments(), session.client.ping());
     let enrollments = enrollments?;
@@ -465,6 +476,27 @@ async fn fetch_from_site(
         .lesson_of(&exercise.exercise_id)
         .map(|l| l.lesson_id.clone());
     Ok((exercise, course, modes, lesson))
+}
+
+/// For a locked exercise, the one to finish first, the way the site picks
+/// it: the first lesson before it in its course that has an exercise and
+/// is not complete. `None` when there is none or the site's `message`
+/// already names it.
+fn first_line(enrollments: &ter_sdk::Enrollments, id: &str, message: &str) -> Option<String> {
+    let course = enrollments.course_of(id)?;
+    let (lesson, first) = course
+        .lessons
+        .iter()
+        .take_while(|l| !l.all_exercises().any(|e| e.exercise_id == id))
+        .filter(|l| !l.completed)
+        .find_map(|l| l.all_exercises().next().map(|e| (l, e)))?;
+    if message.contains(&lesson.title) {
+        return None;
+    }
+    Some(format!(
+        "The one to finish first is {} (\"{}\"): `ter ex fetch {}`.",
+        first.exercise_id, lesson.title, first.exercise_id
+    ))
 }
 
 /// What to clean: one exercise, one course, or everything.
@@ -587,7 +619,34 @@ pub fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_bytes, programs_line};
+    use super::{first_line, human_bytes, programs_line};
+
+    #[test]
+    fn a_locked_exercise_names_the_first_unfinished_one_before_it() {
+        let lesson = |id: &str, title: &str, done: bool, ex: Option<&str>| {
+            serde_json::json!({"lesson_id": id, "title": title, "completed": done,
+                "exercises": ex.map(|e| vec![serde_json::json!({"exercise_id": e})]).unwrap_or_default()})
+        };
+        let enrollments: ter_sdk::Enrollments = serde_json::from_value(serde_json::json!({
+            "courses": [{"course_id": "c", "title": "C", "lessons": [
+                lesson("1", "Blink", true, Some("C-01")),
+                lesson("2", "Reading", false, None),
+                lesson("3", "Button", false, Some("C-02")),
+                lesson("4", "Timer", false, Some("C-03")),
+                lesson("5", "Alarm", false, Some("C-04")),
+            ]}]
+        }))
+        .unwrap();
+        let generic = "Finish the previous exercise in this course first.";
+        assert_eq!(
+            first_line(&enrollments, "C-04", generic).unwrap(),
+            "The one to finish first is C-02 (\"Button\"): `ter ex fetch C-02`."
+        );
+        // The site already named it; nothing before it holds it; not listed.
+        assert_eq!(first_line(&enrollments, "C-04", "Pass Button first."), None);
+        assert_eq!(first_line(&enrollments, "C-02", generic), None);
+        assert_eq!(first_line(&enrollments, "X-01", generic), None);
+    }
 
     #[test]
     fn a_program_per_board_says_how_to_build_and_run_them() {
