@@ -965,6 +965,19 @@ pub struct ShareFlags {
     pub bench_port: Option<u16>,
 }
 
+/// The one port the lesson page looks for ter on.
+pub const PAGE_PORT: u16 = 7357;
+
+/// What a ter serving on `port` says when the lesson page will not find
+/// it there.
+fn port_note(port: u16) -> Option<String> {
+    (port != PAGE_PORT).then(|| {
+        format!(
+            "The lesson page looks for ter on port {PAGE_PORT} only, so its Run button will not reach this ter on port {port}. Leave out --port (and serve_port in the config) for page runs.\n"
+        )
+    })
+}
+
 pub async fn serve(
     port: Option<u16>,
     dev: bool,
@@ -1059,6 +1072,9 @@ pub async fn serve(
         let mut b = format!(
             "ter serve on {url}, {who}\nThe lesson page's Run button builds here. Stop with Ctrl-C.\n"
         );
+        if let Some(note) = port_note(bound) {
+            b.push_str(&note);
+        }
         if elsewhere {
             b.push_str(&format!(
                 "This ter is set to the site {}: only a lesson page on {page} can start runs here, not one on {}.\n",
@@ -1160,6 +1176,14 @@ mod tests {
             live: None,
             action: None,
         }
+    }
+
+    #[test]
+    fn only_another_port_than_the_pages_is_named() {
+        assert_eq!(port_note(PAGE_PORT), None);
+        let note = port_note(7471).unwrap();
+        assert!(note.contains("port 7357 only"), "{note}");
+        assert!(note.contains("this ter on port 7471"), "{note}");
     }
 
     #[test]

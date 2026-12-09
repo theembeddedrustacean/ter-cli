@@ -183,7 +183,7 @@ enum Command {
     /// runs, checks and posts from this machine.
     Serve {
         /// Listen on this port of 127.0.0.1 (default: `serve_port` in the
-        /// config, 7357).
+        /// config, 7357, the one port the lesson page looks on).
         #[arg(long)]
         port: Option<u16>,
         /// Also answer a lesson page served from http://localhost:8080 (a

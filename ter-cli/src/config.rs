@@ -40,7 +40,7 @@ impl Default for Config {
             llm_model: None,
             llm_base_url: None,
             llm_share: None,
-            serve_port: 7357,
+            serve_port: crate::serve::PAGE_PORT,
         }
     }
 }
