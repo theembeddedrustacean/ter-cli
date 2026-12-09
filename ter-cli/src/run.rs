@@ -1255,6 +1255,15 @@ fn board_pass_line(record: &RunRecord, answer: &RunAnswer, sim_allowed: bool) ->
     }
 }
 
+/// The line that says a passing run completed the lesson, when the site
+/// says it did.
+fn completed_line(record: &RunRecord, answer: &RunAnswer) -> Option<&'static str> {
+    (record.build_status == "passed"
+        && record.check_status == "passed"
+        && answer.lesson_completed == Some(true))
+    .then_some("The exercise is complete: TER Learn marked its lesson complete.")
+}
+
 /// The last `n` lines of what the board printed.
 fn serial_tail(transcript: &str, n: usize) -> String {
     let lines: Vec<&str> = transcript.lines().collect();
@@ -1323,6 +1332,9 @@ fn print_text(done: &Done) {
             d.before,
             d.after
         );
+    }
+    if let Some(line) = completed_line(record, answer) {
+        println!("{line}");
     }
     if let Some(line) = board_pass {
         println!("{line}");
@@ -1506,6 +1518,32 @@ mod tests {
         assert_eq!(board_pass_line(&failed, &answer(Some(false)), true), None);
         let sim = record("wokwi", "passed");
         assert_eq!(board_pass_line(&sim, &answer(Some(false)), true), None);
+    }
+
+    #[test]
+    fn a_pass_says_it_completed_the_lesson_only_when_the_site_says_so() {
+        let record = |check: &str| RunRecord {
+            build_status: "passed".into(),
+            check_status: check.into(),
+            ..RunRecord::default()
+        };
+        let answer = |completed| RunAnswer {
+            name: "r1".into(),
+            attempt: 2,
+            concept_deltas: vec![],
+            lesson_completed: completed,
+        };
+        assert_eq!(
+            completed_line(&record("passed"), &answer(Some(true))),
+            Some("The exercise is complete: TER Learn marked its lesson complete.")
+        );
+        assert_eq!(
+            completed_line(&record("passed"), &answer(Some(false))),
+            None
+        );
+        assert_eq!(completed_line(&record("passed"), &answer(None)), None);
+        // A lesson completed before, and a run that failed now.
+        assert_eq!(completed_line(&record("failed"), &answer(Some(true))), None);
     }
 
     #[test]
