@@ -30,6 +30,16 @@ die() {
     exit 1
 }
 
+# No release to download: say why, then the way that always works.
+no_release() {
+    printf 'ter install: %s\n' "$*" >&2
+    printf '%s\n' "" \
+        "There is no ready-made ter to download here. Install it with Rust instead:" \
+        "  1. Get Rust from https://rustup.rs, then open a new terminal." \
+        "  2. Run: $CARGO_LINE" >&2
+    exit 1
+}
+
 has() {
     command -v "$1" >/dev/null 2>&1
 }
@@ -107,7 +117,7 @@ main() {
         version="${TER_VERSION#v}"
         from="$RELEASES/download/v$version"
     else
-        version="$(newest)" || die "could not find the newest release at $RELEASES/latest"
+        version="$(newest)" || no_release "could not find the newest release at $RELEASES/latest"
         from="$RELEASES/latest/download"
     fi
     asset="ter-$version-$target.tar.gz"
@@ -117,8 +127,8 @@ main() {
     trap 'rm -rf "$tmp"' EXIT INT TERM
 
     say "Downloading $from/$asset"
-    download "$from/$asset" "$tmp/$asset" || die "could not download $from/$asset"
-    download "$from/$asset.sha256" "$tmp/$asset.sha256" || die "could not download $from/$asset.sha256"
+    download "$from/$asset" "$tmp/$asset" || no_release "could not download $from/$asset"
+    download "$from/$asset.sha256" "$tmp/$asset.sha256" || no_release "could not download $from/$asset.sha256"
 
     want="$(cut -d ' ' -f 1 <"$tmp/$asset.sha256" | tr 'A-F' 'a-f')"
     named="$(awk '{print $2}' <"$tmp/$asset.sha256" | sed 's/^\*//')"

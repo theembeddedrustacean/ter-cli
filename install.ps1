@@ -25,6 +25,16 @@
         throw "ter was not installed."
     }
 
+    # No release to download: say why, then the way that always works.
+    function NoRelease($message) {
+        Write-Host "ter install: $message" -ForegroundColor Red
+        Write-Host ''
+        Write-Host 'There is no ready-made ter to download here. Install it with Rust instead:'
+        Write-Host '  1. Get Rust from https://rustup.rs, then open a new terminal.'
+        Write-Host "  2. Run: $cargoLine"
+        throw "ter was not installed."
+    }
+
     $releases = if ($env:TER_RELEASES_URL) { $env:TER_RELEASES_URL.TrimEnd('/') } else { 'https://github.com/theembeddedrustacean/ter-cli/releases' }
     $cargoLine = 'cargo +stable install ter-cli --locked'
 
@@ -51,10 +61,10 @@
             $location = $response.Headers['Location']
             $response.Close()
         } catch {
-            Fail "could not find the newest release at $releases/latest ($($_.Exception.Message))"
+            NoRelease "could not find the newest release at $releases/latest ($($_.Exception.Message))"
         }
         $tag = ($location -split '/')[-1]
-        if ($tag -notmatch '^v[0-9]') { Fail "could not find the newest release at $releases/latest" }
+        if ($tag -notmatch '^v[0-9]') { NoRelease "could not find the newest release at $releases/latest" }
         $version = $tag.Substring(1)
         $from = "$releases/latest/download"
     }
@@ -70,7 +80,7 @@
             Invoke-WebRequest -UseBasicParsing -Uri "$from/$asset" -OutFile $zip
             Invoke-WebRequest -UseBasicParsing -Uri "$from/$asset.sha256" -OutFile "$zip.sha256"
         } catch {
-            Fail "could not download $from/$asset ($($_.Exception.Message))"
+            NoRelease "could not download $from/$asset ($($_.Exception.Message))"
         }
 
         $sums = ((Get-Content -Raw "$zip.sha256").Trim() -split '\s+')

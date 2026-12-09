@@ -33,8 +33,10 @@ downloads the same release:
 cargo binstall ter-cli
 ```
 
-To compile ter yourself (Rust 1.98 or newer, so run `rustup update`
-first):
+When the installer finds no release to download, or to compile ter
+yourself: get Rust from <https://rustup.rs> (with Rust already there, run
+`rustup update`: ter needs Rust 1.98 or newer), open a new terminal, then
+run:
 
 ```
 cargo +stable install ter-cli --locked

@@ -1461,3 +1461,37 @@ fn ter_serve_checks_at_its_start_and_starts_again_updated() {
         m.log()
     );
 }
+
+/// `install.sh` where there is no release to download: it ends with the
+/// way that needs no release, Rust from rustup.rs and the cargo line.
+#[test]
+fn install_sh_with_no_release_ends_with_the_rust_route() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../install.sh");
+    let site = serve(|_| (404, b"Not Found".to_vec()));
+    for version in [None, Some("0.1.15")] {
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script)
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("TER_RELEASES_URL", format!("{site}/releases"))
+            .env_remove("TER_VERSION");
+        if let Some(v) = version {
+            cmd.env("TER_VERSION", v);
+        }
+        let out = cmd.output().unwrap();
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("ter install: could not "), "{err}");
+        let last: Vec<&str> = err.trim_end().lines().rev().take(2).collect();
+        assert_eq!(
+            last,
+            [
+                "  2. Run: cargo +stable install ter-cli --locked",
+                "  1. Get Rust from https://rustup.rs, then open a new terminal.",
+            ],
+            "{err}"
+        );
+        assert!(!home.path().join(".ter").exists());
+    }
+}
