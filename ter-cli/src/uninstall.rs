@@ -4,7 +4,8 @@
 //! token, model provider keys: in the keychain and in files), ter's config
 //! folder (settings, benches), its data and cache folders (the tools it
 //! installed there: the sim86 environment and anything else ter fetched),
-//! and ter itself, the way it was installed:
+//! sim86's own sign-in folder when ter installed sim86 (removing it signs
+//! the computer out of sim86), and ter itself, the way it was installed:
 //!
 //! - from a release archive by `install.sh` or `install.ps1`: the program
 //!   and the installers' note beside it, and `~/.ter` once it is empty;
@@ -16,9 +17,10 @@
 //! On Windows a running program cannot be removed, so that last step runs
 //! a moment after ter has exited.
 //!
-//! Never removed: Rust, rustup, Python, the tools cargo installed
-//! (espflash, probe-rs, ...) and `wokwi-cli` in Wokwi's own folder, which
-//! ter cannot tell from ones installed without it. The courses folder
+//! Never removed: Rust, rustup, Python, pip's shared download cache, the
+//! tools cargo installed (espflash, probe-rs, ...) and `wokwi-cli` in
+//! Wokwi's own folder, which ter cannot tell from ones installed without
+//! it. ter's own pip downloads go in its sim86 folder, so they go with it. The courses folder
 //! holds the learner's own code: it goes only when they say so, in a
 //! question of its own (default no) or with `--remove-courses`.
 //!
@@ -269,6 +271,24 @@ fn plan_steps() -> Result<(Vec<(Item, Step)>, Answer), CliError> {
         ));
     }
 
+    // sim86 keeps its sign-in in a folder of its own; it is ter's to
+    // remove when ter installed sim86 here.
+    if let Some(dir) = crate::sim86::home()
+        .ok()
+        .filter(|home| home.exists())
+        .and(crate::sim86::config_home())
+        .filter(|dir| dir.is_dir() && removable(dir))
+    {
+        steps.push((
+            Item {
+                what: "sim86's sign-in (removing it signs this computer out of sim86)".into(),
+                bytes: Some(size(&dir)),
+                path: Some(dir.clone()),
+            },
+            Step::Folder(dir),
+        ));
+    }
+
     if courses_root.is_dir() {
         if removable(&courses_root) {
             steps.push((
@@ -335,7 +355,24 @@ fn plan_steps() -> Result<(Vec<(Item, Step)>, Answer), CliError> {
             bytes: None,
         });
     }
+    if let Some(cache) = pip_cache().filter(|p| p.is_dir()) {
+        answer.left.push(Item {
+            what: "pip's download cache, shared with all your other pip use (older ter put sim86's download there; `pip cache purge` empties it)".into(),
+            path: Some(cache),
+            bytes: None,
+        });
+    }
     Ok((steps, answer))
+}
+
+/// pip's own download cache, where pip puts it by default.
+fn pip_cache() -> Option<PathBuf> {
+    let cache = directories::BaseDirs::new()?.cache_dir().join("pip");
+    Some(if cfg!(windows) {
+        cache.join("Cache")
+    } else {
+        cache
+    })
 }
 
 /// The tokens and keys ter keeps, by what they are.
@@ -654,7 +691,9 @@ fn print_plan(answer: &Answer, courses: Option<&Item>, choice: Courses) {
             println!("{}", line(item));
         }
     }
-    println!("Never removed: Rust, rustup, Python and the tools cargo installed.");
+    println!(
+        "Never removed: Rust, rustup, Python, pip's cache, the tools cargo installed and wokwi-cli in Wokwi's own folder."
+    );
 }
 
 fn print_result(answer: &Answer, said_revoke: bool) {

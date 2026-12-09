@@ -43,6 +43,31 @@ pub fn home() -> Result<PathBuf, CliError> {
         .ok_or_else(|| CliError::new("config_error", "Could not find a home directory."))
 }
 
+/// pip's download cache for ter's sim86 install: inside `home`, so it
+/// goes with ter's tools instead of staying in pip's shared cache.
+pub fn pip_cache(home: &Path) -> PathBuf {
+    home.join("pip-cache")
+}
+
+/// Where the sim86 package keeps its sign-in (`config.json`, with the
+/// key `sim86 login` stored), as the package finds it.
+pub fn config_home() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                directories::BaseDirs::new().map(|d| d.home_dir().join("AppData").join("Roaming"))
+            })
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".config")))
+    }
+    .map(|base| base.join("sim86"))
+}
+
 /// The Python of the environment in `home`, and the sim86 command beside
 /// it.
 pub fn python_in(home: &Path) -> PathBuf {

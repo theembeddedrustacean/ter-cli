@@ -461,6 +461,52 @@ fn json_without_yes_answers_the_plan_and_removes_nothing() {
 }
 
 #[test]
+fn sim86s_sign_in_goes_in_the_same_question_and_pips_cache_is_named_and_left() {
+    let m = Machine::new();
+    m.file(".config/sim86/config.json", r#"{"api_key": "seeded"}"#);
+    m.file(".cache/pip/http/x", "cached");
+    let ter = m.installer_ter();
+    let before = m.files();
+
+    let o = m.run(&ter, &[]);
+    let text = out(&o);
+    for want in [
+        format!(
+            "sim86's sign-in (removing it signs this computer out of sim86): {}",
+            m.path(".config/sim86").display()
+        ),
+        "pip's download cache, shared with all your other pip use".to_string(),
+        m.path(".cache/pip").display().to_string(),
+        "wokwi-cli in Wokwi's own folder".to_string(),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+    }
+    let removes = text.split("Left as it is:").next().unwrap();
+    assert!(removes.contains(".config/sim86") && !removes.contains(".cache/pip"));
+
+    let o = m.run(&ter, &["--yes"]);
+    assert!(o.status.success(), "{}\n{}", out(&o), err(&o));
+    assert_eq!(
+        m.files(),
+        minus(
+            &before,
+            &[TERS_OWN[0], TERS_OWN[1], ".ter", ".config/sim86"]
+        )
+    );
+}
+
+#[test]
+fn without_ters_sim86_the_sim86_sign_in_is_not_ters() {
+    let m = Machine::new();
+    std::fs::remove_dir_all(m.path("tools/sim86")).unwrap();
+    m.file(".config/sim86/config.json", "{}");
+    let ter = m.installer_ter();
+    let o = m.run(&ter, &["--yes"]);
+    assert!(o.status.success(), "{}\n{}", out(&o), err(&o));
+    assert!(m.path(".config/sim86/config.json").is_file());
+}
+
+#[test]
 fn a_second_run_finds_nothing_left() {
     let m = Machine::new();
     let ter = m.path("elsewhere/ter");

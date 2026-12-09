@@ -52,9 +52,11 @@ questions.
 
 To remove ter, run `ter self-uninstall`. It lists what it will remove,
 with paths and sizes, and asks first (default no): your stored tokens
-and keys, ter's settings, the tools it installed in its own folders and
-ter itself, the way it was installed. It never removes Rust, rustup,
-Python or the tools cargo installed. Your courses folder holds your own
+and keys, ter's settings, the tools it installed in its own folders,
+sim86's sign-in when ter installed sim86 (this signs the computer out of
+sim86) and ter itself, the way it was installed. It never removes Rust,
+rustup, Python, pip's shared cache, the tools cargo installed or
+wokwi-cli in Wokwi's own folder. Your courses folder holds your own
 code, so it is a separate question, default no (`--keep-courses` or
 `--remove-courses` answer it). `--yes` answers the first question.
 

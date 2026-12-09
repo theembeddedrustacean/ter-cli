@@ -433,7 +433,8 @@ pub async fn sim86_package(json: bool, for_run: bool) -> Result<Package, CliErro
             Command::new(&python)
                 .args(["-m", "pip", "install", "--upgrade", "--quiet"])
                 .arg(sim86lib::PACKAGE)
-                .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+                .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+                .env("PIP_CACHE_DIR", crate::sim86::pip_cache(&home)),
             "install the sim86 package with pip",
             " It is downloaded from PyPI: check the network and try again.",
             json,
@@ -540,7 +541,8 @@ pub fn sim86_upgrade(json: bool) -> Result<(), CliError> {
         Command::new(crate::sim86::python_in(&home))
             .args(["-m", "pip", "install", "--upgrade", "--quiet"])
             .arg(sim86lib::PACKAGE)
-            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+            .env("PIP_CACHE_DIR", crate::sim86::pip_cache(&home)),
         "update the sim86 package with pip",
         " It is downloaded from PyPI: check the network and try again.",
         json,
@@ -849,7 +851,8 @@ pub async fn update(tools: &[String], json: bool) -> Result<(), CliError> {
                 Command::new(&python)
                     .args(["-m", "pip", "install", "--upgrade", "--quiet"])
                     .arg(sim86lib::PACKAGE)
-                    .env("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+                    .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+                    .env("PIP_CACHE_DIR", crate::sim86::pip_cache(&home)),
                 "update the sim86 package with pip",
                 " It is downloaded from PyPI: check the network and try again.",
                 json,
