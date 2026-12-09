@@ -47,10 +47,11 @@ files are not there yet and changes nothing.
    Mark it the latest release: the installers ask GitHub for
    `releases/latest`.
 
-5. Check: on a machine with no Rust, run the one-line installer from the
-   README, then `ter --version`.
+5. Check: on a machine with no Rust, run
+   `curl -fsSL https://raw.githubusercontent.com/theembeddedrustacean/ter-cli/main/install.sh | sh`,
+   then `ter --version`.
 
-`install.sh` and `install.ps1` are not uploaded: the README's one-liners
+`install.sh` and `install.ps1` are not uploaded: the one-line installers
 take them from the repo's `main` branch on raw.githubusercontent.com, so a
 change to them is live once it is on `main`.
 

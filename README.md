@@ -7,44 +7,19 @@ result and records it on your account.
 
 ## Install
 
-macOS and Linux:
-
-```
-curl -fsSL https://raw.githubusercontent.com/theembeddedrustacean/ter-cli/main/install.sh | sh
-```
-
-Windows (PowerShell):
-
-```
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/theembeddedrustacean/ter-cli/main/install.ps1 | iex"
-```
-
-Neither needs Rust. The installer downloads ter's newest release for
-your machine from GitHub, checks it against the release's SHA-256 file
-and puts `ter` in `~/.ter/bin` (`%USERPROFILE%\.ter\bin` on Windows),
-with no sudo. It does not edit your shell configuration: when that folder
-is not on your PATH, it prints the line to add. `TER_INSTALL_DIR` picks
-another folder, `TER_VERSION` another release.
-
-With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which
-downloads the same release:
-
-```
-cargo binstall ter-cli
-```
-
-When the installer finds no release to download, or to compile ter
-yourself: get Rust from <https://rustup.rs> (with Rust already there, run
-`rustup update`: ter needs Rust 1.98 or newer), open a new terminal, then
-run:
+ter needs Rust 1.98 or newer. Get Rust from <https://rustup.rs> (with
+Rust already there, run `rustup update`), open a new terminal, then run:
 
 ```
 cargo +stable install ter-cli --locked
 ```
 
+`+stable` builds ter with stable Rust even when your default toolchain is
+a nightly; your default stays as it is. ter installs everything else an
+exercise needs itself.
+
 To update ter later, run `ter self-update`. When crates.io has a newer
-ter, a ter from the installer or cargo binstall downloads the new release
-and replaces itself, and a ter that cargo compiled is compiled again with
+ter, it compiles the new one with
 `cargo +stable install ter-cli --locked --force`. Then it updates the
 tools ter installed (`ter install --update`). When the site needs a newer
 ter than yours, ter offers to update itself. `--yes` answers its
