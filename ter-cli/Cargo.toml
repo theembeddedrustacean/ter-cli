@@ -38,7 +38,7 @@ ter-sdk.workspace = true
 ter-telemetry.workspace = true
 ter-flash.workspace = true
 ter-gen.workspace = true
-ter-remote = { path = "../ter-remote", version = "0.1.14" }
+ter-remote = { path = "../ter-remote", version = "0.1.15" }
 tokio = { workspace = true, features = ["io-util", "process", "signal", "time"] }
 toml.workspace = true
 webbrowser.workspace = true

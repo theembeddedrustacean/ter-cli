@@ -1474,7 +1474,10 @@ fn ter_serve_checks_at_its_start_and_starts_again_updated() {
     let shown = text(&out.stderr);
     assert!(out.status.success(), "{shown}");
     assert!(
-        shown.contains("ter 99.0.0 is available (this is 0.1.14). Update now? [Y/n]"),
+        shown.contains(&format!(
+            "ter 99.0.0 is available (this is {}). Update now? [Y/n]",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{shown}"
     );
     assert!(

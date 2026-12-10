@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "ter-check"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.23.1",
  "regex",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "ter-cli"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "apple-native-keyring-store",
  "clap",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "ter-flash"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serialport",
  "tempfile",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "ter-gen"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "tempfile",
  "toml",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "ter-remote"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "ter-sdk"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.23.1",
  "reqwest",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "ter-telemetry"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "object",
  "serde",
